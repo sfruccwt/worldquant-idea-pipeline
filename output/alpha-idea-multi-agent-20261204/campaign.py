@@ -15,6 +15,7 @@ OUT = HERE.parent
 RUN = OUT.parent / 'run'
 sys.path.insert(0, str(RUN))
 import brain_parallel_reserve as reserve
+from brain_idea_feedback import feedback_entry
 from brain_formula_preflight import describe, inspect_request
 from brain_simulation_usage import result_counts, sample_activity, record_usage
 
@@ -51,7 +52,7 @@ def authentication_rejection(job):
             and not job.get('simulation'))
 
 
-def progress(jobs, baseline, slots):
+def progress(jobs, baseline, slots, active_idea=None):
     submitted, pending = reserve.reference()
     live = {row['id'] for row in submitted} | {row['alpha'] for row in pending}
     prior = set(baseline['submitted'] + baseline['reserve'])
@@ -61,6 +62,8 @@ def progress(jobs, baseline, slots):
                for row in job['admission'].get('mechanismReplacements', [])}
     return {'at': research.now(), 'target': TARGET, 'admitted': admitted, 'removedCombinations': len(removed),
             'netCampaignIncrease': len(admitted) - len(removed), 'slots': slots,
+            'activeIdea': active_idea,
+            **({'roundFeedback': feedback_entry(HERE / 'results-state.json', active_idea)} if active_idea else {}),
             **result_counts(jobs),
             'completed': sum(job['state'] == 'complete' for job in jobs),
             'inflight': [job['id'] for job in jobs if job['state'] in ACTIVE],
@@ -105,10 +108,14 @@ def register(jobs, history, batches, active_idea=None):
                 continue
             if not proposal['designReview'] or not proposal['formulaReview']:
                 raise ValueError(f"Missing independent review for {proposal['id']}")
-            request = {'type': 'REGULAR', 'regular': proposal['formula'],
-                       'settings': research.BASE_SETTINGS | proposal.get('settings', {})}
-            if parent and request['settings'] != known[parent]['request']['settings']:
-                raise ValueError(f"Parent settings differ for {proposal['id']}")
+            base = known[parent]['request']['settings'] if parent else research.BASE_SETTINGS
+            settings = base | proposal.get('settings', {})
+            if parent:
+                changed = {key for key in settings if settings[key] != base.get(key)}
+                scope_changes = changed - {'decay', 'truncation', 'neutralization'}
+                if scope_changes:
+                    raise ValueError(f"Parent comparison settings differ for {proposal['id']}: {sorted(scope_changes)}")
+            request = {'type': 'REGULAR', 'regular': proposal['formula'], 'settings': settings}
             preflight = inspect_request(request)
             job = {**proposal, 'request': request, 'registeredAt': research.now(),
                    'operatorCount': preflight['operatorCount']}
@@ -196,7 +203,7 @@ def run(batch=None):
         if not draining and not dispatch.stopped() and time.time() >= next_activity_check:
             sample_activity(HERE, research)
             next_activity_check = time.time() + 300
-        view = progress(jobs, baseline, slots)
+        view = progress(jobs, baseline, slots, active_idea)
         enough = len(view['admitted']) >= TARGET
         if not enough and not draining and not dispatch.stopped():
             batches = [batch] if batch else sorted(HERE.glob('batch-*.json'))
@@ -237,13 +244,12 @@ def run(batch=None):
                         print('ADMITTED', job['id'], job['alpha'], detail['grade'], flush=True)
                         enough = len(progress(jobs, baseline, slots)['admitted']) >= TARGET
                 dispatch.save(jobs)
-        view = progress(jobs, baseline, slots)
+        view = progress(jobs, baseline, slots, active_idea)
         if (enough or draining or dispatch.stopped()) and (not view['inflight'] or time.time() >= pause_at):
             if not draining and not view['inflight']:
                 reserve.refresh_submitted(research.get)
             save('reserve-readback.json', snapshot(*reserve.reference()))
-            view = progress(jobs, baseline, slots)
-            view['activeIdea'] = active_idea
+            view = progress(jobs, baseline, slots, active_idea)
             complete = len(view['admitted']) >= TARGET and not view['inflight']
             if draining or dispatch.stopped() or complete:
                 view['phase'] = 'completed' if complete else 'paused'
@@ -255,7 +261,6 @@ def run(batch=None):
                 research.api(None)
                 return
         view['phase'] = 'draining' if draining else 'running'
-        view['activeIdea'] = active_idea
         if scoped is not None:
             view['scope'] = sorted(scoped)
         save('checkpoint.json', view)

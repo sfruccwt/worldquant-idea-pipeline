@@ -24,11 +24,13 @@
 | 版本 | 研究方法 | 状态 |
 | --- | --- | --- |
 | `v1.0.0` | 合成、切割、加增量信息、调参四个增强方向 | 现役基线 |
-| `v2-backtest-guided` | [根据直接父版的回测结果定位问题，再选择有针对性的增强方式](Idea管线v2设计.md) | 设计分支 |
+| `v2-backtest-guided` | [读本题完整回执，每轮自主选择增强或探测](Idea管线v2设计.md) | 已实现，待试跑 |
 
-- [现役 v1 研究规则](2026-12-01-第二轮-字段与经济想法起步的Idea增强.md)
-- [现役流程图](2026-12-01-独立Idea增强流程图.mmd)
-- [现役执行器](../output/alpha-idea-multi-agent-20261204/campaign.py)
+- [V2 总流程图（Mermaid）](因子增强总管线.mmd)
+- [V2 研究启动说明](2026-12-01-第二轮-字段与经济想法起步的Idea增强.md) · [含登记、复核与入库的完整流程](2026-12-01-独立Idea增强流程图.mmd)
+- 单轮参考图：[Sharpe](因子增强-Sharpe探测与尝试流程图.mmd) · [Fitness 与换手](因子增强-Fitness与换手流程图.mmd) · [相关性](相关性增强.mmd)
+- [执行器](../output/alpha-idea-multi-agent-20261204/campaign.py) · [本题完整回执入口](../run/brain_idea_feedback.py)
+- [V1 稳定基线](https://github.com/sfruccwt/worldquant-idea-pipeline/tree/v1.0.0)
 
 ## 版本口径
 
