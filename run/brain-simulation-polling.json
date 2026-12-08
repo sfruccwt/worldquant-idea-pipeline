@@ -1,0 +1,6 @@
+{
+  "first_poll_seconds": 75,
+  "followup_seconds": 15,
+  "slow_after_seconds": 120,
+  "slow_poll_seconds": 30
+}
