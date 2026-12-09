@@ -27,6 +27,62 @@ def proposal(ident, formula, **extra):
 
 
 class RegistrationTests(unittest.TestCase):
+    def test_archived_parent_unlocks_child_on_first_registration_and_restart(self):
+        original = request('rank(close)')
+        original['settings']['decay'] = 7
+        detail = {'id': 'old-alpha', 'regular': {'code': original['regular']},
+                  'settings': original['settings'] | campaign.research.FULL_WINDOW, 'is': {'sharpe': 1.1}}
+        key = campaign.research.request_key(original)
+        rows = [proposal('base', original['regular'], settings={'decay': 7}),
+                proposal('enhanced', 'rank(open)', parent='base')]
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / 'results-state.json'
+            batch = state.with_name('batch.json')
+            campaign.research.write(batch, rows)
+            with (patch.object(campaign.dispatch, 'STATE', state),
+                  patch.object(campaign.reserve, 'reference', return_value=([], []))):
+                jobs = []
+                history = {key: detail['id']}
+                account = {detail['id']: detail}
+                campaign.register(jobs, history, [batch], account_details=account)
+                self.assertEqual([j['state'] for j in jobs], ['duplicate', 'planned'])
+                self.assertEqual(jobs[1]['request']['settings'], original['settings'])
+                self.assertEqual(jobs[0]['returnedDetail'], detail)
+                # A saved duplicate from before local copies of archived receipts were kept.
+                jobs = campaign.research.read(state)[:1]
+                del jobs[0]['returnedDetail']
+                campaign.register(jobs, history, [batch], account_details=account)
+                campaign.register(jobs, history, [batch], account_details=account)
+                self.assertEqual([j['state'] for j in jobs], ['duplicate', 'planned'])
+                feedback = read_feedback(state, 'test')
+                self.assertEqual(feedback['versions'][0]['returnedDetail'], detail)
+                self.assertEqual(feedback['referencesOutsideState'], [])
+                self.assertFalse(campaign.result_counts(jobs)['accepted'])
+
+    def test_local_reuse_waits_for_matching_platform_result(self):
+        original = request('rank(close)')
+        jobs = [{**proposal('first', original['regular']), 'state': 'running', 'request': original}]
+        rows = [proposal('alias', original['regular']), proposal('child', 'rank(open)', parent='alias')]
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / 'results-state.json'
+            batch = state.with_name('batch.json')
+            campaign.research.write(batch, rows)
+            with (patch.object(campaign.dispatch, 'STATE', state),
+                  patch.object(campaign.reserve, 'reference', return_value=([], []))):
+                waiting = campaign.register(jobs, {}, [batch])
+                self.assertEqual([j['state'] for j in jobs], ['running', 'duplicate'])
+                campaign.research.write(state.with_name('checkpoint.json'), {'waitingParents': waiting})
+                self.assertEqual(read_feedback(state, 'test')['waitingParents'], [
+                    {'id': 'child', 'family': 'test', 'parent': 'alias', 'reason': 'first: running'}])
+                jobs[0].update(state='platform_reused', returnedDetail={
+                    'id': 'old', 'regular': {'code': 'rank(volume)'}, 'is': {'sharpe': 1},
+                    'settings': original['settings'] | campaign.research.FULL_WINDOW})
+                self.assertTrue(campaign.register(jobs, {}, [batch]))
+                self.assertEqual(len(jobs), 2)
+                jobs[0]['returnedDetail']['regular']['code'] = original['regular']
+                self.assertEqual(campaign.register(jobs, {}, [batch]), [])
+                self.assertEqual([j['state'] for j in jobs], ['platform_reused', 'duplicate', 'planned'])
+
     def test_round_feedback_keeps_all_states_notes_and_referenced_baselines(self):
         root = {'id': 'root', 'family': 'older', 'state': 'complete', 'alpha': 'OLD', 'detail': {'is': {}}}
         other = {'id': 'older-variant', 'family': 'older', 'state': 'complete',

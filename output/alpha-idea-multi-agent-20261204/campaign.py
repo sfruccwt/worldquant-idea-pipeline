@@ -86,12 +86,50 @@ def handoff_current_round(view):
     research.write(FACTORIAL_STATUS, state)
 
 
-def register(jobs, history, batches, active_idea=None):
+def parent_wait_reason(parent_id, known, archived_detail):
+    parent = known.get(parent_id)
+    if parent is None:
+        return f'Awaiting registration of {parent_id}'
+    source = parent
+    detail = None
+    if parent['state'] == 'duplicate':
+        ref = parent['duplicateOf']
+        source = known.get(ref)
+        if source is None:
+            detail = parent.get('returnedDetail') or archived_detail(ref, research.request_key(parent['request']))
+    if source is not None:
+        if source['state'] == 'complete':
+            return None
+        if source['state'] != 'platform_reused':
+            return f"{source['id']}: {source['state']}"
+        detail = source.get('returnedDetail')
+    if detail and detail.get('is') and research.actual_key(detail) == research.request_key(parent['request']):
+        if source is None:
+            parent['returnedDetail'] = detail
+        return None
+    return f"No matching result for {parent.get('duplicateOf', parent_id)}"
+
+
+def register(jobs, history, batches, active_idea=None, *, account_details=None):
     known = {job['id']: job for job in jobs}
     seen = {research.request_key(job['request']): job['id'] for job in jobs
             if job['state'] not in {'duplicate', 'superseded'}
             and not local_formula_error(job) and not authentication_rejection(job)}
     reserve_history = None
+    waiting = []
+
+    def reserve_result(key):
+        nonlocal reserve_history
+        if reserve_history is None:
+            submitted, pending = reserve.reference()
+            reserve_history = {research.actual_key(row): row
+                               for row in [*submitted, *(item['detail'] for item in pending)]}
+        return reserve_history.get(key)
+
+    def archived_detail(alpha, key):
+        detail = (account_details or {}).get(alpha) or reserve_result(key)
+        return detail if detail and detail['id'] == alpha else None
+
     for path in batches:
         for proposal in research.read(path):
             if active_idea is not None and proposal['family'] != active_idea:
@@ -104,7 +142,9 @@ def register(jobs, history, batches, active_idea=None):
                         recorded.get(key) == value for key, value in proposal.items()):
                     continue
             parent = proposal.get('parent')
-            if parent and (parent not in known or known[parent]['state'] != 'complete'):
+            if parent and (reason := parent_wait_reason(parent, known, archived_detail)):
+                waiting.append({'id': proposal['id'], 'family': proposal['family'],
+                                'parent': parent, 'reason': reason})
                 continue
             if not proposal['designReview'] or not proposal['formulaReview']:
                 raise ValueError(f"Missing independent review for {proposal['id']}")
@@ -137,14 +177,14 @@ def register(jobs, history, batches, active_idea=None):
                     previous.update(state='superseded', supersededBy=proposal['id'])
                     seen.pop(research.request_key(previous['request']), None)
             key = research.request_key(request)
-            if reserve_history is None:
-                submitted, pending = reserve.reference()
-                reserve_history = {research.actual_key(detail): detail['id']
-                                   for detail in [*submitted, *(row['detail'] for row in pending)]}
-            duplicate = history.get(key) or reserve_history.get(key) or seen.get(key)
+            historic_alpha = history.get(key)
+            detail = archived_detail(historic_alpha, key) if historic_alpha else reserve_result(key)
+            duplicate = historic_alpha or (detail and detail['id']) or seen.get(key)
             job['state'] = 'duplicate' if duplicate else 'planned'
             if duplicate:
                 job['duplicateOf'] = duplicate
+                if detail:
+                    job['returnedDetail'] = detail
             else:
                 seen[key] = job['id']
             if recorded is None:
@@ -154,6 +194,7 @@ def register(jobs, history, batches, active_idea=None):
                 recorded.clear()
                 recorded.update(job)
             dispatch.save(jobs)
+    return waiting
 
 
 def run(batch=None):
@@ -179,7 +220,9 @@ def run(batch=None):
     if {row['author'] for row in past} != {account}:
         raise RuntimeError('BRAIN account differs from the simulation history')
     latest = research.account(full=False, cutoff=max(row['dateCreated'] for row in past))
-    history = {research.actual_key(row): row['id'] for row in [*past, *latest.values()] if row.get('is')}
+    account_details = {row['id']: row for row in [*past, *latest.values()] if row.get('is')}
+    history = {research.actual_key(row): row['id'] for row in account_details.values()}
+    waiting_parents = load('checkpoint.json', {}).get('waitingParents', [])
     next_check = 0
     next_activity_check = 0
 
@@ -207,7 +250,7 @@ def run(batch=None):
         enough = len(view['admitted']) >= TARGET
         if not enough and not draining and not dispatch.stopped():
             batches = [batch] if batch else sorted(HERE.glob('batch-*.json'))
-            register(jobs, history, batches, active_idea)
+            waiting_parents = register(jobs, history, batches, active_idea, account_details=account_details)
         approvals = load('admission-reviews.json', {})
         for job in jobs:
             if scoped is not None and job['id'] not in scoped:
@@ -250,6 +293,7 @@ def run(batch=None):
                 reserve.refresh_submitted(research.get)
             save('reserve-readback.json', snapshot(*reserve.reference()))
             view = progress(jobs, baseline, slots, active_idea)
+            view['waitingParents'] = waiting_parents
             complete = len(view['admitted']) >= TARGET and not view['inflight']
             if draining or dispatch.stopped() or complete:
                 view['phase'] = 'completed' if complete else 'paused'
@@ -261,6 +305,7 @@ def run(batch=None):
                 research.api(None)
                 return
         view['phase'] = 'draining' if draining else 'running'
+        view['waitingParents'] = waiting_parents
         if scoped is not None:
             view['scope'] = sorted(scoped)
         save('checkpoint.json', view)
