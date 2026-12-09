@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from brain_idea_feedback import read_feedback
+
 
 CAMPAIGN = Path(__file__).resolve().parents[1] / 'output/alpha-idea-multi-agent-20261204/campaign.py'
 spec = spec_from_file_location('current_idea_campaign', CAMPAIGN)
@@ -25,6 +27,107 @@ def proposal(ident, formula, **extra):
 
 
 class RegistrationTests(unittest.TestCase):
+    def test_archived_parent_unlocks_child_on_first_registration_and_restart(self):
+        original = request('rank(close)')
+        original['settings']['decay'] = 7
+        detail = {'id': 'old-alpha', 'regular': {'code': original['regular']},
+                  'settings': original['settings'] | campaign.research.FULL_WINDOW, 'is': {'sharpe': 1.1}}
+        key = campaign.research.request_key(original)
+        rows = [proposal('base', original['regular'], settings={'decay': 7}),
+                proposal('enhanced', 'rank(open)', parent='base')]
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / 'results-state.json'
+            batch = state.with_name('batch.json')
+            campaign.research.write(batch, rows)
+            with (patch.object(campaign.dispatch, 'STATE', state),
+                  patch.object(campaign.reserve, 'reference', return_value=([], []))):
+                jobs = []
+                history = {key: detail['id']}
+                account = {detail['id']: detail}
+                campaign.register(jobs, history, [batch], account_details=account)
+                self.assertEqual([j['state'] for j in jobs], ['duplicate', 'planned'])
+                self.assertEqual(jobs[1]['request']['settings'], original['settings'])
+                self.assertEqual(jobs[0]['returnedDetail'], detail)
+                # A saved duplicate from before local copies of archived receipts were kept.
+                jobs = campaign.research.read(state)[:1]
+                del jobs[0]['returnedDetail']
+                campaign.register(jobs, history, [batch], account_details=account)
+                campaign.register(jobs, history, [batch], account_details=account)
+                self.assertEqual([j['state'] for j in jobs], ['duplicate', 'planned'])
+                feedback = read_feedback(state, 'test')
+                self.assertEqual(feedback['versions'][0]['returnedDetail'], detail)
+                self.assertEqual(feedback['referencesOutsideState'], [])
+                self.assertFalse(campaign.result_counts(jobs)['accepted'])
+
+    def test_local_reuse_waits_for_matching_platform_result(self):
+        original = request('rank(close)')
+        jobs = [{**proposal('first', original['regular']), 'state': 'running', 'request': original}]
+        rows = [proposal('alias', original['regular']), proposal('child', 'rank(open)', parent='alias')]
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / 'results-state.json'
+            batch = state.with_name('batch.json')
+            campaign.research.write(batch, rows)
+            with (patch.object(campaign.dispatch, 'STATE', state),
+                  patch.object(campaign.reserve, 'reference', return_value=([], []))):
+                waiting = campaign.register(jobs, {}, [batch])
+                self.assertEqual([j['state'] for j in jobs], ['running', 'duplicate'])
+                campaign.research.write(state.with_name('checkpoint.json'), {'waitingParents': waiting})
+                self.assertEqual(read_feedback(state, 'test')['waitingParents'], [
+                    {'id': 'child', 'family': 'test', 'parent': 'alias', 'reason': 'first: running'}])
+                jobs[0].update(state='platform_reused', returnedDetail={
+                    'id': 'old', 'regular': {'code': 'rank(volume)'}, 'is': {'sharpe': 1},
+                    'settings': original['settings'] | campaign.research.FULL_WINDOW})
+                self.assertTrue(campaign.register(jobs, {}, [batch]))
+                self.assertEqual(len(jobs), 2)
+                jobs[0]['returnedDetail']['regular']['code'] = original['regular']
+                self.assertEqual(campaign.register(jobs, {}, [batch]), [])
+                self.assertEqual([j['state'] for j in jobs], ['platform_reused', 'duplicate', 'planned'])
+
+    def test_round_feedback_keeps_all_states_notes_and_referenced_baselines(self):
+        root = {'id': 'root', 'family': 'older', 'state': 'complete', 'alpha': 'OLD', 'detail': {'is': {}}}
+        other = {'id': 'older-variant', 'family': 'older', 'state': 'complete',
+                 'directParent': 'OLD', 'controlAlpha': 'outside'}
+        candidate = {'id': 'candidate', 'family': 'test', 'state': 'complete', 'parent': 'older-variant'}
+        control = {'id': 'control', 'family': 'test', 'state': 'failed', 'progress': {'message': 'unavailable'}}
+        unrelated = {'id': 'unrelated', 'family': 'third', 'state': 'running'}
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / 'results-state.json'
+            campaign.research.write(state, [root, other, candidate, control, unrelated])
+            entry = read_feedback(state, 'test')
+            self.assertEqual(entry['versions'], [candidate, control])
+            self.assertEqual(entry['referencedVersions'], [other, root])
+            self.assertEqual(entry['referencesOutsideState'], ['outside'])
+            self.assertEqual(entry['roundNotes'], '')
+            notes = Path(entry['notes'])
+            notes.parent.mkdir()
+            notes.write_text('A 与 B 的对照仍待解释', encoding='utf-8')
+            self.assertEqual(read_feedback(state, 'test')['roundNotes'], 'A 与 B 的对照仍待解释')
+
+    def test_child_inherits_its_parent_and_can_compare_one_setting(self):
+        parent_request = request('rank(close)')
+        parent_request['settings'].update(decay=6, truncation=0.05)
+        jobs = [{'id': 'parent', 'family': 'test', 'state': 'complete', 'request': parent_request}]
+        rows = [proposal('signal', 'rank(open)', parent='parent'),
+                proposal('slower', 'rank(close)', parent='parent', settings={'decay': 8}),
+                proposal('unchanged', 'rank(close)', parent='parent'),
+                proposal('other-scope', 'rank(close)', parent='parent', settings={'delay': 0})]
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / 'results-state.json'
+            batch = state.with_name('batch.json')
+            with (patch.object(campaign.dispatch, 'STATE', state),
+                  patch.object(campaign.reserve, 'reference', return_value=([], []))):
+                campaign.research.write(batch, rows[:3])
+                campaign.register(jobs, {}, [batch], 'test')
+                self.assertEqual([row['state'] for row in jobs[1:]], ['planned', 'planned', 'duplicate'])
+                self.assertEqual(jobs[1]['request']['settings'], parent_request['settings'])
+                self.assertEqual(jobs[2]['request']['settings'], parent_request['settings'] | {'decay': 8})
+                self.assertEqual(jobs[3]['duplicateOf'], 'parent')
+                checkpoint = campaign.progress(jobs, {'submitted': [], 'reserve': []}, 1, 'test')
+                self.assertEqual(checkpoint['roundFeedback']['family'], 'test')
+                campaign.research.write(batch, rows[3:])
+                with self.assertRaisesRegex(ValueError, 'delay'):
+                    campaign.register(jobs, {}, [batch], 'test')
+
     def test_only_local_rejections_allow_revision_of_existing_id(self):
         old = proposal('local', 'ts_min(close,5)')
         jobs = [
