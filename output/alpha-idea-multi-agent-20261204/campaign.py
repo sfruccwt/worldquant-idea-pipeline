@@ -16,7 +16,7 @@ RUN = OUT.parent / 'run'
 sys.path.insert(0, str(RUN))
 import brain_parallel_reserve as reserve
 from brain_idea_feedback import enhancement_todos, feedback_entry
-from brain_idea_opening import DEFAULT_STATE, active_assignment, validate_proposal
+from brain_idea_opening import DEFAULT_STATE, active_assignment, campaign_results, validate_proposal
 from brain_formula_preflight import describe, inspect_request
 from brain_simulation_usage import result_counts, sample_activity, record_usage
 
@@ -189,7 +189,10 @@ def register(jobs, history, batches, active_idea=None, *, account_details=None, 
                     continue
             opening_metadata = validate_proposal(opening, proposal, jobs) if opening else {}
             parent = proposal.get('parent')
-            if parent and (reason := parent_wait_reason(parent, known, archived_detail)):
+            parent_versions = known
+            if opening_metadata.get('enhancementTodoSource'):
+                parent_versions = {job['id']: job for job in campaign_results(opening['todoWorkdir'])}
+            if parent and (reason := parent_wait_reason(parent, parent_versions, archived_detail)):
                 waiting.append({'id': proposal['id'], 'family': proposal['family'],
                                 'parent': parent, 'reason': reason})
                 continue
@@ -197,11 +200,12 @@ def register(jobs, history, batches, active_idea=None, *, account_details=None, 
                 raise ValueError(f"Missing independent review for {proposal['id']}")
             todo = proposal.get('enhancementTodo')
             if todo:
-                if parent != todo or not any(item['id'] == todo for item in enhancement_todos(jobs)):
+                claimed_todo = opening and opening.get('todo', {}).get('id') == todo
+                if parent != todo or (not claimed_todo and not any(item['id'] == todo for item in enhancement_todos(jobs))):
                     raise ValueError(f"Enhancement todo must refer to the rejected direct parent: {proposal['id']}")
                 if not str(proposal.get('prediction') or '').strip():
                     raise ValueError(f"Missing economic prediction for {proposal['id']}")
-            base = known[parent]['request']['settings'] if parent else research.BASE_SETTINGS
+            base = parent_versions[parent]['request']['settings'] if parent else research.BASE_SETTINGS
             settings = base | proposal.get('settings', {})
             if parent:
                 changed = {key for key in settings if settings[key] != base.get(key)}

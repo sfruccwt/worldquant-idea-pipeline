@@ -179,7 +179,10 @@ def unfinished(workdir, family=None):
     jobs = campaign_results(workdir)
     if family is not None:
         jobs = [job for job in jobs if job['family'] == family]
-    active = [job['id'] for job in jobs if job.get('state') in UNSETTLED]
+    checkpoint = read(Path(workdir) / 'checkpoint.json', {})
+    completed = checkpoint.get('phase') == 'completed'
+    unsettled_states = UNSETTLED - {'planned', 'throttled'} if completed else UNSETTLED
+    active = [job['id'] for job in jobs if job.get('state') in unsettled_states]
     pending = []
     for job in jobs:
         if job.get('state') not in {'complete', 'duplicate', 'platform_reused'}:
@@ -187,15 +190,41 @@ def unfinished(workdir, family=None):
         detail = job.get('detail') or job.get('returnedDetail') or {}
         if detail.get('grade') in QUALITY and (job.get('admission') or {}).get('status') in (None, 'pending', 'ineligible'):
             pending.append(job['id'])
-    waiting = read(Path(workdir) / 'checkpoint.json', {}).get('waitingParents', [])
+    waiting = [] if completed else checkpoint.get('waitingParents', [])
     waiting = [item['id'] for item in waiting if family is None or item['family'] == family]
     unregistered = []
-    if family is not None:
+    if family is not None and not completed:
         registered = {job['id'] for job in jobs}
         for batch in Path(workdir).glob('batch-*.json'):
             unregistered.extend(row['id'] for row in read(batch, [])
                                 if row['family'] == family and row['id'] not in registered)
     return list(dict.fromkeys(active + pending + waiting + unregistered))
+
+
+
+def deferred_queue(state, preferred_workdir):
+    """Claim a settled family's todo once, even when its original worker is finished."""
+    claimed = {(workdir_key(item.get('todoWorkdir', item['workdir'])), item['todo']['id'])
+               for item in state['openings']
+               if item.get('source') == 'enhancementTodo' and item['phase'] != 'closed'}
+    outstanding, available = [], []
+    for path in state['campaigns']:
+        active = current(state, path)
+        completed = read(Path(path) / 'checkpoint.json', {}).get('phase') == 'completed'
+        for todo in campaign_todos(path):
+            outstanding.append((path, todo))
+            if (workdir_key(path), todo['id']) in claimed:
+                continue
+            if active and active.get('family') == todo['family'] and not completed:
+                continue
+            available.append((path, todo))
+    available.sort(key=lambda pair: workdir_key(pair[0]) != workdir_key(preferred_workdir))
+    return outstanding, available
+
+
+def todo_parent(opening):
+    source = Path(opening.get('todoWorkdir', opening['workdir']))
+    return source, next(job for job in campaign_results(source) if job['id'] == opening['todo']['id'])
 
 
 def claim(state, workdir, pools, rng=random):
@@ -211,14 +240,13 @@ def claim(state, workdir, pools, rng=random):
         return {'phase': 'waitingForResults', 'versions': pending}
     opening = {'id': len(state['openings']) + 1, 'workdir': str(workdir),
                'phase': 'offered', 'offeredAt': now()}
-    local_todos = campaign_todos(workdir)
-    if local_todos:
-        opening.update(source='enhancementTodo', todo=local_todos[0])
+    outstanding, available = deferred_queue(state, workdir)
+    if available:
+        source_dir, todo = available[0]
+        opening.update(source='enhancementTodo', todo=todo, todoWorkdir=source_dir)
     else:
-        outstanding = [path for path in state['campaigns']
-                       if workdir_key(path) != workdir_key(workdir) and campaign_todos(path)]
         if outstanding:
-            return {'phase': 'waitingForEnhancementTodos', 'workdirs': outstanding}
+            return {'phase': 'waitingForEnhancementTodos', 'workdirs': list(dict.fromkeys(path for path, _ in outstanding))}
         theme = draw_theme(state, rng)
         source = state['nextSource']
         candidates, group_cycle = [], None
@@ -269,9 +297,11 @@ def close(state, workdir, reason):
     if pending := unfinished(workdir, opening.get('family')):
         raise ValueError(f'Settle the active research first: {pending}')
     if opening['source'] == 'enhancementTodo':
-        path = Path(workdir) / 'enhancement-decisions.json'
+        path = Path(opening.get('todoWorkdir', opening['workdir'])) / 'enhancement-decisions.json'
         decisions = read(path, {})
-        decisions[opening['todo']['id']] = {'decision': 'close', 'reason': reason.strip()}
+        decisions[opening['todo']['id']] = {'decision': 'close', 'reason': reason.strip(),
+                                           'researchWorkdir': opening['workdir'], 'family': opening.get('family'),
+                                           'openingId': opening['id']}
         write(path, decisions)
     opening.update(phase='closed', closedAt=now(), reason=reason.strip())
     return opening
@@ -293,8 +323,7 @@ def describe(opening, materials):
     if opening.get('phase') == 'researching' and opening.get('selectedAlpha'):
         result['selectedMaterial'] = materials[opening['selectedAlpha']]
     if opening.get('source') == 'enhancementTodo' and opening['phase'] != 'closed':
-        result['parentVersion'] = next(job for job in campaign_results(opening['workdir'])
-                                       if job['id'] == opening['todo']['id'])
+        _, result['parentVersion'] = todo_parent(opening)
     return result
 
 
@@ -313,8 +342,11 @@ def validate_proposal(opening, proposal, jobs):
                 raise ValueError('The deferred opening must first address its claimed rejected direct parent')
     elif proposal.get('enhancementTodo'):
         raise ValueError('An independent opening cannot claim a different enhancement todo')
-    return {'openingId': opening['id'], 'openingSource': opening['source'], 'openingTheme': opening.get('theme'),
-            'startingAlpha': opening.get('selectedAlpha') or (todo or {}).get('alpha')}
+    metadata = {'openingId': opening['id'], 'openingSource': opening['source'], 'openingTheme': opening.get('theme'),
+                'startingAlpha': opening.get('selectedAlpha') or (todo or {}).get('alpha')}
+    if todo and proposal.get('enhancementTodo') and workdir_key(opening.get('todoWorkdir', opening['workdir'])) != workdir_key(opening['workdir']):
+        metadata['enhancementTodoSource'] = str(Path(opening['todoWorkdir']) / 'results-state.json')
+    return metadata
 
 
 def main():

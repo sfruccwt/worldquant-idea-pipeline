@@ -97,6 +97,7 @@ class OpeningTests(unittest.TestCase):
             opening.begin(state, a, 'original')
             jobs = [rejected('parent', 'original', state='running')]
             opening.write(a / 'results-state.json', jobs)
+            self.assertEqual(opening.claim(state, b, self.pools)['phase'], 'waitingForEnhancementTodos')
             with self.assertRaisesRegex(ValueError, 'Settle'):
                 opening.close(state, a, '尚在途')
             jobs[0]['state'] = 'complete'
@@ -104,27 +105,63 @@ class OpeningTests(unittest.TestCase):
             opening.close(state, a, '原题已完成')
             remaining = list(state['themesRemaining'])
             next_source = state['nextSource']
-            self.assertEqual(opening.claim(state, b, self.pools)['phase'], 'waitingForEnhancementTodos')
-            todo = opening.claim(state, a, self.pools)
+            todo = opening.claim(state, b, self.pools)
             self.assertEqual(todo['source'], 'enhancementTodo')
             self.assertEqual(todo['todo']['id'], 'parent')
+            self.assertEqual(todo['todoWorkdir'], str(a.resolve()))
+            self.assertEqual(opening.claim(state, a, self.pools)['phase'], 'waitingForEnhancementTodos')
             self.assertEqual(state['themesRemaining'], remaining)
             self.assertEqual(state['nextSource'], next_source)
-            todo = opening.begin(state, a, 'enhancement')
+            todo = opening.begin(state, b, 'enhancement')
             with self.assertRaisesRegex(ValueError, 'claimed rejected direct parent'):
                 opening.validate_proposal(todo, {'id': 'child', 'family': 'enhancement', 'prediction': 'new'}, jobs)
             metadata = opening.validate_proposal(todo, {'id': 'child', 'family': 'enhancement', 'prediction': 'new',
                                                        'parent': 'parent', 'enhancementTodo': 'parent'}, jobs)
             self.assertEqual(metadata['startingAlpha'], 'parent')
-            jobs.append(rejected('child', 'enhancement'))
-            opening.write(a / 'results-state.json', jobs)
-            opening.close(state, a, '已尝试，保留实际失败原因')
+            self.assertEqual(metadata['enhancementTodoSource'], str(a / 'results-state.json'))
+            opening.write(b / 'results-state.json', [rejected('child', 'enhancement')])
+            opening.close(state, b, '已尝试，保留实际失败原因')
+            self.assertEqual(opening.campaign_todos(a), [])
             self.assertEqual(opening.claim(state, a, self.pools)['todo']['id'], 'child')
             opening.close(state, a, '无其他有经济依据的改法')
             next_open = opening.claim(state, b, self.pools, self.rng)
             self.assertEqual(next_open['source'], next_source)
             self.assertEqual(next_open['theme'], remaining[0])
             self.assertNotEqual(first['theme'], next_open['theme'])
+
+    def test_finished_worker_todo_can_use_original_receipt_in_another_run(self):
+        from brain_idea_feedback import read_feedback
+        with tempfile.TemporaryDirectory() as directory:
+            a, b = Path(directory) / 'finished', Path(directory) / 'next'
+            state = opening.empty_state()
+            opening.claim(state, a, self.pools, self.rng)
+            opening.begin(state, a, 'original')
+            parent = rejected('parent', 'original')
+            parent['request'] = {'type': 'REGULAR', 'regular': 'rank(close)',
+                                 'settings': campaign.research.BASE_SETTINGS | {'decay': 7}}
+            opening.write(a / 'results-state.json', [parent, {'id': 'not-sent', 'family': 'original', 'state': 'planned'}])
+            opening.write(a / 'checkpoint.json', {'phase': 'completed', 'pendingAdmissions': [], 'inflight': []})
+            opening.close(state, a, '达到本次目标')
+            self.assertEqual(opening.claim(state, a, self.pools)['phase'], 'completed')
+            ticket = opening.claim(state, b, self.pools)
+            self.assertEqual(opening.describe(ticket, {})['parentVersion'], parent)
+            active = opening.begin(state, b, 'deferred')
+            batch = b / 'batch-001.json'
+            row = {'id': 'augmented', 'family': 'deferred', 'parent': 'parent', 'enhancementTodo': 'parent',
+                   'prediction': '经济预测', 'formula': 'rank(open)', 'role': 'candidate',
+                   'designReview': 'review', 'formulaReview': 'review'}
+            opening.write(batch, [row])
+            jobs = []
+            with patch.object(campaign.dispatch, 'STATE', b / 'results-state.json'), \
+                    patch.object(campaign.reserve, 'reference', return_value=([], [])):
+                campaign.register(jobs, {}, [batch], active_idea='deferred', opening=active)
+            self.assertEqual(jobs[0]['state'], 'planned')
+            self.assertEqual(jobs[0]['request']['settings']['decay'], 7)
+            self.assertEqual(read_feedback(b / 'results-state.json', 'deferred')['referencedVersions'][0]['id'], 'parent')
+            jobs[0]['state'] = 'failed'
+            opening.write(b / 'results-state.json', jobs)
+            opening.close(state, b, '回测未形成可继续的结果')
+            self.assertEqual(opening.campaign_todos(a), [])
 
     def test_begin_only_selects_offered_alpha_and_close_requires_registered_batch(self):
         with tempfile.TemporaryDirectory() as directory:

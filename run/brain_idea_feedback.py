@@ -76,6 +76,7 @@ def read_feedback(state_path, family):
     by_alpha = {job['alpha']: job for job in jobs if job.get('alpha') and job.get('detail')}
     included = {job['id'] for job in versions}
     references = []
+    external_references = set()
     missing = set()
     pending = list(versions)
     while pending:
@@ -83,6 +84,18 @@ def read_feedback(state_path, family):
         for key in ('parent', 'directParent', 'historicalParent', 'externalParentAlpha', 'controlAlpha', 'duplicateOf'):
             ref = job.get(key)
             if not ref or (key == 'duplicateOf' and ref == (job.get('returnedDetail') or {}).get('id')):
+                continue
+            source = job.get('enhancementTodoSource') if key == 'parent' else None
+            if source:
+                external_key = (source, ref)
+                path = Path(source)
+                foreign_jobs = json.loads(path.read_text(encoding='utf-8-sig')) if path.is_file() else []
+                target = next((row for row in foreign_jobs if row['id'] == ref), None)
+                if target is None:
+                    missing.add(f'{source}: {ref}')
+                elif external_key not in external_references:
+                    external_references.add(external_key)
+                    references.append({**target, 'referenceState': source})
                 continue
             target = by_id.get(ref) or by_alpha.get(ref)
             if target is None:
