@@ -9,6 +9,7 @@
 !/docs/2026-12-01-第二轮-字段与经济想法起步的Idea增强.md
 !/docs/2026-12-01-独立Idea增强流程图.mmd
 !/docs/Idea管线v2设计.md
+!/docs/Idea管线v3开题设计.md
 !/docs/因子增强总管线.mmd
 !/docs/因子增强-Sharpe探测与尝试流程图.mmd
 !/docs/因子增强-Fitness与换手流程图.mmd
@@ -16,6 +17,9 @@
 
 /run/*
 !/run/brain_idea_feedback.py
+!/run/brain_idea_opening.py
+!/run/brain-idea-themes.json
+!/run/test-brain-idea-opening.py
 !/run/brain_parallel_reserve.py
 !/run/brain_reserve_categories.py
 !/run/brain_formula_preflight.py

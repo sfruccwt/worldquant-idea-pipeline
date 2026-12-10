@@ -1,36 +1,23 @@
 flowchart TB
-    START["从经济想法或字段形成首版，取得回执<br/>旧 Alpha 作基线：原预测明确，完整原式只检验该预测"]
-    READ["读原 Idea、父版和历轮完整回执"]
-    PICK{"这轮还有什么值得试？"}
-    TRY["提出改法或对照，说明理由<br/>可合成、切割、加增量信息、调参，也可自选<br/>单做探测时，不同结果会怎样改变下一步或机制判断？"]
-    TEST["复用可比回执，或复核后回测<br/>与直接父版或指定对照比较"]
-    PASS["轮间交接<br/>留下版本、完整回执、结论和仍未解的问题"]
-    DONE["原研究收口，读取待增强清单"]
-
-    START --> READ --> PICK
-    START --> GRADE{"Excellent / Spectacular？"}
-    PICK -->|有具体想法| TRY --> TEST --> PASS
-    PASS -->|下一轮重新判断| READ
-    TEST --> GRADE
+    START([开题入口]) --> PENDING{待增强事项尚未结清？}
+    PENDING -->|有| TODO_START["领取待办<br/>原成品回执及具体入库障碍"]
+    PENDING -->|无| THEME["全管线共用随机主题队列<br/>21类不放回抽取，用完重新洗牌"]
+    THEME --> SOURCE{独立开题来源交替}
+    SOURCE -->|自主经济想法| IDEA["主题定义、开放性例子和主动发散提示<br/>自主构思经济预测"]
+    SOURCE -->|已有 Alpha| GROUP["主题内随机分组，不放回轮换<br/>≤11条全量，较大候选池每组约10条"]
+    GROUP -->|有候选| CHOOSE["从候选组选择一条<br/>已选起点移出本轮候选池"]
+    GROUP -->|无候选| IDEA
+    TODO_START --> H["形成可检验的收益预测<br/>明确经济含义、条件、对象与度量"]
+    IDEA --> H
+    CHOOSE --> H
+    H --> REVIEW["独立复核、公式与设置自查"] --> TEST["首测或题内增强与对照"] --> RECEIPT["实际回测回执"]
+    RECEIPT --> FEEDBACK["阅读本题完整反馈，决定增强方向"] --> MORE{继续当前 Idea？}
+    MORE -->|继续| REVIEW
+    MORE -->|收口| CLOSE["收齐回执，登记结题原因<br/>关闭当前开题或待办"] --> START
+    RECEIPT --> GRADE{Excellent / Spectacular？}
     GRADE -->|是| CHECK{"自动入库检查"}
-    CHECK -->|检查未结| WAIT["继续回读"] --> CHECK
-    CHECK -->|通过| STORE["入库"]
-    CHECK -->|重复成品| DUP["保留已有回执"]
-    CHECK -->|实际未通过| TODO["待增强清单<br/>记录具体障碍"]
-    TODO -. 原研究收口后 .-> DONE
-    DONE -->|有新的经济假说与具体增强| TRY
-    DONE -->|清单已处理| END(["本题结束"])
-    PICK -->|已有结论或线索用尽| DONE
-
-    subgraph GUIDE["本轮可参考的三张小图 · 可合用，也可跳过"]
-        direction TB
-        S["Sharpe<br/>测排序、权重或某项经济判断的贡献<br/>→ 对照日均盈亏、波动和 Sharpe"]
-        T["Fitness 与换手<br/>正 Fitness 时，先按 12.5% 分母下限估空间<br/>→ 值得试再调仓，看收益代价与实际 Fitness"]
-        C["相关性<br/>削弱共同判断 → 看相关和双方收益怎样变<br/>组内比较或单测残差 → 看独有部分还有多少收益"]
-        S ~~~ T
-        T ~~~ C
-    end
-    TRY -. 按需参考 .-> GUIDE
-
-    classDef handoff fill:#e1f0e6,stroke:#38745e,color:#163c2e
-    class PASS handoff
+    CHECK -->|待检查| CHECK
+    CHECK -->|通过| STORE["直接入库，更新现役参照"]
+    CHECK -->|重复| KEEP["保留已有成品"]
+    CHECK -->|实际未通过| TODOS["加入待增强事项<br/>保留具体失败原因"]
+    TODOS -. 下次开题优先 .-> PENDING

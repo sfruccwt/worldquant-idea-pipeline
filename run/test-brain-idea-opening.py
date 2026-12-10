@@ -1,0 +1,197 @@
+"""Offline checks for V3 opening, candidate groups and deferred research priority."""
+from importlib.util import module_from_spec, spec_from_file_location
+from pathlib import Path
+import random
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import brain_idea_opening as opening
+
+CAMPAIGN = Path(__file__).resolve().parents[1] / 'output/alpha-idea-multi-agent-20261204/campaign.py'
+spec = spec_from_file_location('v3_campaign', CAMPAIGN)
+campaign = module_from_spec(spec)
+spec.loader.exec_module(campaign)
+
+
+def rejected(ident, family, *, state='complete'):
+    return {'id': ident, 'family': family, 'alpha': ident, 'state': state,
+            'detail': {'id': ident, 'grade': 'EXCELLENT', 'is': {'sharpe': 1.5}},
+            'admission': {'status': 'rejected', 'alpha': ident, 'reason': 'LOW_SUB_UNIVERSE_SHARPE',
+                          'failedChecks': ['LOW_SUB_UNIVERSE_SHARPE']}}
+
+
+class OpeningTests(unittest.TestCase):
+    def setUp(self):
+        self.rng = random.Random(20261210)
+        self.pools = {theme: [f'{theme}-{i}' for i in range(32)] for theme in range(1, 22)}
+
+    def test_shared_themes_and_alternation_survive_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            path = directory / 'openings.json'
+            themes, sources = [], []
+            for i in range(22):
+                worker = directory / ('a' if i % 2 else 'b')
+                with opening.transaction(path) as state:
+                    ticket = opening.claim(state, worker, self.pools, self.rng)
+                    themes.append(ticket['theme'])
+                    sources.append(ticket['source'])
+                # Claim after restart returns the same ticket and group.
+                with opening.transaction(path) as state:
+                    self.assertEqual(opening.claim(state, worker, self.pools), ticket)
+                    self.assertIsNone(opening.active_assignment(path, worker))
+                    selected = ticket['offeredAlphaIds'][0] if ticket['source'] == 'existingAlpha' else None
+                    opening.begin(state, worker, f'idea-{i}', selected)
+                self.assertEqual(opening.active_assignment(path, worker)['family'], f'idea-{i}')
+                with opening.transaction(path) as state:
+                    opening.close(state, worker, '研究已完成')
+            self.assertEqual(set(themes[:21]), set(range(1, 22)))
+            self.assertEqual(len(set(themes[:21])), 21)
+            self.assertNotEqual(themes[20], themes[21])
+            self.assertEqual(sources, ['autonomous', 'existingAlpha'] * 11)
+
+    def test_balanced_groups_and_used_starts(self):
+        self.assertEqual(list(map(len, opening.balanced_groups(range(11), self.rng))), [11])
+        self.assertEqual(list(map(len, opening.balanced_groups(range(12), self.rng))), [6, 6])
+        state = opening.empty_state()
+        alpha_ids = [str(i) for i in range(32)]
+        shown, chosen = set(), set()
+        for _ in range(4):
+            group, cycle = opening.draw_group(state, 3, alpha_ids, self.rng)
+            self.assertEqual(cycle, 1)
+            self.assertEqual(len(group), 8)
+            self.assertFalse(shown & set(group))
+            shown.update(group)
+            chosen.add(group[0])
+            state['alphaPools']['3']['used'].append(group[0])
+        self.assertEqual(shown, set(alpha_ids))
+        next_group, cycle = opening.draw_group(state, 3, alpha_ids, self.rng)
+        self.assertEqual(cycle, 2)
+        self.assertFalse(chosen & set(next_group))
+        remaining = next_group + sum(state['alphaPools']['3']['groupsRemaining'], [])
+        self.assertEqual(set(remaining), set(alpha_ids) - chosen)
+        self.assertEqual(len(remaining), 28)
+        small = opening.empty_state()
+        group, _ = opening.draw_group(small, 3, ['a', 'b'], self.rng)
+        small['alphaPools']['3']['used'].append(group[0])
+        self.assertEqual(opening.draw_group(small, 3, ['a', 'b'], self.rng)[0], group[1:])
+
+    def test_outstanding_offer_is_reserved_and_empty_pool_falls_back(self):
+        state = opening.empty_state()
+        state['openings'] = [{'theme': 3, 'phase': 'offered', 'offeredAlphaIds': ['a', 'b']}]
+        self.assertEqual(opening.draw_group(state, 3, ['a', 'b'], self.rng)[0], [])
+        state = opening.empty_state()
+        state['nextSource'] = 'existingAlpha'
+        with tempfile.TemporaryDirectory() as directory:
+            ticket = opening.claim(state, Path(directory), {}, self.rng)
+            self.assertEqual(ticket['source'], 'autonomous')
+            self.assertEqual(ticket['fallback'], 'noClassifiedAlpha')
+            self.assertEqual(state['nextSource'], 'existingAlpha')
+
+    def test_deferred_queue_takes_priority_across_executors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            a, b = Path(directory) / 'a', Path(directory) / 'b'
+            state = opening.empty_state()
+            first = opening.claim(state, a, self.pools, self.rng)
+            opening.begin(state, a, 'original')
+            jobs = [rejected('parent', 'original', state='running')]
+            opening.write(a / 'results-state.json', jobs)
+            with self.assertRaisesRegex(ValueError, 'Settle'):
+                opening.close(state, a, '尚在途')
+            jobs[0]['state'] = 'complete'
+            opening.write(a / 'results-state.json', jobs)
+            opening.close(state, a, '原题已完成')
+            remaining = list(state['themesRemaining'])
+            next_source = state['nextSource']
+            self.assertEqual(opening.claim(state, b, self.pools)['phase'], 'waitingForEnhancementTodos')
+            todo = opening.claim(state, a, self.pools)
+            self.assertEqual(todo['source'], 'enhancementTodo')
+            self.assertEqual(todo['todo']['id'], 'parent')
+            self.assertEqual(state['themesRemaining'], remaining)
+            self.assertEqual(state['nextSource'], next_source)
+            todo = opening.begin(state, a, 'enhancement')
+            with self.assertRaisesRegex(ValueError, 'claimed rejected direct parent'):
+                opening.validate_proposal(todo, {'id': 'child', 'family': 'enhancement', 'prediction': 'new'}, jobs)
+            metadata = opening.validate_proposal(todo, {'id': 'child', 'family': 'enhancement', 'prediction': 'new',
+                                                       'parent': 'parent', 'enhancementTodo': 'parent'}, jobs)
+            self.assertEqual(metadata['startingAlpha'], 'parent')
+            jobs.append(rejected('child', 'enhancement'))
+            opening.write(a / 'results-state.json', jobs)
+            opening.close(state, a, '已尝试，保留实际失败原因')
+            self.assertEqual(opening.claim(state, a, self.pools)['todo']['id'], 'child')
+            opening.close(state, a, '无其他有经济依据的改法')
+            next_open = opening.claim(state, b, self.pools, self.rng)
+            self.assertEqual(next_open['source'], next_source)
+            self.assertEqual(next_open['theme'], remaining[0])
+            self.assertNotEqual(first['theme'], next_open['theme'])
+
+    def test_begin_only_selects_offered_alpha_and_close_requires_registered_batch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            state = opening.empty_state()
+            state['nextSource'] = 'existingAlpha'
+            ticket = opening.claim(state, path, self.pools, self.rng)
+            with self.assertRaisesRegex(ValueError, 'offered group'):
+                opening.begin(state, path, 'idea', 'outside')
+            opening.begin(state, path, 'idea', ticket['offeredAlphaIds'][0])
+            opening.write(path / 'batch-001.json', [{'id': 'proposed', 'family': 'idea'}])
+            with self.assertRaisesRegex(ValueError, 'proposed'):
+                opening.close(state, path, '完整结题')
+
+    def test_registered_versions_keep_opening_provenance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workdir = Path(directory)
+            state = opening.empty_state()
+            ticket = opening.claim(state, workdir, self.pools, self.rng)
+            active = opening.begin(state, workdir, 'idea')
+            row = {'id': 'first', 'family': 'idea', 'role': 'candidate', 'prediction': '经济预测',
+                   'designReview': 'review', 'formulaReview': 'review', 'formula': 'rank(close)'}
+            batch = workdir / 'batch-001.json'
+            opening.write(batch, [dict(row, id='other', family='unclaimed'), row])
+            jobs = []
+            with patch.object(campaign.dispatch, 'STATE', workdir / 'results-state.json'), \
+                    patch.object(campaign.reserve, 'reference', return_value=([], [])):
+                campaign.register(jobs, {}, [batch], active_idea=active['family'], opening=active)
+            self.assertEqual([job['id'] for job in jobs], ['first'])
+            self.assertEqual(jobs[0]['openingId'], ticket['id'])
+            self.assertEqual(jobs[0]['openingTheme'], ticket['theme'])
+            self.assertEqual(jobs[0]['openingSource'], 'autonomous')
+
+    def test_dispatch_loop_respects_the_claim_not_slot_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workdir = Path(directory)
+            state_path = workdir / 'openings.json'
+            archive = workdir / 'brain-daily-submission' / 'old'
+            archive.mkdir(parents=True)
+            detail = {'id': 'history', 'author': 'account', 'dateCreated': '2026-01-01',
+                      'regular': {'code': 'rank(close)'}, 'is': {'sharpe': 1},
+                      'settings': campaign.research.BASE_SETTINGS | campaign.research.FULL_WINDOW}
+            opening.write(archive / 'account-latest.json', [detail])
+            opening.write(workdir / 'baseline.json', {'submitted': ['history'], 'reserve': []})
+            opening.write(workdir / 'slot-allocation.json', {'slots': 1, 'activeIdea': 'wrong-family'})
+            with (patch.object(campaign, 'HERE', workdir), patch.object(campaign, 'OUT', workdir),
+                  patch.object(campaign, 'OPENING_STATE', state_path),
+                  patch.object(campaign.reserve, 'reference', return_value=([detail], [])),
+                  patch.object(campaign.reserve, 'refresh_submitted'),
+                  patch.object(campaign.research, 'get', return_value={'body': {'id': 'account'}}),
+                  patch.object(campaign.research, 'account', return_value={}),
+                  patch.object(campaign, 'sample_activity'),
+                  patch.object(campaign.dispatch, 'stopped', return_value=False),
+                  patch.object(campaign.dispatch, 'send', side_effect=AssertionError('No simulation')),
+                  patch.object(campaign, 'register', return_value=[]) as register,
+                  patch.object(campaign.time, 'sleep', side_effect=InterruptedError('one loop'))):
+                with self.assertRaises(InterruptedError):
+                    campaign.run()
+                register.assert_not_called()
+                with opening.transaction(state_path) as state:
+                    opening.claim(state, workdir, self.pools, self.rng)
+                    opening.begin(state, workdir, 'assigned-family')
+                with self.assertRaises(InterruptedError):
+                    campaign.run()
+                self.assertEqual(register.call_args.args[3], 'assigned-family')
+                self.assertEqual(register.call_args.kwargs['opening']['family'], 'assigned-family')
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -10,7 +10,7 @@ STATE = (Path(__file__).resolve().parents[1] / 'output'
          / 'alpha-idea-multi-agent-20261204' / 'results-state.json')
 QUESTION = ('结合原 Idea、直接父版和历轮结果，这一轮最值得试什么，为什么？'
             '若单做探测，不同结果会怎样改变下一步或对原预测的判断？'
-            '原研究收口后，读取待增强事项，以明确经济预测和实际入库障碍发起下一轮。')
+            '本题收口后通过开题调度器关闭，再领取待增强事项或独立开题。')
 
 
 def enhancement_todos(jobs, decisions=None):

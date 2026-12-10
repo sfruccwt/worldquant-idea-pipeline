@@ -16,6 +16,7 @@ RUN = OUT.parent / 'run'
 sys.path.insert(0, str(RUN))
 import brain_parallel_reserve as reserve
 from brain_idea_feedback import enhancement_todos, feedback_entry
+from brain_idea_opening import DEFAULT_STATE, active_assignment, validate_proposal
 from brain_formula_preflight import describe, inspect_request
 from brain_simulation_usage import result_counts, sample_activity, record_usage
 
@@ -27,6 +28,17 @@ dispatch.PEER_STOP = HERE / 'STOP'
 ACTIVE = dispatch.ACTIVE | {'unresolved'}
 TARGET = 20
 FACTORIAL_STATUS = OUT / 'alpha-idea-factorial-20261205' / 'D' / 'status.json'
+OPENING_STATE = None
+
+
+def configure_workdir(workdir, opening_state):
+    global HERE, dispatch, research, ACTIVE, OPENING_STATE
+    HERE = Path(workdir).resolve()
+    HERE.mkdir(parents=True, exist_ok=True)
+    OPENING_STATE = Path(opening_state).resolve()
+    dispatch, research, _ = idea.load_transport(HERE)
+    dispatch.PEER_STOP = HERE / 'STOP'
+    ACTIVE = dispatch.ACTIVE | {'unresolved'}
 
 
 def load(name, default):
@@ -144,7 +156,7 @@ def parent_wait_reason(parent_id, known, archived_detail):
     return f"No matching result for {parent.get('duplicateOf', parent_id)}"
 
 
-def register(jobs, history, batches, active_idea=None, *, account_details=None):
+def register(jobs, history, batches, active_idea=None, *, account_details=None, opening=None):
     known = {job['id']: job for job in jobs}
     seen = {research.request_key(job['request']): job['id'] for job in jobs
             if job['state'] not in {'duplicate', 'superseded'}
@@ -175,6 +187,7 @@ def register(jobs, history, batches, active_idea=None, *, account_details=None):
                 if not local_formula_error(recorded) or all(
                         recorded.get(key) == value for key, value in proposal.items()):
                     continue
+            opening_metadata = validate_proposal(opening, proposal, jobs) if opening else {}
             parent = proposal.get('parent')
             if parent and (reason := parent_wait_reason(parent, known, archived_detail)):
                 waiting.append({'id': proposal['id'], 'family': proposal['family'],
@@ -197,7 +210,7 @@ def register(jobs, history, batches, active_idea=None, *, account_details=None):
                     raise ValueError(f"Parent comparison settings differ for {proposal['id']}: {sorted(scope_changes)}")
             request = {'type': 'REGULAR', 'regular': proposal['formula'], 'settings': settings}
             preflight = inspect_request(request)
-            job = {**proposal, 'request': request, 'registeredAt': research.now(),
+            job = {**proposal, **opening_metadata, 'request': request, 'registeredAt': research.now(),
                    'operatorCount': preflight['operatorCount']}
             if preflight['errors']:
                 job.update(state='invalid_formula', formulaPreflight=preflight,
@@ -277,7 +290,9 @@ def run(batch=None):
 
     while True:
         allocation = load('slot-allocation.json', {'slots': 0})
-        active_idea = allocation.get('activeIdea')
+        opening = active_assignment(OPENING_STATE, HERE) if OPENING_STATE is not None else None
+        active_idea = (opening['family'] if opening else None) if OPENING_STATE is not None else allocation.get('activeIdea')
+        can_open = OPENING_STATE is None or opening is not None
         shutdown = allocation.get('shutdown', {})
         drain_at = datetime.fromisoformat(shutdown['drainAt']).timestamp() if shutdown else float('inf')
         pause_at = datetime.fromisoformat(shutdown['pauseAt']).timestamp() if shutdown else float('inf')
@@ -288,9 +303,9 @@ def run(batch=None):
             next_activity_check = time.time() + 300
         view = progress(jobs, baseline, slots, active_idea)
         enough = len(view['admitted']) >= TARGET
-        if not enough and not draining and not dispatch.stopped():
+        if can_open and not enough and not draining and not dispatch.stopped():
             batches = [batch] if batch else sorted(HERE.glob('batch-*.json'))
-            waiting_parents = register(jobs, history, batches, active_idea, account_details=account_details)
+            waiting_parents = register(jobs, history, batches, active_idea, account_details=account_details, opening=opening)
         for job in jobs:
             if time.time() >= pause_at:
                 break
@@ -330,7 +345,7 @@ def run(batch=None):
         save('checkpoint.json', view)
         if draining:
             handoff_current_round(view)
-        if not enough and not draining and not dispatch.stopped():
+        if can_open and not enough and not draining and not dispatch.stopped():
             free = max(0, slots - len(view['inflight']))
             ready = [job for job in jobs if job['state'] in {'planned', 'throttled'}
                      and (scoped is None or job['id'] in scoped)
@@ -349,9 +364,12 @@ def run(batch=None):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--workdir', type=Path, required=True, help='V3 executor run directory')
+    parser.add_argument('--opening-state', type=Path, default=DEFAULT_STATE, help='Shared V3 opening state, common to all executors')
     parser.add_argument('--baseline', action='store_true')
     parser.add_argument('--finish-batch', type=Path)
     args = parser.parse_args()
+    configure_workdir(args.workdir, args.opening_state)
     batch = (HERE / args.finish_batch).resolve() if args.finish_batch else None
     if batch and (batch.parent != HERE or not batch.match('batch-*.json') or not batch.is_file()):
         parser.error('--finish-batch requires an existing batch in this run directory')
