@@ -15,7 +15,7 @@ OUT = HERE.parent
 RUN = OUT.parent / 'run'
 sys.path.insert(0, str(RUN))
 import brain_parallel_reserve as reserve
-from brain_idea_feedback import feedback_entry
+from brain_idea_feedback import enhancement_todos, feedback_entry
 from brain_formula_preflight import describe, inspect_request
 from brain_simulation_usage import result_counts, sample_activity, record_usage
 
@@ -71,8 +71,42 @@ def progress(jobs, baseline, slots, active_idea=None):
             'localFormulaErrors': [{'id': job['id'], 'family': job['family'],
                                     'reason': job.get('disposition')}
                                    for job in jobs if local_formula_error(job)],
-            'pendingAdmissions': [job['id'] for job in jobs if job['state'] == 'complete'
-                                  and job.get('admission', {}).get('status') == 'pending']}
+            'pendingAdmissions': [job['id'] for job in jobs if admission_pending(job)],
+            'enhancementTodos': enhancement_todos(jobs, load('enhancement-decisions.json', {}))}
+
+
+def measured_result(job):
+    if job['state'] == 'complete':
+        return job.get('detail')
+    if job['state'] in {'duplicate', 'platform_reused'}:
+        detail = job.get('returnedDetail')
+        if (detail and detail.get('is')
+                and research.actual_key(detail) == research.request_key(job['request'])):
+            return detail
+    return None
+
+
+def admission_pending(job):
+    detail = measured_result(job)
+    if not detail or detail.get('grade') not in research.QUALITY:
+        return False
+    previous = job.get('admission') or {}
+    return (previous.get('status') in (None, 'pending')
+            or previous.get('status') == 'ineligible')
+
+
+def evaluate_admission(job, get, *, allow_platform_check=True):
+    """Evaluate every measured high-grade result, regardless of its research role."""
+    if not admission_pending(job) or time.time() < job.get('checkDue', 0):
+        return False
+    if not allow_platform_check and (job.get('admission') or {}).get('coexistenceChecked'):
+        return False
+    detail = measured_result(job)
+    job.update(alpha=detail['id'], detail=detail, reserveByAlpha=True)
+    job['admission'] = reserve.admit({**job, 'state': 'complete'}, get, HERE,
+                                    current_idea=True, allow_platform_check=allow_platform_check)
+    job['checkDue'] = time.time() + 20
+    return True
 
 
 def handoff_current_round(view):
@@ -148,6 +182,12 @@ def register(jobs, history, batches, active_idea=None, *, account_details=None):
                 continue
             if not proposal['designReview'] or not proposal['formulaReview']:
                 raise ValueError(f"Missing independent review for {proposal['id']}")
+            todo = proposal.get('enhancementTodo')
+            if todo:
+                if parent != todo or not any(item['id'] == todo for item in enhancement_todos(jobs)):
+                    raise ValueError(f"Enhancement todo must refer to the rejected direct parent: {proposal['id']}")
+                if not str(proposal.get('prediction') or '').strip():
+                    raise ValueError(f"Missing economic prediction for {proposal['id']}")
             base = known[parent]['request']['settings'] if parent else research.BASE_SETTINGS
             settings = base | proposal.get('settings', {})
             if parent:
@@ -251,50 +291,29 @@ def run(batch=None):
         if not enough and not draining and not dispatch.stopped():
             batches = [batch] if batch else sorted(HERE.glob('batch-*.json'))
             waiting_parents = register(jobs, history, batches, active_idea, account_details=account_details)
-        approvals = load('admission-reviews.json', {})
         for job in jobs:
-            if scoped is not None and job['id'] not in scoped:
-                continue
             if time.time() >= pause_at:
                 break
-            if job['state'] in {'sending', 'uncertain', 'unresolved'} and time.time() >= job.get('reconcileDue', 0):
-                dispatch.reconcile(job, jobs)
-                job['reconcileDue'] = time.time() + 90
-            if job['state'] in {'running', 'awaiting_detail'}:
-                dispatch.receive(job, jobs)
-            if job['state'] != 'complete' or enough or draining:
-                continue
-            if active_idea is not None and job['family'] != active_idea:
-                continue
-            approval = approvals.get(job['id'])
-            previous = job.get('admission', {})
-            promoted = approval and approval.get('promoteControl') and job.get('role') == 'control'
-            reconsider = previous.get('status') == 'rejected' or (previous.get('status') == 'ineligible' and promoted)
-            replaced_review = reconsider and approval != job.get('admissionReview')
-            if previous.get('status') in (None, 'pending') or replaced_review and approval:
-                detail = job['detail']
-                if (job.get('role') == 'control' and not promoted) or detail.get('grade') not in research.QUALITY:
-                    job['admission'] = {'status': 'ineligible', 'reason': 'control or grade'}
-                elif not approval or time.time() < job.get('checkDue', 0):
-                    continue
-                else:
-                    job['reserveByAlpha'] = True
-                    job['admissionReview'] = approval
-                    job['admission'] = reserve.admit(job, get, HERE, current_idea=True,
-                                                    allow_platform_check=time.time() >= next_check)
-                    job['checkDue'] = max(time.time() + 20, next_check + 4)
-                    if job['admission']['status'] == 'admitted':
-                        print('ADMITTED', job['id'], job['alpha'], detail['grade'], flush=True)
-                        enough = len(progress(jobs, baseline, slots)['admitted']) >= TARGET
+            if scoped is None or job['id'] in scoped:
+                if job['state'] in {'sending', 'uncertain', 'unresolved'} and time.time() >= job.get('reconcileDue', 0):
+                    dispatch.reconcile(job, jobs)
+                    job['reconcileDue'] = time.time() + 90
+                if job['state'] in {'running', 'awaiting_detail'}:
+                    dispatch.receive(job, jobs)
+            if evaluate_admission(job, get, allow_platform_check=time.time() >= next_check):
+                if job['admission']['status'] == 'admitted':
+                    print('ADMITTED', job['id'], job['alpha'], job['detail']['grade'], flush=True)
                 dispatch.save(jobs)
         view = progress(jobs, baseline, slots, active_idea)
-        if (enough or draining or dispatch.stopped()) and (not view['inflight'] or time.time() >= pause_at):
+        enough = len(view['admitted']) >= TARGET
+        settled = not view['inflight'] and not view['pendingAdmissions']
+        if (enough or draining or dispatch.stopped()) and (settled or time.time() >= pause_at):
             if not draining and not view['inflight']:
                 reserve.refresh_submitted(research.get)
             save('reserve-readback.json', snapshot(*reserve.reference()))
             view = progress(jobs, baseline, slots, active_idea)
             view['waitingParents'] = waiting_parents
-            complete = len(view['admitted']) >= TARGET and not view['inflight']
+            complete = len(view['admitted']) >= TARGET and not view['inflight'] and not view['pendingAdmissions']
             if draining or dispatch.stopped() or complete:
                 view['phase'] = 'completed' if complete else 'paused'
                 if not complete:

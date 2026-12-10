@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from brain_idea_feedback import read_feedback
+from brain_idea_feedback import enhancement_todos, read_feedback
 
 
 CAMPAIGN = Path(__file__).resolve().parents[1] / 'output/alpha-idea-multi-agent-20261204/campaign.py'
@@ -229,6 +229,124 @@ class RegistrationTests(unittest.TestCase):
                 self.assertFalse(campaign.progress(jobs, {'submitted': [], 'reserve': []}, 3)['localFormulaErrors'])
                 self.assertEqual(campaign.research.read(root / 'results-state.json'), jobs)
                 self.assertFalse((root / 'command.json').exists())
+
+
+class AutomaticAdmissionTests(unittest.TestCase):
+    def measured(self, ident, role='candidate', grade='SPECTACULAR'):
+        req = request('rank(close)')
+        return {**proposal(ident, req['regular'], role=role), 'state': 'complete',
+                'request': req, 'alpha': ident,
+                'detail': {'id': ident, 'grade': grade, 'regular': {'code': req['regular']},
+                           'is': {}, 'settings': req['settings'] | campaign.research.FULL_WINDOW}}
+
+    def test_all_high_grade_roles_checked_without_nomination(self):
+        control = self.measured('control', 'control')
+        candidate = self.measured('candidate', grade='EXCELLENT')
+        low = self.measured('low', grade='GOOD')
+        control['admission'] = {'status': 'ineligible', 'reason': 'control or grade'}
+        with patch.object(campaign.reserve, 'admit', side_effect=[
+                {'status': 'admitted', 'alpha': 'control'},
+                {'status': 'rejected', 'alpha': 'candidate', 'reason': '逐对相关未通过',
+                 'pairs': [{'against': 'old', 'r': .72, 'allowed': False}]}]) as admit:
+            self.assertTrue(campaign.evaluate_admission(control, None))
+            self.assertTrue(campaign.evaluate_admission(candidate, None))
+            self.assertFalse(campaign.evaluate_admission(low, None))
+            self.assertFalse(campaign.evaluate_admission(control, None))
+            self.assertEqual(admit.call_count, 2)
+            self.assertTrue(admit.call_args_list[0].args[0]['reserveByAlpha'])
+        self.assertEqual(enhancement_todos([control, candidate, low])[0]['conflicts'][0]['against'], 'old')
+
+    def test_basic_failure_includes_actual_check_and_is_deferred(self):
+        job = self.measured('subpool', role='control')
+        job['detail']['is']['checks'] = [
+            {'name': name, 'result': 'PASS'} for name in sorted(campaign.reserve.BASIC_CHECKS)
+            if name != 'LOW_SUB_UNIVERSE_SHARPE'
+        ] + [{'name': 'LOW_SUB_UNIVERSE_SHARPE', 'result': 'FAIL', 'value': .68, 'limit': .85}]
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(campaign, 'HERE', Path(directory)):
+                campaign.evaluate_admission(job, lambda path: self.fail('Failed basic check must not call BRAIN'))
+            self.assertEqual(job['admission']['failedChecks'], [
+                {'name': 'LOW_SUB_UNIVERSE_SHARPE', 'result': 'FAIL', 'value': .68, 'limit': .85}])
+            state = Path(directory) / 'results-state.json'
+            campaign.research.write(state, [job])
+            todo = read_feedback(state, 'test')['enhancementTodos'][0]
+            self.assertEqual(todo['id'], 'subpool')
+            self.assertEqual(todo['failedChecks'], job['admission']['failedChecks'])
+            campaign.research.write(state.with_name('enhancement-decisions.json'),
+                                    {'subpool': {'decision': 'close', 'reason': 'No economically grounded change'}})
+            self.assertEqual(read_feedback(state, 'test')['enhancementTodos'], [])
+
+    def test_pending_and_duplicate_do_not_create_enhancement_todos(self):
+        pending = self.measured('pending')
+        duplicate = self.measured('duplicate')
+        duplicate['admission'] = {'status': 'rejected', 'alpha': 'duplicate',
+                                  'reason': 'same_formula_settings existing'}
+        with patch.object(campaign.reserve, 'admit', return_value={
+                'status': 'pending', 'alpha': 'pending', 'reason': '等待完整检查'}) as admit:
+            campaign.evaluate_admission(pending, None)
+            self.assertTrue(campaign.admission_pending(pending))
+            self.assertFalse(campaign.evaluate_admission(pending, None))
+            self.assertEqual(admit.call_count, 1)
+        self.assertEqual(enhancement_todos([pending, duplicate]), [])
+
+    def test_target_met_still_checks_unprocessed_receipts(self):
+        first = self.measured('first')
+        first['admission'] = {'status': 'admitted', 'alpha': 'first'}
+        control = self.measured('late-control', 'control')
+        for job in (first, control):
+            job['detail'].update(author='account', dateCreated='2026-01-01')
+        active = [{'alpha': 'first', 'detail': first['detail']}]
+
+        def admit(job, *_args, **_kwargs):
+            active.append({'alpha': job['alpha'], 'detail': job['detail']})
+            return {'status': 'admitted', 'alpha': job['alpha']}
+
+        with tempfile.TemporaryDirectory() as directory:
+            workdir = Path(directory)
+            archive = workdir / 'brain-daily-submission' / 'old'
+            archive.mkdir(parents=True)
+            campaign.research.write(archive / 'account-latest.json', [first['detail']])
+            campaign.research.write(workdir / 'baseline.json', {'submitted': [], 'reserve': []})
+            campaign.research.write(workdir / 'results-state.json', [first, control])
+            with (patch.object(campaign, 'HERE', workdir), patch.object(campaign, 'OUT', workdir),
+                  patch.object(campaign, 'TARGET', 1),
+                  patch.object(campaign.reserve, 'reference', side_effect=lambda: ([], active)),
+                  patch.object(campaign.reserve, 'refresh_submitted'),
+                  patch.object(campaign.reserve, 'admit', side_effect=admit) as check,
+                  patch.object(campaign.research, 'get', return_value={'body': {'id': 'account'}}),
+                  patch.object(campaign.research, 'account', return_value={}),
+                  patch.object(campaign.research, 'api'),
+                  patch.object(campaign, 'sample_activity'),
+                  patch.object(campaign, 'record_usage'),
+                  patch.object(campaign, 'handoff_current_round'),
+                  patch.object(campaign.dispatch, 'STATE', workdir / 'results-state.json'),
+                  patch.object(campaign.dispatch, 'stopped', return_value=False),
+                  patch.object(campaign.dispatch, 'send', side_effect=AssertionError('No new simulation'))):
+                campaign.run()
+                self.assertEqual(check.call_count, 1)
+                self.assertEqual(check.call_args.args[0]['id'], 'late-control')
+            checkpoint = campaign.research.read(workdir / 'checkpoint.json')
+            self.assertEqual(checkpoint['phase'], 'completed')
+            self.assertEqual(checkpoint['pendingAdmissions'], [])
+            self.assertEqual(set(checkpoint['admitted']), {'first', 'late-control'})
+
+    def test_deferred_start_requires_its_own_reviewed_prediction(self):
+        parent = self.measured('parent', role='control')
+        parent['admission'] = {'status': 'rejected', 'alpha': 'parent', 'reason': '子池不足'}
+        row = proposal('new', 'rank(open)', parent='parent', enhancementTodo='parent')
+        with tempfile.TemporaryDirectory() as directory:
+            batch = Path(directory) / 'batch.json'
+            campaign.research.write(batch, [row])
+            with patch.object(campaign.dispatch, 'STATE', batch.with_name('results-state.json')), \
+                    patch.object(campaign.reserve, 'reference', return_value=([], [])):
+                with self.assertRaisesRegex(ValueError, 'Missing economic prediction'):
+                    campaign.register([parent], {}, [batch])
+                row['prediction'] = 'A new, independently reviewed economic prediction'
+                campaign.research.write(batch, [row])
+                jobs = [parent]
+                campaign.register(jobs, {}, [batch])
+                self.assertEqual(jobs[1]['state'], 'planned')
+                self.assertEqual(enhancement_todos(jobs)[0]['followUps'], ['new'])
 
 
 if __name__ == '__main__':

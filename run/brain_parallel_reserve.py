@@ -19,6 +19,7 @@ REQUIRED_CHECKS = {
     'MATCHES_COMPETITION',
 }
 
+BASIC_CHECKS = REQUIRED_CHECKS - {'SELF_CORRELATION', 'MATCHES_COMPETITION'}
 
 @lru_cache(maxsize=1)
 def policy():
@@ -214,8 +215,13 @@ def admit(job, get, workdir, *, current_idea=False, mechanism_replacements=None,
         rules.write(path, result)
         return result
 
-    if detail.get('grade') not in rules.QUALITY or not rules.brain.is_pass({**job, 'metrics': detail['is']}):
-        return record('rejected', reason='基础检查或评级未达标')
+    if detail.get('grade') not in rules.QUALITY:
+        return record('rejected', reason='评级未达标')
+    if not rules.brain.is_pass({**job, 'metrics': detail['is']}):
+        checks = {row['name']: row for row in detail['is'].get('checks', [])}
+        failed = [checks.get(name, {'name': name, 'result': 'MISSING'})
+                  for name in sorted(BASIC_CHECKS) if checks.get(name, {}).get('result') != 'PASS']
+        return record('rejected', reason='基础检查未通过', failedChecks=failed)
 
     def platform_check():
         receipt = get(f'/alphas/{alpha}/check')
@@ -224,8 +230,11 @@ def admit(job, get, workdir, *, current_idea=False, mechanism_replacements=None,
         checks = {row['name']: row['result'] for row in rows}
         if receipt.get('status') != 200 or not REQUIRED_CHECKS.issubset(checks) or 'PENDING' in checks.values():
             return receipt, {'status': 'pending', 'alpha': alpha, 'reason': '等待完整检查'}
-        if any(value != 'PASS' and (name, value) != ('SELF_CORRELATION', 'ERROR') for name, value in checks.items()):
-            return receipt, record('rejected', reason='平台完整检查未通过', fullCheck=receipt)
+        failed = [row for row in rows if row['result'] != 'PASS'
+                  and (row['name'], row['result']) != ('SELF_CORRELATION', 'ERROR')]
+        if failed:
+            return receipt, record('rejected', reason='平台完整检查未通过',
+                                   failedChecks=failed, fullCheck=receipt)
         return receipt, None
 
     check = None

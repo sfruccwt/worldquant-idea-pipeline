@@ -9,7 +9,39 @@ from urllib.parse import quote
 STATE = (Path(__file__).resolve().parents[1] / 'output'
          / 'alpha-idea-multi-agent-20261204' / 'results-state.json')
 QUESTION = ('结合原 Idea、直接父版和历轮结果，这一轮最值得试什么，为什么？'
-            '若单做探测，不同结果会怎样改变下一步或对原预测的判断？')
+            '若单做探测，不同结果会怎样改变下一步或对原预测的判断？'
+            '原研究收口后，读取待增强事项，以明确经济预测和实际入库障碍发起下一轮。')
+
+
+def enhancement_todos(jobs, decisions=None):
+    """Derive deferred research starts from actual admission failures."""
+    decisions = decisions or {}
+    todos = {}
+    seen = {job.get('alpha') for job in jobs if (job.get('admission') or {}).get('status') == 'admitted'}
+    for job in jobs:
+        outcome = job.get('admission') or {}
+        detail = job.get('detail') or job.get('returnedDetail') or {}
+        if outcome.get('status') != 'rejected' or detail.get('grade') not in {'EXCELLENT', 'SPECTACULAR'}:
+            continue
+        issues = outcome.get('issues') or [outcome.get('reason', '')]
+        if any(reason.startswith(('same_id ', 'same_formula_settings ')) for reason in issues):
+            continue
+        alpha = outcome['alpha']
+        if alpha in seen:
+            continue
+        seen.add(alpha)
+        decision = decisions.get(job['id']) or {}
+        if decision.get('decision') == 'close' and str(decision.get('reason') or '').strip():
+            continue
+        todos[alpha] = {
+            'id': job['id'], 'alpha': alpha, 'family': job['family'],
+            'grade': detail['grade'], 'reason': outcome.get('reason'),
+            'failedChecks': outcome.get('failedChecks', []),
+            'conflicts': [pair for pair in outcome.get('pairs', []) if not pair.get('allowed')],
+            'issues': issues,
+            'followUps': [row['id'] for row in jobs if row.get('enhancementTodo') == job['id']],
+        }
+    return list(todos.values())
 
 
 def feedback_entry(state_path, family):
@@ -35,6 +67,9 @@ def read_feedback(state_path, family):
     notes = Path(entry['notes'])
     entry['roundNotes'] = notes.read_text(encoding='utf-8-sig') if notes.is_file() else ''
     entry['versions'] = versions
+    decision_path = state_path.with_name('enhancement-decisions.json')
+    decisions = json.loads(decision_path.read_text(encoding='utf-8-sig')) if decision_path.is_file() else {}
+    entry['enhancementTodos'] = [item for item in enhancement_todos(jobs, decisions) if item['family'] == family]
     entry['waitingParents'] = waiting
     # Earlier campaigns sometimes named an existing Alpha or a version in another family.
     by_id = {job['id']: job for job in jobs}

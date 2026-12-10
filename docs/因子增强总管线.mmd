@@ -1,15 +1,25 @@
 flowchart TB
-    START["从经济想法或字段形成首版，取得回执<br/>也可从经济逻辑清楚的已有 Alpha 起步"]
+    START["从经济想法或字段形成首版，取得回执<br/>旧 Alpha 作基线：原预测明确，完整原式只检验该预测"]
     READ["读原 Idea、父版和历轮完整回执"]
     PICK{"这轮还有什么值得试？"}
     TRY["提出改法或对照，说明理由<br/>可合成、切割、加增量信息、调参，也可自选<br/>单做探测时，不同结果会怎样改变下一步或机制判断？"]
     TEST["复用可比回执，或复核后回测<br/>与直接父版或指定对照比较"]
     PASS["轮间交接<br/>留下版本、完整回执、结论和仍未解的问题"]
-    DONE(["本题收口<br/>保存结论，合格成品按规则入库"])
+    DONE["原研究收口，读取待增强清单"]
 
     START --> READ --> PICK
+    START --> GRADE{"Excellent / Spectacular？"}
     PICK -->|有具体想法| TRY --> TEST --> PASS
     PASS -->|下一轮重新判断| READ
+    TEST --> GRADE
+    GRADE -->|是| CHECK{"自动入库检查"}
+    CHECK -->|检查未结| WAIT["继续回读"] --> CHECK
+    CHECK -->|通过| STORE["入库"]
+    CHECK -->|重复成品| DUP["保留已有回执"]
+    CHECK -->|实际未通过| TODO["待增强清单<br/>记录具体障碍"]
+    TODO -. 原研究收口后 .-> DONE
+    DONE -->|有新的经济假说与具体增强| TRY
+    DONE -->|清单已处理| END(["本题结束"])
     PICK -->|已有结论或线索用尽| DONE
 
     subgraph GUIDE["本轮可参考的三张小图 · 可合用，也可跳过"]
