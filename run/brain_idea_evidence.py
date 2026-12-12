@@ -415,7 +415,7 @@ def origins(state, folders=(), field_prefixes=None):
     return report
 
 
-def prior_exposure(target, controls):
+def prior_replica(target, controls):
     """Estimate slopes on earlier years only. The replica receives no fitted intercept."""
     years, predicted = {}, []
     for year, now in controls.groupby(controls.index.year):
@@ -438,16 +438,44 @@ def prior_exposure(target, controls):
                             'slopes': dict(zip(controls.columns, beta.tolist())),
                             'targetMeanBp': float(outcome.mean()), 'fittedMeanBp': float(replica.mean()),
                             'remaining': mean_spread(outcome - replica)}
-    if not predicted:
+    return years, pd.concat(predicted) if predicted else pd.Series(dtype=float)
+
+
+def prior_exposure(target, controls):
+    years, proxy = prior_replica(target, controls)
+    if proxy.empty:
         return {'years': {}, 'reason': '没有更早年份的数据可识别各对照的独立载荷。'}
-    proxy = pd.concat(predicted)
     outcome = target.loc[proxy.index]
     diff = outcome - proxy
     report = {'years': years, 'days': len(outcome), 'targetMeanBp': float(outcome.mean()),
-              'fittedMeanBp': float(proxy.mean()), 'remaining': mean_spread(diff)}
+              'fittedMeanBp': float(proxy.mean()), 'remaining': mean_spread(diff),
+              'remaining60': mean_spread(diff, 60)}
     if len(diff) > 1 and outcome.var() > 0:
         report['varianceReduction'] = float(1 - diff.var() / outcome.var())
     return report
+
+
+def opposing_weights(first, second, controls):
+    """Split two equal-notional books into their average and half-difference."""
+    avg = (first + second) / 2
+    tilt = (first - second) / 2
+    out = {'first': first.name, 'second': second.name, 'days': len(tilt),
+           'halfDifference': {**mean_spread(tilt, 60), 'dailySdBp': float(tilt.std())},
+           'priorHalfDifference': prior_exposure(tilt, controls)}
+    if first.std() > 0 and second.std() > 0:
+        out['correlation'] = float(first.corr(second))
+    if avg.var() + tilt.var() > 0:
+        out['varianceShareOfAverage'] = float(avg.var() / (avg.var() + tilt.var()))
+    _, x = prior_replica(first, controls)
+    _, y = prior_replica(second, controls)
+    if len(x) > 1:
+        a, b = first.loc[x.index] - x, second.loc[y.index] - y
+        out['remainingDays'] = len(a)
+        out['firstRemaining'] = mean_spread(a, 60)
+        out['secondRemaining'] = mean_spread(b, 60)
+        if min(a.std(), b.std()) > 0:
+            out['remainingCorrelation'] = float(a.corr(b))
+    return out
 
 
 def compare_basket(jobs, targets, controls, folders, subtract=None):
@@ -495,6 +523,8 @@ def compare_basket(jobs, targets, controls, folders, subtract=None):
         report['scope'] += '先从等权目标中减去指定原版，再用对照解释逐日差额。差额未重新归一化，不代表单独投资的收益。'
     else:
         report['equalBook'] = paired(refs.mean(axis=1), product)
+        if len(targets) == 2:
+            report['twoBooks'] = opposing_weights(common[targets[0]], common[targets[1]], refs)
     report['priorExposure'] = prior_exposure(product, refs)
     return report
 

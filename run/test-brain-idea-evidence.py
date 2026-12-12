@@ -10,7 +10,8 @@ import pandas as pd
 from brain_formula_preflight import operator_count
 from brain_idea_evidence import (compare_basket, compare_jobs, daily_bp, mean_spread, origins,
                                  paired, prior_exposure, prior_book, compare_inventory, concurrent_conflicts,
-                                 field_usage, split_by_fields, swap_effect, admission_sensitivity)
+                                 field_usage, split_by_fields, swap_effect, admission_sensitivity,
+                                 opposing_weights)
 from brain_idea_feedback import (brief, feedback_entry, missing_guard_hint, read_feedback,
                                  history_concentrations, recurring_guards, sign_comparisons)
 from brain_simulation_usage import in_flight_time
@@ -274,6 +275,23 @@ class CrossIdeaTests(unittest.TestCase):
         self.assertAlmostEqual(report['fittedMeanBp'], 6.)
         self.assertAlmostEqual(report['remaining']['meanBp'], 6.)
         self.assertEqual(prior_exposure(y, x.assign(c=x.b))['years'], {})
+
+    def test_complementary_tilts_cancel_in_average_not_in_each_book(self):
+        dates = pd.date_range('2021-12-28', periods=8)
+        base = pd.Series([-1., 1., -1., 1.] * 2, index=dates)
+        tilt = pd.Series([-1., -1., 1., 1.] * 2, index=dates)
+        controls = base.to_frame('original')
+        first, second = base + tilt, base - tilt
+        result = opposing_weights(first, second, controls)
+        self.assertAlmostEqual(result['correlation'], 0.)
+        self.assertAlmostEqual(result['varianceShareOfAverage'], .5)
+        self.assertAlmostEqual(result['halfDifference']['dailySdBp'], tilt.std())
+        self.assertAlmostEqual(result['remainingCorrelation'], -1.)
+        self.assertEqual(result['remainingDays'], 4)
+        self.assertAlmostEqual(result['priorHalfDifference']['remaining']['meanBp'], 0.)
+        other = opposing_weights(base, base, controls)
+        self.assertNotIn('remainingCorrelation', other)
+        self.assertEqual(other['halfDifference']['dailySdBp'], 0.)
 
     def test_difference_uses_the_base_calendar_and_keeps_original_units(self):
         with TemporaryDirectory() as tmp:

@@ -177,6 +177,10 @@ python $research --state $state --targets CHANGED_ID --subtract BASE_ID --contro
 
 只读取本地日盈亏。缺一条就列出缺失的 Alpha，避免悄悄改动组合。对照选择、覆盖、设置变化、交易成本和筛选历史都影响结果。联合信号先与两个单项对照及其组合比较，若仅有单项暴露和风险变化能解释的收益，就不据此主张额外的交互机制。要归到具体股票和事件，还需逐股仓位或独立重建并检验其与原策略的联动。
 
+当 `--targets` 恰好指定两条策略且没有 `--subtract` 时，另给 `twoBooks`。把两条的等权均值记为 C，两条的差额除以二记为 D，按第一条减第二条计算。原两条逐日等于 C+D 和 C−D。`halfDifference` 给出 D 的日均、波动与 60 阶区间。用过去年份的对照组合载荷分别扣除两条策略的共同暴露，`remainingCorrelation` 衡量随后年份剩余盈亏是否互相抵消。`priorHalfDifference` 直接对 D 做相同估计。
+
+`varianceShareOfAverage` 等于 C 的方差除以 C 和 D 的方差之和，分母恰好等于原两条方差的平均值。这个比例描述这两条策略分开和合并时的风险差异。某条原版能解释合并后多少波动，另看 `priorExposure.varianceReduction`。载荷不带入回归截距，`remaining` 与 `remaining60` 给出同一净差额在 20 阶与 60 阶的区间。两个版本的股票权重如何归一、是否有持仓截断、两边信号是否互补，都要结合具体回执解释。
+
 ### 衡量已有储备能复现多少
 
 ```powershell
