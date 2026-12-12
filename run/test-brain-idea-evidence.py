@@ -10,7 +10,7 @@ import pandas as pd
 from brain_formula_preflight import operator_count
 from brain_idea_evidence import (compare_basket, compare_jobs, daily_bp, mean_spread, origins,
                                  paired, prior_exposure, prior_book, compare_inventory, concurrent_conflicts,
-                                 field_usage, split_by_fields, swap_effect)
+                                 field_usage, split_by_fields, swap_effect, admission_sensitivity)
 from brain_idea_feedback import (brief, feedback_entry, missing_guard_hint, read_feedback,
                                  history_concentrations, recurring_guards, sign_comparisons)
 from brain_simulation_usage import in_flight_time
@@ -20,6 +20,44 @@ def version(name, returns, parent=None):
     return dict(id=name, family='idea', state='complete', parent=parent, prediction=name,
                 detail={'id': name.upper(), 'settings': {'decay': 4}, 'regular': {'code': name},
                         'is': {'returns': returns, 'sharpe': 1, 'bookSize': 20000}})
+
+
+class AdmissionSensitivityTests(unittest.TestCase):
+    def test_exception_direction_and_common_calendar(self):
+        dates = pd.bdate_range('2020-01-02', periods=800)
+        x = pd.Series([-1., 1.] * 400, index=dates)
+        y = x.copy()
+        y.iloc[0] = 40.
+        y = y.drop(dates[250])
+        job = version('a', .10)
+        p = dict(r=x.corr(y), start='2020-01-02', end=str(dates[-1].date()), days=799,
+                 comparable=True, candidateSharpe=1., counterpartSharpe=1.2, allowed=True)
+        job['admission'] = dict(status='admitted', pairs=[dict(p, against='B', group='submitted'),
+                                                          dict(p, against='C', group='reserve')])
+        curves = dict(A=x, B=y, C=y)
+        result = admission_sensitivity(job, curves)
+        self.assertEqual(result['exempt'], 1)
+        self.assertEqual(result['nearest']['against'], 'B')
+        self.assertEqual([r['period'] for r in result['omitDay']['blocked']], ['2020-01-02'])
+        self.assertEqual([r['period'] for r in result['omitQuarter']['blocked']], ['2020Q1'])
+        self.assertAlmostEqual(result['omitQuarter']['blocked'][0]['r'], 1.)
+        self.assertEqual(result['omitDay']['blocked'][0]['conflicts'], 1)
+        job['admission']['pairs'][0]['candidateSharpe'] = 1.4
+        self.assertEqual(admission_sensitivity(job, curves)['exempt'], 2)
+        with self.assertRaisesRegex(ValueError, 'reproduce'):
+            admission_sensitivity(job, dict(A=x, B=y.iloc[1:], C=y))
+
+    def test_incomplete_comparisons_are_not_passes(self):
+        x = pd.Series([1., -1.] * 250, index=pd.bdate_range('2020-01-01', periods=500))
+        y = x.shift(1, fill_value=-1.)
+        job = version('a', .10)
+        job['admission'] = dict(status='admitted', pairs=[dict(against='B', group='reserve',
+            r=x.corr(y), start='2020-01-01', end=str(x.index[-1].date()), days=500,
+            comparable=False, candidateSharpe=1., counterpartSharpe=1.2, allowed=True)])
+        result = admission_sensitivity(job, dict(A=x, B=y))
+        self.assertEqual(len(result['omitDay']['insufficient']), 500)
+        self.assertEqual(result['omitDay']['blocked'], [])
+        self.assertEqual(result['omitQuarter']['periods'], len(result['omitQuarter']['insufficient']))
 
 
 def receipt(folder, name, amounts):

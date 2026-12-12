@@ -127,6 +127,17 @@ python run/brain_idea_contrast.py --state $state --replace 'ts_mean(x,20)' 'ts_m
 
 这些结果回答在已有组合里改掉某一项之后表现如何。若要区分收益究竟来自信息、风险还是交易限制，还应找各解释预测不同的时点、股票或外部事实。看过结果后才挑选的改动及缺少对照的版本都限制结论外推。
 
+### 哪些入库结果依赖少数交易日
+
+```powershell
+python run/brain_idea_evidence.py --state $state --sensitivity
+python run/brain_idea_evidence.py --state $state --sensitivity VERSION_A VERSION_B
+```
+
+用各自入库当时的比较名单、交易日期和记录中的 Sharpe 例外。已交对象只考虑候选是否有例外，未交储备两边都考虑。若不指定版本，检查当前记录的全部入库成品。需在本地能找到原参照明细和日盈亏。共同交易日数或全期相关与回执不符时会指出具体的比较对象。
+
+`nearest` 是没有 Sharpe 例外时相关最高的对象。`aboveLimitByException` 计入实际用到例外才共存的对象数。`omitDay` 和 `omitQuarter` 每次同时删除某日或某一自然季度并重新计算相关，列出会出现冲突的时期、冲突数和最高相关对象。共同日不足 500 个或删后缺少波动的时期单列在 `insufficient`。删除区间会大量重叠，不能用冲突次数估计未来概率。此处只研究固定名单对少数行情的依赖，不改变已入库记录。
+
 ### 从入库成品追到原始对照
 
 ```powershell

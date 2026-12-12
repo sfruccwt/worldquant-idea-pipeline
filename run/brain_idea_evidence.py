@@ -603,6 +603,29 @@ def split_by_fields(details, roster, prefixes):
     return groups
 
 
+def inventory_curves(details, roster, output, folders):
+    targets = set(details)
+    bank = output / 'alpha-submit-ready-40-20261121'
+    submitted = json.loads((bank / 'submitted-current.json').read_text(encoding='utf-8-sig'))
+    reserve = json.loads((bank / 'representatives.json').read_text(encoding='utf-8-sig'))
+    for d in [*submitted['body']['results'], *(r['detail'] for r in reserve)]:
+        if d['id'] in roster:
+            details[d['id']] = d
+    paths = {p.stem: p for p in output.glob('*/daily-pnl/*.json')}
+    paths.update({p.name.removesuffix('-daily-pnl.json'): p for p in output.glob('*/*-daily-pnl.json')})
+    for folder in [bank / 'daily-pnl', *reversed(folders)]:
+        paths.update({p.stem: p for p in folder.glob('*.json')})
+    missing = sorted((targets | set(roster)) - (details.keys() & paths.keys()))
+    if missing:
+        raise ValueError('Missing reference details or daily PnL: ' + ', '.join(missing))
+    curves = {}
+    for alpha, detail in details.items():
+        amounts = daily_bp(paths[alpha], alpha, detail['is']['bookSize'])
+        s = detail['settings']
+        curves[alpha] = amounts.loc[s.get('startDate'):s.get('endDate')]
+    return curves
+
+
 def compare_inventory(jobs, targets, reference, output, folders, field_prefixes=None):
     """Freeze the roster recorded in an actual admission, not today's inventory."""
     index = {j['id']: j for j in jobs}
@@ -622,24 +645,7 @@ def compare_inventory(jobs, targets, reference, output, folders, field_prefixes=
             raise ValueError(f'{name}: target already counted in comparison: {alpha}')
         ids[name] = alpha
         details[alpha] = detail
-    bank = output / 'alpha-submit-ready-40-20261121'
-    submitted = json.loads((bank / 'submitted-current.json').read_text(encoding='utf-8-sig'))
-    reserve = json.loads((bank / 'representatives.json').read_text(encoding='utf-8-sig'))
-    for d in [*submitted['body']['results'], *(r['detail'] for r in reserve)]:
-        if d['id'] in roster:
-            details[d['id']] = d
-    paths = {p.stem: p for p in output.glob('*/daily-pnl/*.json')}
-    paths.update({p.name.removesuffix('-daily-pnl.json'): p for p in output.glob('*/*-daily-pnl.json')})
-    for folder in [bank / 'daily-pnl', *reversed(folders)]:
-        paths.update({p.stem: p for p in folder.glob('*.json')})
-    missing = sorted((set(ids.values()) | set(roster)) - (details.keys() & paths.keys()))
-    if missing:
-        raise ValueError('Missing reference details or daily PnL: ' + ', '.join(missing))
-    curves = {}
-    for alpha, detail in details.items():
-        amounts = daily_bp(paths[alpha], alpha, detail['is']['bookSize'])
-        s = detail['settings']
-        curves[alpha] = amounts.loc[s.get('startDate'):s.get('endDate')]
+    curves = inventory_curves(details, roster, output, folders)
     common = pd.concat(curves, axis=1, join='inner').sort_index()
     if len(common) < 2:
         raise ValueError('Need at least two common days across the inventory')
@@ -659,10 +665,97 @@ def compare_inventory(jobs, targets, reference, output, folders, field_prefixes=
     return report
 
 
+def removal_correlations(series, panel, periods):
+    """Recenter the retained sample using sums for each omitted period."""
+    y = panel.to_numpy(dtype=float)
+    x = series.to_numpy(dtype=float)[:, None]
+    valid = np.isfinite(y)
+    y = np.where(valid, y - np.nanmean(y, axis=0), 0.)
+    x = np.where(valid, x - (valid * x).sum(axis=0) / valid.sum(axis=0), 0.)
+
+    def totals(a):
+        if periods is None:
+            return a
+        return np.add.reduceat(a, periods, axis=0)
+
+    n = valid.sum(axis=0) - totals(valid.astype(int))
+    # Each full series is centered, so the retained and deleted sums have opposite signs.
+    def product(a, b):
+        ab = a * b
+        return ab.sum(axis=0) - totals(ab) - totals(a) * totals(b) / n
+
+    with np.errstate(divide='ignore', invalid='ignore'):
+        xx, yy = product(x, x), product(y, y)
+        rho = product(x, y) / np.sqrt(xx * yy)
+    return np.where((n >= 500) & (xx > 0) & (yy > 0), rho, np.nan)
+
+
+def admission_sensitivity(job, curves):
+    """Hold the original reference list and reported Sharpe exceptions fixed."""
+    from importlib import import_module
+    rules = import_module('brain-factor-library')
+    pairs = job['admission']['pairs']
+    alpha = actual(job)['id']
+    pnl = curves[alpha]
+    by_id = {p['against']: p for p in pairs}
+    references = {k: curves[k].loc[p['start']:p['end']] for k, p in by_id.items()}
+    panel = pd.concat(references, axis=1, sort=False).reindex(pnl.index)
+    measured = panel.corrwith(pnl)
+    eligible = []
+    for k, p in by_id.items():
+        if (panel[k].count() != p['days'] or not np.isclose(measured[k], p['r'], rtol=0, atol=1e-8)):
+            raise ValueError(f'{alpha} vs {k}: cannot reproduce the recorded daily comparison')
+        a, b, same = p['candidateSharpe'], p['counterpartSharpe'], p['comparable']
+        if rules.correlation_allowed(1., a, b, same):
+            continue
+        if p['group'] == 'reserve' and rules.correlation_allowed(1., b, a, same):
+            continue
+        eligible.append(k)
+    result = {'version': job['id'], 'alpha': alpha, 'pairs': len(pairs),
+              'exempt': len(pairs) - len(eligible), 'aboveLimitByException': int((measured >= .70).sum())}
+    if not eligible:
+        return result
+    panel = panel[eligible]
+    nearest = measured[eligible].idxmax()
+    result['nearest'] = {'against': nearest, 'r': float(measured[nearest])}
+    quarters = pnl.index.to_period('Q')
+    starts = np.flatnonzero(~quarters.duplicated())
+    for key, dates, groups in [('omitDay', pnl.index.date, None), ('omitQuarter', quarters[starts], starts)]:
+        r = removal_correlations(pnl, panel, groups)
+        conflicts = r >= .70
+        unknown = ~np.isfinite(r).all(axis=1)
+        changes = []
+        for i in np.flatnonzero(conflicts.any(axis=1)):
+            j = np.nanargmax(r[i])
+            peer = eligible[j]
+            changes.append({'period': str(dates[i]), 'conflicts': int(conflicts[i].sum()),
+                            'against': peer, 'r': float(r[i, j]), 'original': float(measured[peer])})
+        result[key] = {'periods': len(dates), 'blocked': changes,
+                       'insufficient': [str(dates[i]) for i in np.flatnonzero(unknown)]}
+    return result
+
+
+def admission_stress(jobs, names, output, folders):
+    admitted = {j['id']: j for j in jobs if actual(j) and (j.get('admission') or {}).get('status') == 'admitted'}
+    selected = []
+    for name in names or admitted:
+        if name not in admitted or not admitted[name]['admission'].get('pairs'):
+            raise ValueError(f'{name}: expected an admitted version with recorded comparisons')
+        selected.append(admitted[name])
+    if not selected:
+        return []
+    roster = {p['against'] for j in selected for p in j['admission']['pairs']}
+    details = {actual(j)['id']: actual(j) for j in selected}
+    curves = inventory_curves(details, roster, output, folders)
+    return [admission_sensitivity(j, curves) for j in selected]
+
+
 def main():
     import argparse
     parser = argparse.ArgumentParser(description='Trace admitted versions or compare measured portfolios offline')
     parser.add_argument('--state', type=Path, required=True)
+    parser.add_argument('--sensitivity', nargs='*', metavar='VERSION',
+                        help='Omit one day or quarter for each admission, optionally by ID')
     parser.add_argument('--targets', nargs='+', metavar='VERSION')
     parser.add_argument('--subtract', metavar='VERSION', help='Subtract this version before fitting controls')
     reference = parser.add_mutually_exclusive_group()
@@ -671,13 +764,18 @@ def main():
     parser.add_argument('--field-prefixes', nargs='+', help='Count field use by source, or split a reference portfolio')
     parser.add_argument('--pnl-dir', type=Path, action='append', default=[])
     args = parser.parse_args()
+    if args.sensitivity is not None and any((args.targets, args.controls, args.reference_of, args.field_prefixes)):
+        parser.error('Use --sensitivity with --state and optional --pnl-dir only')
     if args.field_prefixes and (args.targets or args.controls) and not args.reference_of:
         parser.error('With targets, --field-prefixes requires --reference-of')
     if args.subtract and not (args.targets and args.controls):
         parser.error('--subtract requires --targets and --controls')
     try:
         folders = [args.state.parent / 'daily-pnl', *args.pnl_dir]
-        if args.reference_of:
+        if args.sensitivity is not None:
+            jobs = json.loads(args.state.read_text(encoding='utf-8-sig'))
+            report = admission_stress(jobs, args.sensitivity, args.state.resolve().parents[1], folders)
+        elif args.reference_of:
             jobs = json.loads(args.state.read_text(encoding='utf-8-sig'))
             report = compare_inventory(jobs, args.targets, args.reference_of, args.state.resolve().parents[1],
                                        folders, args.field_prefixes)
