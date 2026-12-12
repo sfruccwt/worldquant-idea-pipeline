@@ -7,6 +7,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from brain_idea_feedback import hypothesis_groups
+
 
 def daily_bp(path, alpha, book_size):
     """Load daily (not cumulative) amounts, preserving absent observations."""
@@ -177,7 +179,8 @@ def compare_jobs(base, changed, folders):
     result = {}
     for key, job, detail in [('base', base, a), ('new', changed, b)]:
         result[key] = {
-            'version': job['id'], 'alpha': detail['id'], 'prediction': job.get('prediction'),
+            'version': job['id'], 'alpha': detail['id'], 'role': job.get('role'),
+            'prediction': job.get('prediction'),
             'test': job.get('test'), 'parent': job.get('parent'), 'basis': job.get('basis'),
             'grade': detail.get('grade'), 'admission': (job.get('admission') or {}).get('status'),
             'regular': detail['regular']['code'],
@@ -263,7 +266,10 @@ def origins(state, folders=()):
                 unresolved.append({**member, key: parent, 'source': str(path)})
                 break
             job = previous
-    report = {'admitted': len(admitted), 'roots': list(groups.values()), 'outside': unresolved}
+    jobs = index(state)[0].values()
+    selected = [j for j in jobs if (j.get('admission') or {}).get('status') == 'admitted']
+    report = {'admitted': len(admitted), 'roots': list(groups.values()), 'outside': unresolved,
+              'admittedHypotheses': hypothesis_groups(jobs, selected)}
     if folders:
         report['sameDailyPnl'] = repeated_daily(index(state)[0].values(), folders)
     return report

@@ -229,6 +229,32 @@ def sub_universe(metrics):
     return {}
 
 
+def hypothesis_groups(jobs, selected):
+    """Show each recorded prediction alongside the versions that tested it in this family."""
+    groups = {}
+    for job in selected:
+        if job.get('family') and job.get('prediction'):
+            key = (job.get('referenceState'), job['family'], job['prediction'])
+            groups.setdefault(key, {'family': job['family'], 'prediction': job['prediction'],
+                                    'versions': []})
+    for job in jobs:
+        key = (job.get('referenceState'), job.get('family'), job.get('prediction'))
+        if key not in groups:
+            continue
+        item = {k: job[k] for k in ('id', 'role', 'test', 'parent', 'state', 'duplicateOf')
+                if job.get(k)}
+        decision = job.get('admission') or {}
+        if decision:
+            item['admission'] = {k: decision[k] for k in ('status', 'reason') if decision.get(k)}
+        if job.get('state') == 'complete' and job.get('detail'):
+            detail = job['detail']
+            stats = detail['is']
+            item.update(alpha=detail['id'], neutralization=detail.get('settings', {}).get('neutralization'),
+                        sharpe=stats.get('sharpe'), returns=stats.get('returns'), **sub_universe(stats))
+        groups[key]['versions'].append(item)
+    return list(groups.values())
+
+
 def brief(entry):
     """First read for a research decision, without repeated payloads and pair histories."""
     rows = entry['versions'] + entry['referencedVersions']
@@ -248,7 +274,7 @@ def brief(entry):
         metrics = detail.get('is') or {}
         admission = job.get('admission') or {}
         progress = (job.get('progress') or {}).get('body') or {}
-        item = {k: job[k] for k in ('id', 'state', 'parent', 'test', 'controlAlpha',
+        item = {k: job[k] for k in ('id', 'state', 'role', 'parent', 'test', 'controlAlpha',
                                     'directParent', 'duplicateOf', 'disposition', 'referenceState',
                                     'enhancementTodoSource') if job.get(k)}
         if job.get('prediction'):
@@ -336,6 +362,7 @@ def main():
                 versions.append(matches[0])
             local = Path(feedback['state']).parent / 'daily-pnl'
             feedback = compare_jobs(*versions, [local, *args.pnl_dir])
+            feedback['hypotheses'] = hypothesis_groups(rows, versions)
     except (FileNotFoundError, ValueError) as error:
         parser.exit(1, f'{error}\n')
     print(json.dumps(feedback, ensure_ascii=False))

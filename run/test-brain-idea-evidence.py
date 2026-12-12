@@ -119,6 +119,25 @@ class CrossIdeaTests(unittest.TestCase):
             self.assertEqual([p['version'] for p in group['members'][0]['parents']], ['intermediate', 'seed'])
             self.assertEqual(report['outside'][0]['externalAlpha'], 'OLD')
 
+    def test_admitted_control_retains_rejected_candidate_and_unmeasured_sibling(self):
+        a = dict(version('up', .02), prediction='up stronger', role='candidate', test='up',
+                 admission={'status': 'rejected', 'reason': 'limit'})
+        b = dict(version('flat', .04), prediction='up stronger', role='control', test='flat',
+                 admission={'status': 'admitted', 'alpha': 'FLAT'})
+        c = dict(version('down', .03), prediction='up stronger', role='control', state='duplicate',
+                 duplicateOf='UP')
+        with TemporaryDirectory() as tmp:
+            state = Path(tmp) / 'state.json'
+            state.write_text(json.dumps([a, b, c, dict(a, id='foreign', family='other'),
+                                         dict(a, id='later', prediction='different')]), encoding='utf8')
+            group, = origins(state)['admittedHypotheses']
+        self.assertEqual(group['prediction'], 'up stronger')
+        left, right, reused = group['versions']
+        self.assertEqual((left['role'], left['returns'], left['admission']['reason']), ('candidate', .02, 'limit'))
+        self.assertEqual((right['role'], right['test'], right['admission']['status']), ('control', 'flat', 'admitted'))
+        self.assertEqual(reused['duplicateOf'], 'UP')
+        self.assertNotIn('returns', reused)
+
     def test_prior_slopes_do_not_learn_the_later_return_or_copy_an_intercept(self):
         dates = pd.date_range('2020-12-28', periods=7)
         x = pd.DataFrame({'a': [1., 0., -1., 2., 4., 6., 8.],

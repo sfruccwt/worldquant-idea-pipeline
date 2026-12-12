@@ -110,8 +110,13 @@ $research = 'run/brain_idea_evidence.py'
 $history = python $research --state $state --pnl-dir output/local-cache/daily-pnl | ConvertFrom-Json
 $history.roots | Select-Object version, role, test, @{ n = 'count'; e = { $_.members.Count } }
 $history.outside
+$history.admittedHypotheses
 $history.sameDailyPnl.groups
 ```
+
+`admittedHypotheses` 按运行记录、研究题和原文一致的预测归组，列出本次入库版本和同一预测下其他版本各自的 `role`、`test`、回测及准入结果。`--compare` 的 `hypotheses` 只取本题和已引用的版本。未完成、拒绝受理和重复请求保留状态，不计新结果。
+
+同一批可以用相反条件检验一句话。若预期上涨时信号更强，而入库的是下跌组，先比较两组原定指标。第三组若只收紧了覆盖范围，应当回到它的直接对照。入库表示符合共存条件，不能给整批预测作证。
 
 沿登记的父版逐级追溯，也读取明确引用的其他运行目录。结果按起始版本分组，保留原预测、试验目的、提案或对照身份和每条入库成品的路径。指向外部 Alpha 或缺失父版的另列。共同起点不改变入库数，也不能据此推断成品持仓或收益相同。
 
