@@ -26,7 +26,50 @@ def proposal(ident, formula, **extra):
             'formula': formula, **extra}
 
 
+class SubmittedReferenceTests(unittest.TestCase):
+    def test_per_alpha_uses_live_submission_seed_comparison_needs_metadata(self):
+        rules = campaign.reserve.policy()
+        submitted = {'id': 'public', 'author': 'owner', 'regular': {'code': 'rank(close)'},
+                     'settings': {'delay': 1}}
+        detail = {**submitted, 'id': 'candidate', 'grade': 'EXCELLENT', 'is': {}}
+        job = {'alpha': 'candidate', 'detail': detail, 'family': 'research', 'reserveByAlpha': True}
+        with tempfile.TemporaryDirectory() as directory:
+            bank = Path(directory) / 'output' / 'bank'
+            bank.mkdir(parents=True)
+            rules.write(bank / 'representatives.json', [])
+            with (patch.object(campaign.reserve, 'BANK', bank),
+                  patch.object(campaign.reserve, 'sync_submitted', return_value=[submitted]),
+                  patch.object(campaign.reserve, 'curve', return_value=True),
+                  patch.object(rules.brain, 'is_pass', return_value=True),
+                  patch.object(rules.tools.daily, 'library', return_value={'public': {'seed_id': 'seed'}}) as read):
+                result = campaign.reserve.admit(job, self.fail, bank, current_idea=True)
+                self.assertEqual(result['reason'], 'same_formula_settings public')
+                read.assert_not_called()
+                job['seed_id'] = 'seed'
+                detail['regular'] = {'code': 'rank(open)'}
+                result = campaign.reserve.admit(job, self.fail, bank, current_idea=True)
+                self.assertEqual(result['reason'], 'same_wsgp_seed public')
+                read.assert_called_once_with()
+
+
 class RegistrationTests(unittest.TestCase):
+    def test_registers_one_mixed_batch_before_any_sends(self):
+        jobs = []
+        rows = [proposal('a', 'rank(close)'), proposal('b', 'rank(close)'),
+                proposal('c', 'missing_operator(close)')]
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / 'results-state.json'
+            batch = state.with_name('batch.json')
+            campaign.research.write(batch, rows)
+            with (patch.object(campaign.dispatch, 'STATE', state),
+                  patch.object(campaign.dispatch, 'save', wraps=campaign.dispatch.save) as save,
+                  patch.object(campaign.reserve, 'reference', return_value=([], []))):
+                self.assertEqual(campaign.register(jobs, {}, [batch]), [])
+                self.assertEqual([j['state'] for j in jobs], ['planned', 'duplicate', 'invalid_formula'])
+                self.assertEqual(campaign.research.read(state), jobs)
+                self.assertEqual(campaign.register(jobs, {}, [batch]), [])
+                save.assert_called_once_with(jobs)
+
     def test_archived_parent_unlocks_child_on_first_registration_and_restart(self):
         original = request('rank(close)')
         original['settings']['decay'] = 7

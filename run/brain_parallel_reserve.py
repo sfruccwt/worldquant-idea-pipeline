@@ -269,7 +269,11 @@ def admit(job, get, workdir, *, current_idea=False, mechanism_replacements=None,
                     hard = rules.hard_reason(job, other)
                     if hard in ('same_id', 'same_formula_settings'):
                         return record('rejected', reason=f"{hard} {other['alpha']}")
-        known = rules.tools.daily.library()
+        # Per-Alpha Idea admissions compare submitted IDs, formulas and PnL directly.
+        # A seed or another family rule still needs the local research metadata.
+        by_idea_alpha = (current_idea and job.get('reserveByAlpha') and not job.get('seed_id')
+                         and rules.tools.daily.family(job)[0] == 'idea')
+        known = {} if by_idea_alpha else rules.tools.daily.library()
         if not curve(alpha, get):
             return {'status': 'pending', 'alpha': alpha, 'reason': '等待成品日盈亏'}
         pairs, upgrades, issues = [], set(), []

@@ -177,6 +177,7 @@ def register(jobs, history, batches, active_idea=None, *, account_details=None, 
         return detail if detail and detail['id'] == alpha else None
 
     for path in batches:
+        changed_batch = False
         for proposal in research.read(path):
             if active_idea is not None and proposal['family'] != active_idea:
                 continue
@@ -214,7 +215,7 @@ def register(jobs, history, batches, active_idea=None, *, account_details=None, 
                            'disposition': reason, 'registeredAt': research.now()}
                     jobs.append(job)
                     known[job['id']] = job
-                    dispatch.save(jobs)
+                    changed_batch = True
                     continue
                 waiting.append({'id': proposal['id'], 'family': proposal['family'],
                                 'parent': parent, 'reason': reason})
@@ -251,7 +252,7 @@ def register(jobs, history, batches, active_idea=None, *, account_details=None, 
                 else:
                     recorded.clear()
                     recorded.update(job)
-                dispatch.save(jobs)
+                changed_batch = True
                 continue
             for previous_id in proposal.get('supersedes', []):
                 previous = known.get(previous_id)
@@ -281,6 +282,8 @@ def register(jobs, history, batches, active_idea=None, *, account_details=None, 
             else:
                 recorded.clear()
                 recorded.update(job)
+            changed_batch = True
+        if changed_batch:
             dispatch.save(jobs)
     return waiting
 

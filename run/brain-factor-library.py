@@ -44,9 +44,11 @@ def simulation_poll_wait(job, now=None, polling=None):
     return max(0, at + max(interval, retry_after) - (time.time() if now is None else now))
 
 
-def write(path, obj):
+def write(path, obj, *, indent=2):
     temporary=path.with_suffix(path.suffix+'.tmp')
-    temporary.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding='utf-8')
+    text = json.dumps(obj, ensure_ascii=False, indent=indent,
+                      separators=(',', ':') if indent is None else None)
+    temporary.write_text(text, encoding='utf-8')
     for attempt in range(20):
         try:
             temporary.replace(path)
