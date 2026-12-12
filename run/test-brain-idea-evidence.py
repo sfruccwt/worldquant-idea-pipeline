@@ -12,7 +12,7 @@ from brain_idea_evidence import (compare_basket, compare_jobs, daily_bp, mean_sp
                                  paired, prior_exposure, prior_book, compare_inventory, concurrent_conflicts,
                                  swap_effect)
 from brain_idea_feedback import (brief, feedback_entry, missing_guard_hint, read_feedback,
-                                 recurring_guards, sign_comparisons)
+                                 history_concentrations, recurring_guards, sign_comparisons)
 from brain_simulation_usage import in_flight_time
 
 
@@ -386,6 +386,27 @@ def warned(code):
 
 
 class FeedbackTests(unittest.TestCase):
+    def test_concentration_preview_uses_only_visible_same_history_checks(self):
+        code = 'u=ts_delay(close,1); k=ts_count_nans(u,20); if_else(or(volume<=0,k>0),NaN,u)'
+
+        def job(name, status, text=code, day=1):
+            check = dict(name='CONCENTRATED_WEIGHT', result=status)
+            if status == 'FAIL':
+                check.update(value=.3, limit=.1, date='2022-02-24')
+            return dict(id=name, formula=text, completedAt=f'2026-01-0{day}T15:00:00Z',
+                        detail={'settings': {'neutralization': 'INDUSTRY'}, 'is': {'checks': [check]}})
+
+        drafts = [dict(id='new', formula=code.replace(',NaN,u)', ',NaN,-u)'))]
+        past = [job('old', 'FAIL'), job('ok', 'PASS'), job('short', 'PASS', code.replace(',20', ',5')),
+                job('different', 'FAIL', code.replace('close', 'open')),
+                job('relaxed', 'FAIL', code.replace('k>0', 'k>2')), job('late', 'FAIL', day=3),
+                dict(job('new', 'FAIL'), registeredAt='2026-01-02T14:00:00Z')]
+        hint, = history_concentrations(past, drafts)
+        self.assertEqual(hint['earlierChecks'], 2)
+        self.assertEqual([c['id'] for c in hint['failures']], ['old'])
+        self.assertEqual(hint['shorterWindows'], {5: {'PASS': 1, 'FAIL': 0}})
+        self.assertEqual(history_concentrations(past[1:], drafts), [])
+
     LEGS = ('j=ts_delay(close,1); o=group_neutralize(open/j,industry); '
             'l=group_neutralize((close-open)/j,industry); v=group_neutralize(returns,industry); '
             'if_else(is_nan(v*o*l*z),NaN,if_else(max(z*v, z*l)<0,z,0))')

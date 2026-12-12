@@ -182,6 +182,13 @@ def inherited_guard(parent, hint, code):
         return guard_edit(code, matches[0])
 
 
+def draft_boundary(versions, proposals):
+    ids = {row['id'] for row in proposals}
+    cutoff = min((datetime.fromisoformat(j['registeredAt']) for j in versions
+                  if j['id'] in ids and j.get('registeredAt')), default=None)
+    return ids, cutoff
+
+
 def recurring_guards(versions, proposals):
     """Use only unit warnings available before this draft, including the direct parent's."""
     from brain_formula_preflight import operator_count, LIMIT
@@ -189,9 +196,7 @@ def recurring_guards(versions, proposals):
     parents = {}
     parent_ids = {row.get('parent') for row in proposals}
     families = {row['family'] for row in proposals}
-    ids = {row['id'] for row in proposals}
-    cutoff = min((datetime.fromisoformat(j['registeredAt']) for j in versions
-                  if j['id'] in ids and j.get('registeredAt')), default=None)
+    ids, cutoff = draft_boundary(versions, proposals)
     for job in versions:
         if job['id'] in ids or (job['family'] not in families and job['id'] not in parent_ids):
             continue
@@ -219,6 +224,55 @@ def recurring_guards(versions, proposals):
                                         before=before, after=after, operatorsAfter=count,
                                         withinLimit=count <= LIMIT))
     return suggestions
+
+
+def complete_history(code):
+    """Match the input definitions and strict zero-missing gate before the event split."""
+    if 'ts_count_nans' not in code:
+        return None
+    compact = re.sub(r'\s+', '', code)
+    gate = re.search(r';(\w+)=ts_count_nans\((\w+),(\d+)\);', compact)
+    if gate and re.search(r'[(,]' + gate[1] + r'>0\)+,NaN,', compact[gate.end():]):
+        return compact[:gate.start()], gate[2], int(gate[3])
+
+
+def history_concentrations(versions, proposals):
+    """Collect earlier weight checks for the same history filter, across families."""
+    wanted = {}
+    for row in proposals:
+        spec = complete_history(row.get('formula') or '')
+        if spec:
+            wanted.setdefault(spec, []).append(row['id'])
+    if not wanted:
+        return []
+    ids, cutoff = draft_boundary(versions, proposals)
+    observed = []
+    for job in versions:
+        at = job.get('completedAt')
+        if job['id'] in ids or not at or (cutoff and datetime.fromisoformat(at) >= cutoff):
+            continue
+        spec = complete_history(job.get('formula') or '')
+        if not spec:
+            continue
+        detail = job.get('detail') or {}
+        settings = detail.get('settings') or {}
+        for check in (detail.get('is') or {}).get('checks', []):
+            if check['name'] == 'CONCENTRATED_WEIGHT' and check.get('result') in ('PASS', 'FAIL'):
+                observed.append((spec, dict(id=job['id'], neutralization=settings.get('neutralization'), **check)))
+    hints = []
+    for spec, drafts in wanted.items():
+        same = [c for key, c in observed if key == spec]
+        fails = [c for c in same if c['result'] == 'FAIL']
+        if not fails:
+            continue
+        shorter = {}
+        for (head, source, days), check in observed:
+            if (head, source) == spec[:2] and days < spec[2]:
+                counts = shorter.setdefault(days, {'PASS': 0, 'FAIL': 0})
+                counts[check['result']] += 1
+        hints.append(dict(ids=drafts, source=spec[1], days=spec[2], earlierChecks=len(same),
+                          failures=fails, shorterWindows=shorter))
+    return hints
 
 
 def sign_comparisons(proposals):
@@ -427,7 +481,8 @@ def main():
                 raise ValueError('Provide a nonempty draft batch for this family only')
             jobs = json.loads(state.read_text(encoding='utf-8-sig'))
             feedback = {'family': args.family, 'priorGuardWarnings': recurring_guards(jobs, proposals),
-                        'signComparisonHints': sign_comparisons(proposals)}
+                        'signComparisonHints': sign_comparisons(proposals),
+                        'historyConcentrations': history_concentrations(jobs, proposals)}
         else:
             feedback = read_feedback(state, args.family)
         if args.brief:
