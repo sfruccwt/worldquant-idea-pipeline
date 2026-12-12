@@ -29,6 +29,7 @@
 | `v3-random-opening` | [公用主题随机队列、双来源轮换及已有 Alpha 分组选择](Idea管线v3开题设计.md)；按优先级处理待增强事项 | 开发分支，待实测 |
 
 - [V3 开题与抽取入口](Idea管线v3开题设计.md) · [主题配置](../run/brain-idea-themes.json) · [开题调度器](../run/brain_idea_opening.py)
+- [题内反馈与归因](Idea管线v3开题设计.md#题内反馈与归因) · [逐版简报](../run/brain_idea_feedback.py) · [配对收益与风险](../run/brain_idea_evidence.py) · [回测在途时长](../run/brain_simulation_usage.py)
 - [V3 总流程图（Mermaid）](因子增强总管线.mmd)
 - [V3 研究启动说明](2026-12-01-第二轮-字段与经济想法起步的Idea增强.md) · [含登记、复核与入库的完整流程](2026-12-01-独立Idea增强流程图.mmd)
 - 单轮参考图：[Sharpe](因子增强-Sharpe探测与尝试流程图.mmd) · [Fitness 与换手](因子增强-Fitness与换手流程图.mmd) · [相关性](相关性增强.mmd)

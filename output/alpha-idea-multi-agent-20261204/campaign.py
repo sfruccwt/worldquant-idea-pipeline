@@ -87,7 +87,7 @@ def progress(jobs, baseline, slots, active_idea=None):
             'targetReached': target is not None and len(shared) >= target, 'removedCombinations': len(removed),
             'netCampaignIncrease': len(admitted) - len(removed), 'slots': slots,
             'activeIdea': active_idea,
-            **({'roundFeedback': feedback_entry(HERE / 'results-state.json', active_idea)} if active_idea else {}),
+            **({'roundFeedback': feedback_entry(HERE / 'results-state.json', active_idea, jobs)} if active_idea else {}),
             **result_counts(jobs),
             'completed': sum(job['state'] == 'complete' for job in jobs),
             'inflight': [job['id'] for job in jobs if job['state'] in ACTIVE],

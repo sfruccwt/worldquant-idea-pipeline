@@ -59,6 +59,46 @@ python run/brain_idea_opening.py --workdir output/alpha-idea-v3-01 close --reaso
 python run/brain_idea_opening.py --workdir output/alpha-idea-v3-01 claim
 ```
 
+## 题内反馈与归因
+
+生产执行者继续负责选题、独立设计复核、公式自查、送测和入库。改进研究在独立分支读取已有回执，研究发现与正式生产版本分开记录。手头一轮在途时，可准备同一问题的两种后续对照，说明哪种结果会改变下一步。回执到齐后按证据取舍，保留独立复核。收口前不开新题。
+
+写提案时，把能被推翻的判断写进原有的 `prediction` 和 `test`。例如，若下跌源于短时卖压，交易冲击越大的股票随后回升应越明显。如果加入反转信号后只降低了组合风险，这一结果支持分散化，卖压解释仍待检验。回测后才想到的解释记作新假说，在后面的对照中检验。经济解释的证据不改变入库标准。
+
+### 看本轮结果
+
+```powershell
+$state = "output/alpha-idea-v3-01/results-state.json"
+python run/brain_idea_feedback.py example-idea --state $state --brief
+python run/brain_idea_feedback.py example-idea --state $state --preview draft.json
+```
+
+简报按 `predictionIndex` 从 0 起引用原预测，给出测试项、实际表现、资格问题、冲突对象与同设置下相对登记父版的变化。收益率、换手和回撤沿用回执中的小数。历史复用标为 `archived`。不加选项可读完整笔记、回执与待增强事项。
+
+收到平台 `UNITS` 警告后，若定位到用加法判断缺失的写法，检查点的 `roundFeedback` 和简报会给出分项判缺的建议。下一批登记前可用 `--preview` 查同题草稿中重复出现的写法。草稿为提案数组，放在生产批次目录外。提示只对应历史警告，需核对变量含义、缺失值行为与改后算子数。工具不修改或派发公式，最终请求仍走完整自查。
+
+### 比较两个版本
+
+```powershell
+python run/brain_idea_feedback.py example-idea --state $state --compare BASE_ID NEW_ID --pnl-dir output/local-cache/daily-pnl
+```
+
+选用本题或引用记录中的两个已完成版本编号。先读运行目录的 `daily-pnl`，再查指定目录中按 Alpha ID 命名的 JSON，可重复指定。缺失时列出所缺回执。设置不同则列出差异。命令只读本地，依赖 NumPy 和 pandas。
+
+选对照以研究问题为准。若新版本既改变权重又延长窗口，先与同窗口、未改权重的版本比，再比较两种权重下延长窗口各自带来的变化。`isRegisteredParent` 只表示登记关系。股票池、可用字段、筛选和持仓限制一起变化时，差值只能归给整组改动。
+
+共同日期的日盈亏按全额账本折算基点，保留双方独有天数、共同样本中空缺的整月、平台总盈亏与可见日额合计的差异。夏普按日均值除以样本日标准差再乘 √252 重算。分别先替换均值和先替换波动，取两条路径的平均贡献，两项加总等于夏普变化。`priorRiskComparison` 用每年开始前已有共同日的两版波动比缩放基版，列出随后一年收益差和实际波动。估计风险相近，实际风险仍可能不同。
+
+均值差使用 20 阶 Bartlett HAC 近似 95% 区间。数据不足时只给点估计。区间以已选版本为条件，未修正多次选版。若同一套回测决定了选版，分年结果只说明表现是否集中。解释股票为何跑赢还需要持仓或个股对照，尤其是能区分竞争解释的可观测事实。
+
+### 找出等待环节
+
+```powershell
+python run/brain_simulation_usage.py $state --slots 3 --until (Get-Date).ToUniversalTime().ToString("o")
+```
+
+在名额固定的时段内，从受理到收到终态回执计算在途时间。已结清时可省略截止时间，统计到最后一条终态回执。分别查看各并发数的时间和同题、换题的全空间隔。轮询等待计入在途时间，空档还包括研究与成品检查。此处无法推算服务器算力占用或账户额度。比较改版时同时保留每百次受理的去重入库数、每小时去重入库数和失败原因，避免单看忙闲。
+
 ## 待增强事项及成品检查
 
 所有 Excellent 或 Spectacular 实际回执（包括研究对照）沿用 V2.1 机械执行资格、去重和共存检查。实际未通过的不同成品记录具体失败检查或相关冲突，进入待增强清单。
@@ -78,6 +118,7 @@ python run/brain_idea_opening.py --workdir output/alpha-idea-v3-01 claim
 ```powershell
 python run/test-brain-current-idea-preflight.py
 python run/test-brain-idea-opening.py
+python run/test-brain-idea-evidence.py
 ```
 
 验证主题与来源在执行者之间共享、断点续取、组内抽取范围、组间不放回、已选 Alpha 拆组后排除、待办优先、结清约束和实际 worker 的家族登记范围。V3 开题规则等待真实试跑后固定稳定版本。

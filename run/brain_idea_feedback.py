@@ -2,6 +2,8 @@
 
 import argparse
 import json
+import re
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
 
@@ -13,7 +15,10 @@ def family_state(family):
     if len(paths) != 1:
         raise ValueError('Specify --state for an unregistered or ambiguous family')
     return paths.pop()
-QUESTION = ('结合原 Idea、直接父版和历轮结果，这一轮最值得试什么，为什么？'
+
+
+QUESTION = ('结合原预测和直接对照，收益、风险和换手分别怎样变化？哪些解释仍无法区分？'
+            '同题等待回执时可先准备会改变下一步的对照，按实际结果取舍。'
             '若单做探测，不同结果会怎样改变下一步或对原预测的判断？'
             '本题收口后通过开题调度器关闭，再领取待增强事项或独立开题。')
 
@@ -49,14 +54,19 @@ def enhancement_todos(jobs, decisions=None):
     return list(todos.values())
 
 
-def feedback_entry(state_path, family):
+def feedback_entry(state_path, family, jobs=()):
     """The worker advertises this local entry without loading receipts again on each poll."""
-    return {
+    entry = {
         'family': family,
         'question': QUESTION,
         'state': str(state_path),
         'notes': str(state_path.parent / 'round-notes' / (quote(family, safe='') + '.md')),
     }
+    hints = {job['id']: hint for job in jobs
+             if job['family'] == family and (hint := missing_guard_hint(job))}
+    if hints:
+        entry['missingGuardSuggestions'] = hints
+    return entry
 
 
 def read_feedback(state_path, family):
@@ -114,13 +124,169 @@ def read_feedback(state_path, family):
     return entry
 
 
+def missing_guard_hint(job):
+    """Offer a local edit only inside an actual add-unit warning, never change a request."""
+    body = (job.get('progress') or {}).get('body')
+    if not isinstance(body, dict) or body.get('status') != 'WARNING':
+        return None
+    loc = body.get('location') or {}
+    if loc.get('type') != 'UNITS' or 'input of "add"' not in (body.get('message') or ''):
+        return None
+    code = (job.get('request') or {}).get('regular') or ''
+    if not code or body.get('regular') != code or loc.get('property') != 'regular':
+        return None
+    if not all(isinstance(loc.get(key), int) for key in ('start', 'end')):
+        return None
+    part = code[loc['start']:loc['end']]
+    guard = r'\bis_nan\s*\(\s*(?P<terms>[A-Za-z_]\w*(?:\s*\+\s*[A-Za-z_]\w*)+)\s*\)'
+    matches = list(re.finditer(guard, part))
+    if len(matches) != 1:
+        return None
+    full = re.search(r'\bif_else\s*\(\s*' + guard + r'\s*,\s*(?P=terms)\s*,', part)
+    match = full or matches[0]
+
+    def split(terms):
+        if len(terms) == 1:
+            return f'is_nan({terms[0]})'
+        mid = len(terms) // 2
+        return f'or({split(terms[:mid])},{split(terms[mid:])})'
+
+    separate = split(re.split(r'\s*\+\s*', match['terms']))
+    before = match[0]
+    after = f'if_else({separate},NaN,' if full else separate
+    from brain_formula_preflight import operator_count, LIMIT
+    count = operator_count(code) - operator_count(before) + operator_count(after)
+    return dict(start=loc['start'] + match.start(), before=before, after=after,
+                operatorsAfter=count, withinLimit=count <= LIMIT)
+
+
+def recurring_guards(versions, proposals):
+    """Flag the same missing-value expression seen in this family's earlier warnings."""
+    from brain_formula_preflight import operator_count, LIMIT
+    prior = {}
+    ids = {row['id'] for row in proposals}
+    cutoff = min((datetime.fromisoformat(j['registeredAt']) for j in versions
+                  if j['id'] in ids and j.get('registeredAt')), default=None)
+    for job in versions:
+        if job['id'] in ids:
+            continue
+        hint = missing_guard_hint(job)
+        if hint:
+            observed = job['progress'].get('at')
+            if cutoff and (not observed or datetime.fromisoformat(observed) >= cutoff):
+                continue
+            prior[job['family'], hint['before']] = (job['id'], hint['after'])
+    suggestions = []
+    for row in proposals:
+        code = row.get('formula') or ''
+        for (family, before), (source, after) in prior.items():
+            if row['family'] == family and before in code:
+                count = operator_count(code.replace(before, after, 1))
+                suggestions.append(dict(id=row['id'], priorWarning=source, start=code.index(before),
+                                        before=before, after=after, operatorsAfter=count,
+                                        withinLimit=count <= LIMIT))
+    return suggestions
+
+
+def brief(entry):
+    """First read for a research decision, without repeated payloads and pair histories."""
+    rows = entry['versions'] + entry['referencedVersions']
+    by_id = {(j.get('referenceState'), j['id']): j for j in rows}
+    predictions = list(dict.fromkeys(j['prediction'] for j in rows if j.get('prediction')))
+
+    def measured(job):
+        if job.get('state') == 'complete':
+            return job.get('detail') or {}
+        history = job.get('returnedDetail') or {}
+        if job.get('state') == 'duplicate' and history.get('id') == job.get('duplicateOf'):
+            return history
+        return {}
+
+    def row(job):
+        detail = measured(job)
+        metrics = detail.get('is') or {}
+        admission = job.get('admission') or {}
+        progress = (job.get('progress') or {}).get('body') or {}
+        item = {k: job[k] for k in ('id', 'state', 'parent', 'test', 'controlAlpha',
+                                    'directParent', 'duplicateOf', 'disposition', 'referenceState',
+                                    'enhancementTodoSource') if job.get(k)}
+        if job.get('prediction'):
+            item['predictionIndex'] = predictions.index(job['prediction'])
+        if detail:
+            item.update(alpha=detail.get('id'), grade=detail.get('grade'),
+                        **{k: metrics.get(k) for k in ('sharpe', 'fitness', 'returns',
+                                                      'drawdown', 'turnover')})
+            if job['state'] == 'duplicate':
+                item['source'] = 'archived'
+            else:
+                source = job.get('enhancementTodoSource') or job.get('referenceState')
+                parent = measured(by_id.get((source, job.get('parent')), {}))
+                if parent and parent['id'] != detail['id']:
+                    if not detail.get('settings') or detail['settings'] != parent.get('settings'):
+                        item['parentComparison'] = '设置不同或缺失'
+                    else:
+                        old = parent['is']
+                        item['changeVsParent'] = {
+                            k: round(metrics[k] - old[k], 7)
+                            for k in ('sharpe', 'returns', 'drawdown', 'turnover')
+                            if metrics.get(k) is not None and old.get(k) is not None}
+            item['checks'] = [c for c in metrics.get('checks', [])
+                              if c.get('result') in ('FAIL', 'WARNING')
+                              or c.get('name') == 'LOW_SUB_UNIVERSE_SHARPE']
+        if isinstance(progress, dict) and progress.get('message'):
+            item['message'] = progress['message']
+            hint = missing_guard_hint(job)
+            if hint:
+                item['missingGuardSuggestion'] = hint
+        if admission:
+            item['admission'] = {k: admission[k] for k in ('status', 'reason', 'failedChecks')
+                                 if admission.get(k)}
+            conflicts = [p for p in admission.get('pairs', []) if p.get('allowed') is False]
+            if conflicts:
+                item['conflicts'] = [{k: p.get(k) for k in ('against', 'r', 'requiredSharpe')}
+                                     for p in conflicts]
+        return item
+
+    return {**{k: entry[k] for k in ('family', 'state', 'notes', 'question', 'waitingParents',
+                                      'referencesOutsideState')},
+            'predictions': predictions,
+            'openEnhancements': [j['id'] for j in entry['enhancementTodos']],
+            'versions': [row(j) for j in entry['versions']],
+            'referencedVersions': [row(j) for j in entry['referencedVersions']]}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('family', help='Exact family name of the current Idea')
     parser.add_argument('--state', type=Path, help='Local results-state.json')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--brief', action='store_true', help='Show metrics, checks and conflicts only')
+    mode.add_argument('--preview', type=Path, help='Check a draft batch against earlier unit warnings')
+    mode.add_argument('--compare', nargs=2, metavar=('BASE', 'NEW'), help='Compare measured version IDs')
+    parser.add_argument('--pnl-dir', type=Path, action='append', default=[],
+                        help='Directory of local daily-pnl receipts named by Alpha ID')
     args = parser.parse_args()
     try:
         feedback = read_feedback((args.state or family_state(args.family)).resolve(), args.family)
+        if args.brief:
+            feedback = brief(feedback)
+        elif args.preview:
+            proposals = json.loads(args.preview.read_text(encoding='utf-8-sig'))
+            if not proposals or any(row['family'] != args.family for row in proposals):
+                raise ValueError('Provide a nonempty draft batch for this family only')
+            feedback = {'family': args.family,
+                        'priorGuardWarnings': recurring_guards(feedback['versions'], proposals)}
+        elif args.compare:
+            from brain_idea_evidence import compare_jobs
+            rows = feedback['versions'] + feedback['referencedVersions']
+            versions = []
+            for name in args.compare:
+                matches = [j for j in rows if j['id'] == name]
+                if len(matches) != 1:
+                    raise ValueError(f'{name}: expected one version in this family or its references')
+                versions.append(matches[0])
+            local = Path(feedback['state']).parent / 'daily-pnl'
+            feedback = compare_jobs(*versions, [local, *args.pnl_dir])
     except (FileNotFoundError, ValueError) as error:
         parser.exit(1, f'{error}\n')
     print(json.dumps(feedback, ensure_ascii=False))
