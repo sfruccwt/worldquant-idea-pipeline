@@ -198,6 +198,21 @@ class CrossIdeaTests(unittest.TestCase):
         self.assertAlmostEqual(report['remaining']['meanBp'], 6.)
         self.assertEqual(prior_exposure(y, x.assign(c=x.b))['years'], {})
 
+    def test_difference_uses_the_base_calendar_and_keeps_original_units(self):
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            jobs = [version(name, .1) for name in ('a', 'b', 'c')]
+            receipt(folder, 'A', [4, 90, 8])
+            receipt(folder, 'B', [6, None, 10])
+            receipt(folder, 'C', [0, 2, 4])
+            report = compare_basket(jobs, ['a'], ['c'], [folder], subtract='b')
+            self.assertEqual(report['excludedDaysByVersion'], {'a': 1, 'b': 0, 'c': 1})
+            self.assertAlmostEqual(report['targetChange']['change']['meanBp'], -1.)
+            self.assertAlmostEqual(report['contrastToControls']['new']['meanBp'], -1.)
+            self.assertNotIn('equalBook', report)
+            with self.assertRaisesRegex(ValueError, 'repeated Alpha'):
+                compare_basket(jobs, ['a'], ['c'], [folder], subtract='c')
+
     def test_common_dates_and_missing_books(self):
         with TemporaryDirectory() as tmp:
             folder = Path(tmp)

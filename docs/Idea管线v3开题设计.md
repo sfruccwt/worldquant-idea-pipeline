@@ -141,7 +141,10 @@ $history.sameDailyPnl.groups
 $targets = ($history.roots | Where-Object version -EQ 'ROOT_ID').members.version
 python $research --state $state --targets $targets --controls BASE_ID --pnl-dir output/local-cache/daily-pnl
 python $research --state $state --targets PRODUCT_ID --controls FIRST_ID SECOND_ID --pnl-dir output/local-cache/daily-pnl
+python $research --state $state --targets CHANGED_ID --subtract BASE_ID --controls REVERSAL_ID --pnl-dir output/local-cache/daily-pnl
 ```
+
+只考察一次改动时，用 `--subtract` 从目标组合中逐日扣掉原版。例如把偏价的权重从股价同向换到背离，再用独立的反转组合解释两版的差额。`targetChange` 给出原版和改动版的配对结果，`contrastToControls` 比较差额与等权对照，`priorExposure` 只拟合差额。每一版都用相同日期、各自名义本金的基点，差额不缩放。若直接拟合改动版，共有部分可能掩盖真正发生变化的部分。
 
 用本运行目录内的版本号指定目标与对照。每个目标等名义资金，先与等资金对照组合比较，再用更早年份的日盈亏估计目标对各对照的载荷。每年只用上一年底已知的载荷乘以该年的对照收益，截距留在剩余项内。单列逐年载荷、平均贡献、剩余收益和扣除对照后减少的方差比例。对照缺乏独立变化时跳过无法估计的年份。未计入的共同月份及每条曲线排除的交易日数一并保留。
 

@@ -448,13 +448,13 @@ def prior_exposure(target, controls):
     return report
 
 
-def compare_basket(jobs, targets, controls, folders):
-    """Equal book per target. Keep the full requested roster and a common calendar."""
+def compare_basket(jobs, targets, controls, folders, subtract=None):
+    """Compare a target basket or its change from one base with independent controls."""
     if not targets or not controls:
         raise ValueError('Specify both targets and controls')
     index = {j['id']: j for j in jobs}
     ids, curves, settings, missing = {}, {}, {}, []
-    for name in [*targets, *controls]:
+    for name in [*targets, *controls] + ([subtract] if subtract else []):
         detail = actual(index.get(name, {}))
         if not detail:
             raise ValueError(f'{name}: expected a completed simulation')
@@ -480,13 +480,21 @@ def compare_basket(jobs, targets, controls, folders):
         values = {name: params.get(key) for name, params in settings.items()}
         if any(v != values[targets[0]] for v in values.values()):
             differences[key] = values
-    return {
+    report = {
         'targets': targets, 'controls': controls, 'alphas': ids, 'settingDifferences': differences,
         'excludedDaysByVersion': {name: len(curve) - len(common) for name, curve in curves.items()},
-        'equalBook': paired(refs.mean(axis=1), product),
-        'priorExposure': prior_exposure(product, refs),
         'scope': '按共同日期比较组合。以往年份估计的载荷只用于分解收益和波动，剩余项仍可能来自筛选、非线性和持仓差异。',
     }
+    if subtract:
+        report['subtract'] = subtract
+        report['targetChange'] = paired(common[subtract], product)
+        product = product - common[subtract]
+        report['contrastToControls'] = paired(refs.mean(axis=1), product)
+        report['scope'] += '先从等权目标中减去指定原版，再用对照解释逐日差额。差额未重新归一化，不代表单独投资的收益。'
+    else:
+        report['equalBook'] = paired(refs.mean(axis=1), product)
+    report['priorExposure'] = prior_exposure(product, refs)
+    return report
 
 
 def book_weights(y, x):
@@ -597,11 +605,14 @@ def main():
     parser = argparse.ArgumentParser(description='Trace admitted versions or compare measured portfolios offline')
     parser.add_argument('--state', type=Path, required=True)
     parser.add_argument('--targets', nargs='+', metavar='VERSION')
+    parser.add_argument('--subtract', metavar='VERSION', help='Subtract this version before fitting controls')
     reference = parser.add_mutually_exclusive_group()
     reference.add_argument('--controls', nargs='+', metavar='VERSION')
     reference.add_argument('--reference-of', metavar='VERSION', help='Use the admission roster recorded for this version')
     parser.add_argument('--pnl-dir', type=Path, action='append', default=[])
     args = parser.parse_args()
+    if args.subtract and not (args.targets and args.controls):
+        parser.error('--subtract requires --targets and --controls')
     try:
         folders = [args.state.parent / 'daily-pnl', *args.pnl_dir]
         if args.reference_of:
@@ -609,7 +620,7 @@ def main():
             report = compare_inventory(jobs, args.targets, args.reference_of, args.state.resolve().parents[1], folders)
         elif args.targets or args.controls:
             jobs = json.loads(args.state.read_text(encoding='utf-8-sig'))
-            report = compare_basket(jobs, args.targets, args.controls, folders)
+            report = compare_basket(jobs, args.targets, args.controls, folders, args.subtract)
         else:
             report = origins(args.state, folders if args.pnl_dir else ())
     except (ValueError, FileNotFoundError) as error:
