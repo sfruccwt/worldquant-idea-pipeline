@@ -525,12 +525,21 @@ def compare_basket(jobs, targets, controls, folders, subtract=None):
         report['equalBook'] = paired(refs.mean(axis=1), product)
         if len(targets) == 2:
             report['twoBooks'] = opposing_weights(common[targets[0]], common[targets[1]], refs)
+            if len(controls) == 1:
+                report['twoBooks']['rebuildControl'] = prior_book(refs.iloc[:, 0], common[targets])
     report['priorExposure'] = prior_exposure(product, refs)
     return report
 
 
 def book_weights(y, x):
     """Fit fluctuations with a fully allocated nonnegative mixture of existing books."""
+    if len(x.columns) == 2:
+        # The two weights sum to one. Fit the spread against the second book.
+        diff = x.iloc[:, 0] - x.iloc[:, 1]
+        change = y - x.iloc[:, 1]
+        variance = diff.var()
+        share = np.clip(change.cov(diff) / variance, 0., 1.) if variance > 0 else .5
+        return pd.Series([share, 1. - share], index=x.columns)
     from scipy.optimize import minimize
 
     a = (x - x.mean()).to_numpy()

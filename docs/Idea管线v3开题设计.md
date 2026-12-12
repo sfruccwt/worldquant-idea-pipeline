@@ -179,6 +179,8 @@ python $research --state $state --targets CHANGED_ID --subtract BASE_ID --contro
 
 当 `--targets` 恰好指定两条策略且没有 `--subtract` 时，另给 `twoBooks`。把两条的等权均值记为 C，两条的差额除以二记为 D，按第一条减第二条计算。原两条逐日等于 C+D 和 C−D。`halfDifference` 给出 D 的日均、波动与 60 阶区间。用过去年份的对照组合载荷分别扣除两条策略的共同暴露，`remainingCorrelation` 衡量随后年份剩余盈亏是否互相抵消。`priorHalfDifference` 直接对 D 做相同估计。
 
+若这两条策略有且仅有一个对照，`twoBooks.rebuildControl` 还会尝试用两条策略重建对照。每年按往年日盈亏估计一组非负且合计为一的权重，最小化差额方差。下一年固定配比，计算对照减去复制组合的实际日盈亏。往年两条策略的差额为常数时均分。互斥事件各自建仓会放大罕见事件的占比，先比较等额与估计配比，再和只留其中一条比较。若几乎全靠一条就能复现对照，不能用重建相关高来证明第二条也有增量。
+
 `varianceShareOfAverage` 等于 C 的方差除以 C 和 D 的方差之和，分母恰好等于原两条方差的平均值。这个比例描述这两条策略分开和合并时的风险差异。某条原版能解释合并后多少波动，另看 `priorExposure.varianceReduction`。载荷不带入回归截距，`remaining` 与 `remaining60` 给出同一净差额在 20 阶与 60 阶的区间。两个版本的股票权重如何归一、是否有持仓截断、两边信号是否互补，都要结合具体回执解释。
 
 ### 衡量已有储备能复现多少

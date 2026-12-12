@@ -293,6 +293,27 @@ class CrossIdeaTests(unittest.TestCase):
         self.assertNotIn('remainingCorrelation', other)
         self.assertEqual(other['halfDifference']['dailySdBp'], 0.)
 
+    def test_two_book_reconstruction_holds_last_year_weights_fixed(self):
+        dates = pd.date_range('2021-12-28', periods=8)
+        x = pd.DataFrame({'core': [-1., 1., -1., 1.] * 2,
+                          'rare': [-1., -1., 1., 1.] * 2}, index=dates)
+        y = .96 * x.core + .04 * x.rare
+        y.iloc[4:] = x.rare.iloc[4:] + 2.
+        result = prior_book(y, x)
+        self.assertAlmostEqual(result['years']['2022']['weights']['core'], .96)
+        self.assertAlmostEqual(result['remaining']['meanBp'], 2.)
+        self.assertLess(result['correlation'], .1)
+
+    def test_two_book_reconstruction_is_fully_invested_with_no_short_weights(self):
+        dates = pd.date_range('2021-12-28', periods=8)
+        x = pd.DataFrame({'core': [-1., 1., -1., 1.] * 2,
+                          'rare': [-1., -1., 1., 1.] * 2}, index=dates)
+        for first, second in [('core', 'rare'), ('rare', 'core')]:
+            result = prior_book(2. * x[first] - x[second], x)
+            self.assertEqual(result['years']['2022']['weights'], {first: 1.})
+        tied = prior_book(x.core, x.assign(rare=x.core))
+        self.assertEqual(tied['years']['2022']['weights'], {'core': .5, 'rare': .5})
+
     def test_difference_uses_the_base_calendar_and_keeps_original_units(self):
         with TemporaryDirectory() as tmp:
             folder = Path(tmp)
@@ -323,6 +344,7 @@ class CrossIdeaTests(unittest.TestCase):
             self.assertEqual(report['equalBook']['days'], 2)
             self.assertEqual(report['excludedDaysByVersion'], {'a': 1, 'b': 0, 'c': 1})
             self.assertAlmostEqual(report['equalBook']['new']['meanBp'], 3.5)
+            self.assertEqual(report['twoBooks']['rebuildControl']['years'], {})
             with self.assertRaisesRegex(ValueError, 'repeated Alpha'):
                 compare_basket(jobs, ['a'], ['a'], [folder])
 
