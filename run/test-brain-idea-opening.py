@@ -305,5 +305,74 @@ class OpeningTests(unittest.TestCase):
                 self.assertEqual(register.call_args.kwargs['opening']['family'], 'assigned-family')
 
 
+    def test_login_loss_holds_queue_until_same_account_is_back(self):
+        for source in ('dispatch', 'activity'):
+            with self.subTest(source=source), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory)
+                archive = path / 'brain-daily-submission' / 'old'
+                archive.mkdir(parents=True)
+                detail = {'id': 'old', 'author': 'owner', 'dateCreated': '2026-01-01',
+                          'regular': {'code': 'rank(close)'}, 'is': {'sharpe': 1},
+                          'settings': campaign.research.BASE_SETTINGS | campaign.research.FULL_WINDOW}
+                opening.write(archive / 'account-latest.json', [detail])
+                opening.write(path / 'slot-allocation.json', {'slots': 3})
+                jobs = [{'id': k, 'family': 'topic', 'state': 'planned'} for k in 'abc']
+                opening.write(path / 'results-state.json', jobs)
+                clock = 1000
+                attempts, polls, reads, snapshots = [], [], [], []
+                replies = iter([{'status': 401, 'headers': {'retry-after': '60'}},
+                                {'status': 200, 'body': {'id': 'other'}},
+                                {'status': 200, 'body': {'id': 'owner'}}])
+
+                def identify(endpoint):
+                    self.assertEqual(endpoint, '/users/self')
+                    reads.append(clock)
+                    return next(replies)
+
+                def send(job, jobs):
+                    attempts.append((job['id'], clock))
+                    if source == 'dispatch' and job['id'] == 'b':
+                        job.update(state='rejected', dispatch={'status': 401, 'headers': {'retry-after': '45'}})
+                    else:
+                        job.update(state='running', simulation=job['id'], dispatch={'status': 201})
+
+                def tick(seconds):
+                    nonlocal clock
+                    snapshots.append(opening.read(path / 'checkpoint.json'))
+                    if len(reads) == 3 or len(snapshots) > 8:
+                        raise InterruptedError('end of replay')
+                    clock += 30
+
+                status = 401 if source == 'activity' else 200
+                with (patch.object(campaign, 'HERE', path), patch.object(campaign, 'OUT', path),
+                      patch.object(campaign, 'OPENING_STATE', None),
+                      patch.object(campaign.reserve, 'reference', return_value=([detail], [])),
+                      patch.object(campaign.reserve, 'refresh_submitted'),
+                      patch.object(campaign.research, 'get', return_value={'body': {'id': 'owner'}}),
+                      patch.object(campaign.research, 'account', return_value={}),
+                      patch.object(campaign.research, 'api', side_effect=identify),
+                      patch.object(campaign, 'sample_activity', return_value={'accountActivity': {'httpStatus': status}}),
+                      patch.object(campaign.dispatch, 'stopped', return_value=False),
+                      patch.object(campaign.dispatch, 'send', side_effect=send),
+                      patch.object(campaign.dispatch, 'receive', side_effect=lambda job, jobs: polls.append((job['simulation'], clock))),
+                      patch.object(campaign, 'register', return_value=[]),
+                      patch.object(campaign.time, 'time', side_effect=lambda: clock),
+                      patch.object(campaign.time, 'sleep', side_effect=tick)):
+                    with self.assertRaises(InterruptedError):
+                        campaign.run()
+                self.assertEqual(snapshots[-1]['phase'], 'running')
+                self.assertEqual(snapshots[-2]['phase'], 'waiting_for_login')
+                if source == 'dispatch':
+                    self.assertEqual(reads, [1060, 1120, 1150])
+                    self.assertEqual(attempts, [('a', 1000), ('b', 1000), ('c', 1150)])
+                    self.assertEqual(polls, [('a', 1150)])
+                    self.assertEqual(snapshots[-2]['queued'], ['c'])
+                    self.assertEqual(snapshots[-2]['platformRejected'], 1)
+                else:
+                    self.assertEqual(reads, [1030, 1090, 1120])
+                    self.assertEqual(attempts, [(k, 1120) for k in 'abc'])
+                    self.assertEqual(polls, [])
+
+
 if __name__ == '__main__':
     unittest.main()

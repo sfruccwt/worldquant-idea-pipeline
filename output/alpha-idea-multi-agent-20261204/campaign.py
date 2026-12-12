@@ -313,6 +313,7 @@ def run(batch=None):
     waiting_parents = load('checkpoint.json', {}).get('waitingParents', [])
     next_check = 0
     next_activity_check = 0
+    login_check_at = None
 
     def get(path):
         nonlocal next_check
@@ -333,9 +334,19 @@ def run(batch=None):
         pause_at = datetime.fromisoformat(shutdown['pauseAt']).timestamp() if shutdown else float('inf')
         draining = time.time() >= drain_at
         slots = 0 if draining else allocation['slots']
-        if not draining and not dispatch.stopped() and time.time() >= next_activity_check:
-            sample_activity(HERE, research)
+        if login_check_at is not None and login_check_at <= time.time() < pause_at:
+            owner = research.api('/users/self')
+            if owner['status'] == 200 and isinstance(owner['body'], dict) and owner['body'].get('id') == account:
+                login_check_at = None
+            else:
+                login_check_at = time.time() + max(30, dispatch.retry(owner))
+        if login_check_at is None and not draining and not dispatch.stopped() and time.time() >= next_activity_check:
+            usage = sample_activity(HERE, research)
+            if usage['accountActivity']['httpStatus'] == 401:
+                login_check_at = time.time() + 30
             next_activity_check = time.time() + 300
+        if login_check_at is not None:
+            can_open = False
         view = progress(jobs, baseline, slots, active_idea)
         enough = view['targetReached']
         if can_open and not enough and not draining and not dispatch.stopped():
@@ -349,7 +360,7 @@ def run(batch=None):
             else:
                 waiting_parents = register(jobs, history, batches, active_idea, account_details=account_details)
         for job in jobs:
-            if time.time() >= pause_at:
+            if login_check_at is not None or time.time() >= pause_at:
                 break
             if scoped is None or job['id'] in scoped:
                 if job['state'] in {'sending', 'uncertain', 'unresolved'} and time.time() >= job.get('reconcileDue', 0):
@@ -365,7 +376,7 @@ def run(batch=None):
         enough = view['targetReached']
         settled = not view['inflight'] and not view['pendingAdmissions']
         if (enough or draining or dispatch.stopped()) and (settled or time.time() >= pause_at):
-            if not draining and not view['inflight']:
+            if not draining and not view['inflight'] and login_check_at is None:
                 reserve.refresh_submitted(research.get)
             save('reserve-readback.json', snapshot(*reserve.reference()))
             view = progress(jobs, baseline, slots, active_idea)
@@ -381,6 +392,8 @@ def run(batch=None):
                 research.api(None)
                 return
         view['phase'] = 'draining' if draining else 'running'
+        if login_check_at is not None:
+            view['phase'] = 'waiting_for_login'
         view['waitingParents'] = waiting_parents
         if scoped is not None:
             view['scope'] = sorted(scoped)
@@ -402,6 +415,9 @@ def run(batch=None):
                 if time.time() >= drain_at:
                     break
                 dispatch.send(job, jobs)
+                if authentication_rejection(job):
+                    login_check_at = time.time() + max(30, dispatch.retry(job['dispatch']))
+                    break
                 if job['state'] in {'sending', 'uncertain', 'throttled'}:
                     break
         time.sleep(3)
