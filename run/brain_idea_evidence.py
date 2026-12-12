@@ -455,6 +455,44 @@ def prior_exposure(target, controls):
     return report
 
 
+def decompose_change(product, base, controls):
+    """Keep the base projection fixed when measuring the added explanatory power of controls."""
+    reduced, old = prior_replica(product, base.to_frame())
+    models, joint = prior_replica(product, pd.concat([base, controls], axis=1))
+    if joint.empty:
+        return {'years': {}, 'reason': '没有可用的往年数据，或原版与对照的历史盈亏线性相关。'}
+
+    # Both approximations use slopes known before the year under evaluation.
+    now, original = product.loc[joint.index], base.loc[joint.index]
+    proxy = old.loc[joint.index]
+    terms = pd.DataFrame({'totalChange': now - original,
+                          'baseResizing': proxy - original,
+                          'addedControls': joint - proxy,
+                          'remaining': now - joint})
+
+    def describe(rows):
+        simple_error = rows.addedControls + rows.remaining
+        result = {k: mean_spread(v, 60) for k, v in rows.items()}
+        result['days'] = len(rows)
+        if len(rows) > 1:
+            variance = now.loc[rows.index].var()
+            if variance > 0.:
+                basic = 1. - simple_error.var() / variance
+                full = 1. - rows.remaining.var() / variance
+                result.update(baseVarianceReduction=float(basic), jointVarianceReduction=float(full),
+                              extraVarianceReduction=float(full - basic))
+        return result
+
+    report = describe(terms)
+    report.update(base=base.name, controls=controls.columns.to_list(), years={})
+    for year, rows in terms.groupby(terms.index.year):
+        k = str(year)
+        report['years'][k] = {**describe(rows), 'trainDays': models[k]['trainDays'],
+                              'baseSlope': reduced[k]['slopes'][base.name],
+                              'jointSlopes': models[k]['slopes']}
+    return report
+
+
 def opposing_weights(first, second, controls):
     """Split two equal-notional books into their average and half-difference."""
     avg = (first + second) / 2
@@ -518,6 +556,7 @@ def compare_basket(jobs, targets, controls, folders, subtract=None):
     if subtract:
         report['subtract'] = subtract
         report['targetChange'] = paired(common[subtract], product)
+        report['changeAttribution'] = decompose_change(product, common[subtract], refs)
         product = product - common[subtract]
         report['contrastToControls'] = paired(refs.mean(axis=1), product)
         report['scope'] += '先从等权目标中减去指定原版，再用对照解释逐日差额。差额未重新归一化，不代表单独投资的收益。'

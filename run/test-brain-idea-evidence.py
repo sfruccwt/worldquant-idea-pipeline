@@ -11,7 +11,7 @@ from brain_formula_preflight import operator_count
 from brain_idea_evidence import (compare_basket, compare_jobs, daily_bp, mean_spread, origins,
                                  paired, prior_exposure, prior_book, compare_inventory, concurrent_conflicts,
                                  field_usage, split_by_fields, swap_effect, admission_sensitivity,
-                                 opposing_weights)
+                                 opposing_weights, decompose_change)
 from brain_idea_feedback import (brief, feedback_entry, missing_guard_hint, read_feedback,
                                  history_concentrations, recurring_guards, sign_comparisons)
 from brain_simulation_usage import in_flight_time
@@ -314,6 +314,45 @@ class CrossIdeaTests(unittest.TestCase):
         tied = prior_book(x.core, x.assign(rare=x.core))
         self.assertEqual(tied['years']['2022']['weights'], {'core': .5, 'rare': .5})
 
+    def test_decompose_change_with_correlated_controls_preserves_intercept(self):
+        dates = pd.date_range('2021-12-28', periods=8)
+        x = pd.Series([-1., 1., -1., 1., 0., 2., 0., 2.], index=dates, name='parent')
+        y = pd.Series([-1., -1., 1., 1., 3., 3., 5., 5.], index=dates)
+        controls = (x + y).to_frame('related')
+        target = 2. * x + .5 * y + 3.
+        r = decompose_change(target, x, controls)
+        self.assertEqual(r['days'], 4)
+        self.assertAlmostEqual(r['years']['2022']['baseSlope'], 2.)
+        self.assertAlmostEqual(r['years']['2022']['jointSlopes']['parent'], 1.5)
+        self.assertAlmostEqual(r['totalChange']['meanBp'], 6.)
+        self.assertAlmostEqual(r['baseResizing']['meanBp'], 1.)
+        self.assertAlmostEqual(r['addedControls']['meanBp'], 2.)
+        self.assertAlmostEqual(r['remaining']['meanBp'], 3.)
+        self.assertAlmostEqual(r['jointVarianceReduction'], 1.)
+        self.assertAlmostEqual(r['extraVarianceReduction'], .25/4.25)
+        recoded = decompose_change(target, x, y.to_frame('independent'))
+        self.assertAlmostEqual(recoded['addedControls']['meanBp'], r['addedControls']['meanBp'])
+
+    def test_decompose_change_exposes_a_failed_forecast(self):
+        dates = pd.date_range('2021-12-28', periods=8)
+        x = pd.Series([-1., 1., -1., 1.] * 2, index=dates, name='base')
+        v = pd.Series([-1., -1., 1., 1.] * 2, index=dates)
+        y = x + v
+        y.iloc[4:] = (x - v).iloc[4:]
+        out = decompose_change(y, x, v.to_frame('control'))
+        self.assertAlmostEqual(out['extraVarianceReduction'], -1.5)
+        self.assertEqual(decompose_change(y, x, x.to_frame('duplicate'))['years'], {})
+
+    def test_decompose_change_uses_the_same_dates_for_both_models(self):
+        dates = pd.to_datetime(['2020-12-29', '2020-12-30', '2020-12-31', '2021-12-30',
+                                '2021-12-31', '2022-01-03', '2022-01-04'])
+        x = pd.Series([1., -1., 0., 1., 2., -2., 3.], index=dates, name='base')
+        v = pd.Series([1., -1., 0., 2., 0., 1., 1.], index=dates)
+        out = decompose_change(x + v, x, v.to_frame('control'))
+        self.assertEqual(list(out['years']), ['2022'])
+        self.assertEqual(out['days'], 2)
+        self.assertAlmostEqual(out['totalChange']['meanBp'], 1.)
+
     def test_difference_uses_the_base_calendar_and_keeps_original_units(self):
         with TemporaryDirectory() as tmp:
             folder = Path(tmp)
@@ -324,6 +363,7 @@ class CrossIdeaTests(unittest.TestCase):
             report = compare_basket(jobs, ['a'], ['c'], [folder], subtract='b')
             self.assertEqual(report['excludedDaysByVersion'], {'a': 1, 'b': 0, 'c': 1})
             self.assertAlmostEqual(report['targetChange']['change']['meanBp'], -1.)
+            self.assertIn('changeAttribution', report)
             self.assertAlmostEqual(report['contrastToControls']['new']['meanBp'], -1.)
             self.assertNotIn('equalBook', report)
             with self.assertRaisesRegex(ValueError, 'repeated Alpha'):
