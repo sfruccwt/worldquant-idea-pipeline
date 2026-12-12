@@ -353,7 +353,7 @@ def swap_effect(incumbent, alternate, jobs, curves):
     return summary
 
 
-def origins(state, folders=()):
+def origins(state, folders=(), field_prefixes=None):
     """Trace registered parents of admissions. Only follow explicit links between runs."""
     sources = {}
 
@@ -404,6 +404,8 @@ def origins(state, folders=()):
     report = {'admitted': len(admitted), 'roots': list(groups.values()), 'outside': unresolved,
               'admittedHypotheses': hypothesis_groups(jobs, selected),
               'concurrentConflicts': concurrent_conflicts(jobs)}
+    if field_prefixes:
+        report['fieldUsage'] = field_usage(jobs, field_prefixes)
     if folders:
         curves = {j['id']: observed_curve(actual(j), folders) for j in jobs if actual(j)}
         report['sameDailyPnl'] = repeated_daily(jobs, curves)
@@ -551,20 +553,51 @@ def prior_book(target, controls):
     return report
 
 
+def includes_fields(code, prefixes):
+    from brain_formula_preflight import tokens
+    parts = tokens(code)
+    assigned = {t[0] for i, t in enumerate(parts[:-1]) if parts[i+1][0] == '='}
+    names = {t[0] for i, t in enumerate(parts) if t.lastgroup == 'name'
+             and t[0] not in assigned and (i+1 == len(parts) or parts[i+1][0] != '(')}
+    return all(any(n.startswith(prefix) for n in names) for prefix in prefixes)
+
+
+def field_usage(jobs, prefixes):
+    """Count actual tests at each stage. A declined request never used a simulation slot."""
+    groups = {}
+    for job in jobs:
+        detail = actual(job) or {}
+        code = ((detail.get('regular') or {}).get('code') or
+                (job.get('request') or {}).get('regular') or job.get('formula'))
+        if not code:
+            raise ValueError(f"{job['id']}: missing formula for field usage")
+        source = job.get('openingSource') or 'unclassified'
+        key = 'withAll' if includes_fields(code, prefixes) else 'remaining'
+        row = groups.setdefault((source, key), {
+            'source': source, 'fields': key, 'registered': 0, 'duplicates': 0,
+            'requestRejected': 0, 'accepted': 0, 'failed': 0, 'completed': 0,
+            'excellentOrSpectacular': 0, 'admissionRejected': 0, 'admitted': 0})
+        status = (job.get('admission') or {}).get('status')
+        row['registered'] += 1
+        row['duplicates'] += job['state'] == 'duplicate'
+        row['requestRejected'] += job['state'] == 'rejected'
+        row['accepted'] += bool(job.get('simulation'))
+        row['failed'] += job['state'] == 'failed'
+        row['completed'] += job['state'] == 'complete'
+        row['excellentOrSpectacular'] += detail.get('grade') in ('EXCELLENT', 'SPECTACULAR')
+        row['admissionRejected'] += status == 'rejected'
+        row['admitted'] += status == 'admitted'
+    return {'prefixes': prefixes, 'groups': list(groups.values())}
+
+
 def split_by_fields(details, roster, prefixes):
     """Split the reference list by direct field use in the measured expressions."""
-    from brain_formula_preflight import tokens
     groups = {'withAll': [], 'remaining': []}
     for alpha in roster:
         code = (details[alpha].get('regular') or {}).get('code')
         if not code:
             raise ValueError(f'{alpha}: missing measured formula for the field comparison')
-        parts = tokens(code)
-        assigned = {t[0] for i, t in enumerate(parts[:-1]) if parts[i+1][0] == '='}
-        names = {t[0] for i, t in enumerate(parts) if t.lastgroup == 'name'
-                 and t[0] not in assigned and (i+1 == len(parts) or parts[i+1][0] != '(')}
-        hit = all(any(n.startswith(prefix) for n in names) for prefix in prefixes)
-        groups['withAll' if hit else 'remaining'].append(alpha)
+        groups['withAll' if includes_fields(code, prefixes) else 'remaining'].append(alpha)
     if not all(groups.values()):
         raise ValueError('Field prefixes must leave at least one reference in each group')
     return groups
@@ -635,11 +668,11 @@ def main():
     reference = parser.add_mutually_exclusive_group()
     reference.add_argument('--controls', nargs='+', metavar='VERSION')
     reference.add_argument('--reference-of', metavar='VERSION', help='Use the admission roster recorded for this version')
-    parser.add_argument('--field-prefixes', nargs='+', help='Refit references with all field prefixes and the rest separately')
+    parser.add_argument('--field-prefixes', nargs='+', help='Count field use by source, or split a reference portfolio')
     parser.add_argument('--pnl-dir', type=Path, action='append', default=[])
     args = parser.parse_args()
-    if args.field_prefixes and not args.reference_of:
-        parser.error('--field-prefixes requires --reference-of')
+    if args.field_prefixes and (args.targets or args.controls) and not args.reference_of:
+        parser.error('With targets, --field-prefixes requires --reference-of')
     if args.subtract and not (args.targets and args.controls):
         parser.error('--subtract requires --targets and --controls')
     try:
@@ -652,7 +685,7 @@ def main():
             jobs = json.loads(args.state.read_text(encoding='utf-8-sig'))
             report = compare_basket(jobs, args.targets, args.controls, folders, args.subtract)
         else:
-            report = origins(args.state, folders if args.pnl_dir else ())
+            report = origins(args.state, folders if args.pnl_dir else (), args.field_prefixes)
     except (ValueError, FileNotFoundError) as error:
         parser.exit(1, f'{error}\n')
     print(json.dumps(report, ensure_ascii=False, allow_nan=False))

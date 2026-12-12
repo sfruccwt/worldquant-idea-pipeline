@@ -10,7 +10,7 @@ import pandas as pd
 from brain_formula_preflight import operator_count
 from brain_idea_evidence import (compare_basket, compare_jobs, daily_bp, mean_spread, origins,
                                  paired, prior_exposure, prior_book, compare_inventory, concurrent_conflicts,
-                                 split_by_fields, swap_effect)
+                                 field_usage, split_by_fields, swap_effect)
 from brain_idea_feedback import (brief, feedback_entry, missing_guard_hint, read_feedback,
                                  history_concentrations, recurring_guards, sign_comparisons)
 from brain_simulation_usage import in_flight_time
@@ -32,6 +32,29 @@ def receipt(folder, name, amounts):
 
 
 class CrossIdeaTests(unittest.TestCase):
+    def test_field_usage_separates_request_rejection_failure_and_admission(self):
+        base = dict(openingSource='enhancementTodo', formula='close', request={'regular': 'call_20-put_20'})
+        measured = dict(state='complete', simulation='done', detail={'grade': 'EXCELLENT'})
+        rows = [dict(base, id='d', state='duplicate'), dict(base, id='r', state='rejected'),
+                dict(base, id='x', simulation='failed', state='failed'),
+                dict(base, id='p', simulation='pending', state='running'),
+                dict(base, id='a', **measured, admission={'status': 'admitted'}),
+                dict(base, id='b', **measured, admission={'status': 'rejected'}),
+                dict(base, id='c', **measured, admission={'status': 'pending'})]
+        usage = field_usage(rows, ['call_', 'put_'])
+        self.assertEqual(usage['groups'], [dict(
+            source='enhancementTodo', fields='withAll', registered=7, duplicates=1,
+            requestRejected=1, accepted=5, failed=1, completed=3,
+            excellentOrSpectacular=3, admissionRejected=1, admitted=1)])
+
+    def test_field_usage_keeps_sources_apart_and_uses_measured_code(self):
+        row = dict(id='a', state='complete', simulation='s', formula='call_1-put_1',
+                   detail={'grade': 'GOOD', 'regular': {'code': 'call_1-close'}})
+        groups = field_usage([dict(row, openingSource=s) for s in ('existingAlpha', 'autonomous')],
+                             ['call_', 'put_'])['groups']
+        self.assertEqual([(g['source'], g['fields'], g['excellentOrSpectacular']) for g in groups],
+                         [('existingAlpha', 'remaining', 0), ('autonomous', 'remaining', 0)])
+
     def test_direct_fields_exclude_local_names_functions_and_labels(self):
         codes = {'x': 'a=call_20; a-put_30', 'y': 'put_x=close; put_x*call_20',
                  'z': 'put_function(call_20)', 'w': 'call_20+group_rank(close,industry)',
