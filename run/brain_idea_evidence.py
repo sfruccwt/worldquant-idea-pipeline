@@ -136,6 +136,37 @@ def repeated_daily(jobs, folders):
             'scope': '仅标记可见交易日及单位资金日盈亏完全相同的版本。检查结果和入库资格逐项保留。'}
 
 
+def conflict_changes(base, changed, x, y):
+    """Decompose movements against each prior conflict on its actual admission window."""
+    prior = (base.get('admission') or {}).get('pairs', [])
+    current = {p['against']: p for p in (changed.get('admission') or {}).get('pairs', [])}
+    reports = []
+    for p in prior:
+        if p['allowed']:
+            continue
+        q = current.get(p['against'])
+        row = {'against': p['against'], 'baseCorrelation': p['r']}
+        reports.append(row)
+        if not q:
+            row['unavailable'] = '新版没有同一对象的检查记录。'
+            continue
+        row.update(newCorrelation=q['r'], allowed=q['allowed'])
+        if not p['comparable'] or not q['comparable'] or any(
+                p[k] != q[k] for k in ('start', 'end', 'days')):
+            row['unavailable'] = '两次逐对检查的日期或可比性不同。'
+            continue
+        a = x.loc[p['start']:p['end']]
+        b = y.loc[p['start']:p['end']]
+        if len(a) != p['days'] or not a.index.equals(b.index) or not a.std() or not b.std():
+            row['unavailable'] = '本地日盈亏无法还原相同的比较期。'
+            continue
+        r = float(a.corr(b))
+        row.update(start=p['start'], end=p['end'], days=len(a), baseNewCorrelation=r,
+                   projectedChange=(r - 1) * p['r'], residualChange=q['r'] - r * p['r'],
+                   meanChangeBp=float((b - a).mean()))
+    return reports
+
+
 def compare_jobs(base, changed, folders):
     """Keep the proposal and observed results separate. No network fallback."""
     a, b = actual(base), actual(changed)
@@ -173,6 +204,9 @@ def compare_jobs(base, changed, folders):
         curves.append(curve)
     if len(curves) == 2:
         result['daily'] = paired(*curves)
+        changes = conflict_changes(base, changed, *curves)
+        if changes:
+            result['priorConflicts'] = changes
         result['comparison'] = '同设置的整条策略差。核对原式、覆盖与同时改动的条件，再判断能否归给某一项。'
         change = result['daily'].get('sharpeChange252')
         if (change and change['total'] > 0 and change['mean'] <= 0

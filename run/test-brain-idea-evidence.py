@@ -171,6 +171,31 @@ class PortfolioTests(unittest.TestCase):
             self.assertGreater(parts['total'], 0)
             self.assertIn('波动下降', result['comparison'])
 
+    def test_prior_conflicts_use_the_checked_dates_and_split_the_correlation_change(self):
+        base, new = version('a', .1), version('b', .09)
+        pair = dict(against='old', comparable=True, start='2023-01-02', end='2023-01-04',
+                    days=3, r=.8, allowed=False)
+        base['admission'] = {'pairs': [pair, dict(pair, against='pass', allowed=True)]}
+        new['admission'] = {'pairs': [dict(pair, r=.3, allowed=True)]}
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            receipt(folder, 'A', [100, -2, 0, 2])
+            receipt(folder, 'B', [-100, 0, -2, 2])
+            row, = compare_jobs(base, new, [folder])['priorConflicts']
+            self.assertEqual(row['days'], 3)
+            self.assertAlmostEqual(row['baseNewCorrelation'], .5)
+            self.assertAlmostEqual(row['projectedChange'], -.4)
+            self.assertAlmostEqual(row['residualChange'], -.1)
+            self.assertTrue(row['allowed'])
+            self.assertEqual(row['meanChangeBp'], 0)
+            new['admission']['pairs'][0].update(start='2023-01-01', days=4)
+            row, = compare_jobs(base, new, [folder])['priorConflicts']
+            self.assertIn('unavailable', row)
+            self.assertNotIn('residualChange', row)
+            new['admission'] = {'status': 'rejected'}
+            row, = compare_jobs(base, new, [folder])['priorConflicts']
+            self.assertIn('unavailable', row)
+
     def test_identical_risk_and_flat_curve(self):
         x = pd.Series([1., -1., 3.], index=pd.date_range('2023-01-01', periods=3))
         self.assertEqual(paired(x, x+1)['sharpeChange252']['volatility'], 0.)
