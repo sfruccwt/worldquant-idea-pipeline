@@ -353,6 +353,54 @@ def swap_effect(incumbent, alternate, jobs, curves):
     return summary
 
 
+def admission_basis(jobs):
+    """Identify which side of each recorded comparison allowed two correlated Alphas."""
+    from importlib import import_module
+    allowed = import_module('brain-factor-library').correlation_allowed
+    counts = dict(belowLimit=0, higherCandidate=0, higherReserve=0, both=0, incomplete=0)
+    rows = []
+    for job in jobs:
+        entry = job.get('admission') or {}
+        if entry.get('status') != 'admitted':
+            continue
+        pairs = entry.get('pairs') or []
+        found = []
+        complete = bool(pairs)
+        sides = set()
+        for p in pairs:
+            r = p.get('r')
+            if r is None or not p.get('allowed'):
+                complete = False
+                continue
+            if r < .70:
+                continue
+            a, b, same = p.get('candidateSharpe'), p.get('counterpartSharpe'), p.get('comparable')
+            if allowed(r, a, b, same):
+                side = 'higherCandidate'
+                high, low = a, b
+            elif p.get('group') == 'reserve' and allowed(r, b, a, same):
+                side = 'higherReserve'
+                high, low = b, a
+            else:
+                complete = False
+                continue
+            sides.add(side)
+            found.append({'against': p['against'], 'group': p.get('group'), 'r': r,
+                          'candidateSharpe': a, 'counterpartSharpe': b, 'basis': side,
+                          'margin': round(high - 1.10 * low, 8),
+                          'oneStepSensitive': not allowed(r, high, round(low + .01, 2), same)})
+        if not complete:
+            reason = 'incomplete'
+        elif not sides:
+            reason = 'belowLimit'
+        else:
+            reason = 'both' if len(sides) > 1 else next(iter(sides))
+        counts[reason] += 1
+        rows.append({'version': job['id'], 'alpha': job.get('alpha'), 'pairs': len(pairs),
+                     'basis': reason, 'exceptions': found})
+    return {'counts': counts, 'versions': rows}
+
+
 def origins(state, folders=(), field_prefixes=None):
     """Trace registered parents of admissions. Only follow explicit links between runs."""
     sources = {}
@@ -402,6 +450,7 @@ def origins(state, folders=(), field_prefixes=None):
     jobs = index(state)[0].values()
     selected = [j for j in jobs if (j.get('admission') or {}).get('status') == 'admitted']
     report = {'admitted': len(admitted), 'roots': list(groups.values()), 'outside': unresolved,
+              'admissionBasis': admission_basis(selected),
               'admittedHypotheses': hypothesis_groups(jobs, selected),
               'concurrentConflicts': concurrent_conflicts(jobs)}
     if field_prefixes:

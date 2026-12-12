@@ -11,7 +11,7 @@ from brain_formula_preflight import operator_count
 from brain_idea_evidence import (compare_basket, compare_jobs, daily_bp, mean_spread, origins,
                                  paired, prior_exposure, prior_book, compare_inventory, concurrent_conflicts,
                                  field_usage, split_by_fields, swap_effect, admission_sensitivity,
-                                 opposing_weights, decompose_change)
+                                 opposing_weights, decompose_change, admission_basis)
 from brain_idea_feedback import (brief, feedback_entry, missing_guard_hint, read_feedback,
                                  history_concentrations, recurring_guards, sign_comparisons)
 from brain_simulation_usage import in_flight_time
@@ -47,6 +47,23 @@ class AdmissionSensitivityTests(unittest.TestCase):
         self.assertEqual(admission_sensitivity(job, curves)['exempt'], 2)
         with self.assertRaisesRegex(ValueError, 'reproduce'):
             admission_sensitivity(job, dict(A=x, B=y.iloc[1:], C=y))
+
+    def test_recorded_comparisons_preserve_direction_and_count_each_version_once(self):
+        def admission(name, pairs):
+            return dict(id=name, alpha=name, admission=dict(status='admitted', pairs=pairs))
+
+        near = dict(against='old', group='reserve', r=.82, comparable=True,
+                    candidateSharpe=2.17, counterpartSharpe=2.39, allowed=True)
+        lower = dict(near, against='prior', group='submitted', counterpartSharpe=1.9)
+        z = admission_basis([admission('low', [dict(near, r=.6999)]), admission('peer', [near]),
+                             admission('new', [lower]), admission('both', [near, lower]),
+                             admission('unclear', [dict(near, group='submitted')]), admission('missing', []),
+                             dict(id='rejected', admission={'status': 'rejected'})])
+        self.assertEqual(z['counts'], dict(belowLimit=1, higherReserve=1, higherCandidate=1, both=1, incomplete=2))
+        checked = z['versions'][3]['exceptions']
+        self.assertAlmostEqual(checked[0]['margin'], .003)
+        self.assertTrue(checked[0]['oneStepSensitive'])
+        self.assertFalse(checked[1]['oneStepSensitive'])
 
     def test_incomplete_comparisons_are_not_passes(self):
         x = pd.Series([1., -1.] * 250, index=pd.bdate_range('2020-01-01', periods=500))

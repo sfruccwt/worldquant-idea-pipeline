@@ -140,6 +140,10 @@ python run/brain_idea_evidence.py --state $state --sensitivity VERSION_A VERSION
 
 ### 从入库成品追到原始对照
 
+默认报告里的 `admissionBasis` 只读入库时的逐对记录。每个入库版本计一次。`belowLimit` 表示相关都低于 0.70，`higherCandidate` 表示仅靠候选自身的 Sharpe 优势取得例外，`higherReserve` 表示仅靠已有储备的优势，`both` 表示不同对照分别用到了两个方向。`incomplete` 记录证据不全或无法按上述规则还原的情况。已交对象不能反向提供例外。
+
+每项例外给出高 Sharpe 减去低 Sharpe 的 1.10 倍所得的差额 `margin`。若低的一方比回执高 0.01 后该例外不再成立，`oneStepSensitive` 为真。这是固定其余数字的敏感性检验。入库数、后续顺序及正式提交条件仍按原流程执行。
+
 ```powershell
 $research = 'run/brain_idea_evidence.py'
 $history = python $research --state $state --pnl-dir output/local-cache/daily-pnl | ConvertFrom-Json
