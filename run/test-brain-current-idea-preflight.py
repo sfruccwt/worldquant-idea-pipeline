@@ -53,6 +53,30 @@ class SubmittedReferenceTests(unittest.TestCase):
 
 
 class RegistrationTests(unittest.TestCase):
+    def test_preview_uses_registered_parent_settings_after_review(self):
+        from brain_idea_variants import prepare
+        jobs = [dict(id='A', family='test', state='running', request=request('ts_mean(close,20)'))]
+        jobs[0]['request']['settings']['decay'] = 9
+        response = prepare(jobs, ['A'], windows=['21-40'], groups=['INDUSTRY'])
+        rows = []
+        for name, item in zip(['B', 'C'], response['preview']):
+            draft = item['draft']
+            rows.append(proposal(name, draft['formula'], parent=draft['parent'], settings=draft['settings']))
+        with tempfile.TemporaryDirectory() as directory:
+            batch = Path(directory) / 'candidates.json'
+            campaign.research.write(batch, rows)
+            with (patch.object(campaign.dispatch, 'STATE', Path(directory) / 'state.json'),
+                  patch.object(campaign.reserve, 'reference', return_value=([], []))):
+                self.assertEqual(len(campaign.register(jobs, {}, [batch])), 2)
+                self.assertEqual(len(jobs), 1)
+                jobs[0]['state'] = 'complete'
+                self.assertEqual(campaign.register(jobs, {}, [batch]), [])
+                self.assertEqual([j['state'] for j in jobs[1:]], ['planned', 'planned'])
+                self.assertEqual(jobs[1]['request']['regular'], 'ts_delay(ts_mean(close,20),20)')
+                self.assertEqual(jobs[1]['request']['settings'], jobs[0]['request']['settings'])
+                self.assertEqual(jobs[2]['request']['settings'],
+                                 jobs[0]['request']['settings'] | {'neutralization': 'INDUSTRY'})
+
     def test_registers_one_mixed_batch_before_any_sends(self):
         jobs = []
         rows = [proposal('a', 'rank(close)'), proposal('b', 'rank(close)'),

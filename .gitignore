@@ -21,6 +21,8 @@
 !/run/test-brain-idea-evidence.py
 !/run/brain_idea_contrast.py
 !/run/test-brain-idea-contrast.py
+!/run/brain_idea_variants.py
+!/run/test-brain-idea-variants.py
 !/run/brain_idea_opening.py
 !/run/brain-idea-themes.json
 !/run/test-brain-idea-opening.py

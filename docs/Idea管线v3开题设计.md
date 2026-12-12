@@ -85,6 +85,23 @@ python run/brain_idea_feedback.py example-idea --state $state --preview draft.js
 
 简报的 `subMargin` 是平台所列子池夏普减去该版本的门槛。父子版本设置相同时，`changeVsParent` 并列给出子池夏普、门槛和差额的变化。子池夏普提高而差额缩小，说明门槛升得更快。通过时也要区分子池本身变强与门槛下降。最终结论沿用平台检查结果，差额只用于比较。
 
+### 等待回测时准备下一组对照
+
+对指定父版的登记请求做一处改动，预览相应的公式和设置。父版可以仍在运行。按研究问题选一种或几种改动，每条预览只改一个维度。
+
+```powershell
+python run/brain_idea_variants.py --state $state --parents VERSION_A VERSION_B --holding 1-20 21-40
+python run/brain_idea_variants.py --state $state --parents VERSION_A --tenor 30 60 180 --neutralization MARKET SECTOR
+```
+
+- `--holding` 使用从 1 开始且包含两端的交易日编号，只改最外层的固定天数均值和可选的外层延迟。21–40 日对应先求 20 日均值再滞后 20 日。信号内的事件定义及标准化窗口保留。
+- `--tenor` 只改唯一一处同期限的看涨减看跌隐含波动率、再除以同期限平均值的比率。触发条件中另外用到的同名字段保持原样。
+- `--neutralization` 只改持仓中性化设置。每条草稿的 `settings` 是相对父版的变动。
+
+`preview` 列出可供选择的草稿，多个来源得到相同词元和完整设置只保留一份。`seen` 给出本状态文件中相同请求的版本号和实际状态，发出失败也保留状态。`skipped` 列出未定位到唯一目标、超过算子数上限的情形。沿用混合单位及权重集中的提示。只写标准输出。
+
+选中后用正式版本号，按本题经济判断填写预期、依据和对照。复核父版回执、字段可用性和本轮设置，登记时沿用现有的预检和全库查重。
+
 ### 比较两个版本
 
 ```powershell
@@ -251,6 +268,7 @@ python run/test-brain-current-idea-preflight.py
 python run/test-brain-idea-opening.py
 python run/test-brain-idea-evidence.py
 python run/test-brain-idea-contrast.py
+python run/test-brain-idea-variants.py
 ```
 
 验证主题与来源在执行者之间共享、断点续取、组内抽取范围、组间不放回、已选 Alpha 拆组后排除、待办优先、结清约束和实际 worker 的家族登记范围。V3 开题规则等待真实试跑后固定稳定版本。
