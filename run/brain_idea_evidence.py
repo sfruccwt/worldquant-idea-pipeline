@@ -73,6 +73,11 @@ def paired(base, changed):
             'mean': float(k * (y.mean() - x.mean()) * (1 / x.std() + 1 / y.std()) / 2),
             'volatility': float(k * (y.mean() + x.mean()) * (1 / y.std() - 1 / x.std()) / 2),
         }
+    def risk_change(gap):
+        raw = spread.loc[gap.index]
+        return {'days': len(gap), 'rawMeanBp': float(raw.mean()),
+                'rescalingBp': float((raw - gap).mean()), **mean_spread(gap, 60)}
+
     # Freeze the risk ratio before the first observation of each comparison year.
     scaled = []
     years = {}
@@ -84,12 +89,12 @@ def paired(base, changed):
         benchmark = current['base'] * ratio
         gap = current['new'] - benchmark
         scaled.append(gap)
-        years[str(year)] = {'scaleBase': float(ratio), **mean_spread(gap)}
+        years[str(year)] = {'scaleBase': float(ratio), 'trainDays': len(prior), **risk_change(gap)}
         if len(gap) > 1:
             years[str(year)].update(scaledBaseSdBp=float(benchmark.std()),
                                     newSdBp=float(current['new'].std()))
     if scaled:
-        out['priorRiskComparison'] = {'years': years, **mean_spread(pd.concat(scaled))}
+        out['priorRiskComparison'] = {'years': years, **risk_change(pd.concat(scaled))}
     return out
 
 
@@ -221,6 +226,12 @@ def compare_jobs(base, changed, folders):
         if (change and change['total'] > 0 and change['mean'] <= 0
                 and result['daily']['new']['dailySdBp'] < result['daily']['base']['dailySdBp']):
             result['comparison'] += '共同日期的夏普上升，日均收益没有上升。波动下降足以解释这次夏普改善。'
+        risk = result['daily'].get('priorRiskComparison')
+        if risk:
+            result['comparison'] += (
+                f"可用往年波动比的 {risk['days']} 日里，日均差 {risk['rawMeanBp']:+.2f} 基点。"
+                f"按该比率调整基版，基版日均变动 {risk['rescalingBp']:+.2f} 基点，"
+                f"新版与调整后基版相差 {risk['meanBp']:+.2f} 基点。")
     else:
         result['comparison'] = '缺少日盈亏，仅列平台回执。'
     return result

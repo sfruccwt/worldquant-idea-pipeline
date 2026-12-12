@@ -256,7 +256,21 @@ class PortfolioTests(unittest.TestCase):
         info = paired(x, y)['priorRiskComparison']
         self.assertEqual(list(info['years']), ['2023'])
         self.assertEqual(info['years']['2023']['scaleBase'], 2.)
+        self.assertEqual(info['years']['2023']['trainDays'], 2)
+        self.assertEqual(info['days'], 2)
+        self.assertEqual(info['rawMeanBp'], 10.5)
+        self.assertEqual(info['rescalingBp'], 1.5)
         self.assertEqual(info['meanBp'], 9.)
+
+    def test_rescaling_sums_on_common_days_across_unequal_years(self):
+        idx = pd.to_datetime(['2020-12-30','2020-12-31','2021-12-30','2021-12-31','2022-01-03'])
+        x = pd.Series([1., 2., 1., 2., 1.], index=idx)
+        y = pd.Series([2., 4., 2., 4., 7.], index=idx)
+        info = paired(x, y)['priorRiskComparison']
+        self.assertEqual(info['days'], 3)
+        self.assertEqual(info['rawMeanBp'], 3.)
+        self.assertAlmostEqual(info['rescalingBp'], 4/3)
+        self.assertAlmostEqual(info['meanBp'], 5/3)
 
     def test_shared_missing_month_is_visible(self):
         x = pd.Series([1., -1.], index=pd.to_datetime(['2020-02-28', '2020-04-01']))
