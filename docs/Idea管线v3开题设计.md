@@ -91,6 +91,29 @@ python run/brain_idea_feedback.py example-idea --state $state --compare BASE_ID 
 
 均值差使用 20 阶 Bartlett HAC 近似 95% 区间。数据不足时只给点估计。区间以已选版本为条件，未修正多次选版。若同一套回测决定了选版，分年结果只说明表现是否集中。解释股票为何跑赢还需要持仓或个股对照，尤其是能区分竞争解释的可观测事实。
 
+### 从入库成品追到原始对照
+
+```powershell
+$research = 'run/brain_idea_evidence.py'
+$history = python $research --state $state | ConvertFrom-Json
+$history.roots | Select-Object version, role, test, @{ n = 'count'; e = { $_.members.Count } }
+$history.outside
+```
+
+沿登记的父版逐级追溯，也读取明确引用的其他运行目录。结果按起始版本分组，保留原预测、试验目的、提案或对照身份和每条入库成品的路径。指向外部 Alpha 或缺失父版的另列。共同起点不改变入库数，也不能据此推断成品持仓或收益相同。
+
+### 增强后还剩多少独立于原组合的收益
+
+```powershell
+$targets = ($history.roots | Where-Object version -EQ 'ROOT_ID').members.version
+python $research --state $state --targets $targets --controls BASE_ID --pnl-dir output/local-cache/daily-pnl
+python $research --state $state --targets PRODUCT_ID --controls FIRST_ID SECOND_ID --pnl-dir output/local-cache/daily-pnl
+```
+
+用本运行目录内的版本号指定目标与对照。每个目标等名义资金，先与等资金对照组合比较，再用更早年份的日盈亏估计目标对各对照的载荷。每年只用上一年底已知的载荷乘以该年的对照收益，截距留在剩余项内。单列逐年载荷、平均贡献、剩余收益和扣除对照后减少的方差比例。对照缺乏独立变化时跳过无法估计的年份。未计入的共同月份及每条曲线排除的交易日数一并保留。
+
+只读取本地日盈亏。缺一条就列出缺失的 Alpha，避免悄悄改动组合。对照选择、覆盖、设置变化、交易成本和筛选历史都影响结果。联合信号先与两个单项对照及其组合比较，若仅有单项暴露和风险变化能解释的收益，就不据此主张额外的交互机制。要归到具体股票和事件，还需逐股仓位或独立重建并检验其与原策略的联动。
+
 ### 找出等待环节
 
 ```powershell

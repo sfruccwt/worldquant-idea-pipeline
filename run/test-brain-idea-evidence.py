@@ -8,7 +8,8 @@ import unittest
 import pandas as pd
 
 from brain_formula_preflight import operator_count
-from brain_idea_evidence import compare_jobs, daily_bp, mean_spread, paired
+from brain_idea_evidence import (compare_basket, compare_jobs, daily_bp, mean_spread, origins,
+                                 paired, prior_exposure)
 from brain_idea_feedback import brief, feedback_entry, missing_guard_hint, read_feedback, recurring_guards
 from brain_simulation_usage import in_flight_time
 
@@ -26,6 +27,58 @@ def receipt(folder, name, amounts):
     path.write_text(json.dumps(dict(status=200, path=f'/alphas/{name}/recordsets/daily-pnl',
                                     body=body)), encoding='utf-8')
     return path
+
+
+class CrossIdeaTests(unittest.TestCase):
+    def test_parent_chain_including_another_directory_and_an_external_alpha(self):
+        with TemporaryDirectory() as tmp:
+            state, foreign = [Path(tmp) / k for k in ('main.json', 'other.json')]
+            root = dict(version('seed', .1), role='control', alpha='SEED')
+            parent = dict(version('intermediate', .1, 'SEED'), alpha='B')
+            foreign.write_text(json.dumps([root, parent]), encoding='utf-8')
+            leaf = dict(version('production', .1, 'intermediate'), enhancementTodoSource=str(foreign),
+                        admission={'status': 'admitted', 'alpha': 'LEAF'})
+            external = dict(version('other', .1, 'OLD'), startingAlpha='OLD',
+                            admission={'status': 'admitted', 'alpha': 'X'})
+            state.write_text(json.dumps([version('seed', .1), leaf, external]), encoding='utf-8')
+            report = origins(state)
+            self.assertEqual(report['admitted'], 2)
+            group, = report['roots']
+            self.assertEqual((group['state'], group['role']), (str(foreign), 'control'))
+            self.assertEqual([p['version'] for p in group['members'][0]['parents']], ['intermediate', 'seed'])
+            self.assertEqual(report['outside'][0]['externalAlpha'], 'OLD')
+
+    def test_prior_slopes_do_not_learn_the_later_return_or_copy_an_intercept(self):
+        dates = pd.date_range('2020-12-28', periods=7)
+        x = pd.DataFrame({'a': [1., 0., -1., 2., 4., 6., 8.],
+                          'b': [0., -1., 1., 2., 4., 6., 8.]}, index=dates)
+        y = 3 + 2*x.a - x.b
+        y.iloc[-1] += 9
+        report = prior_exposure(y, x)
+        self.assertEqual(report['days'], 3)
+        self.assertAlmostEqual(report['years']['2021']['slopes']['a'], 2.)
+        self.assertAlmostEqual(report['years']['2021']['slopes']['b'], -1.)
+        self.assertAlmostEqual(report['fittedMeanBp'], 6.)
+        self.assertAlmostEqual(report['remaining']['meanBp'], 6.)
+        self.assertEqual(prior_exposure(y, x.assign(c=x.b))['years'], {})
+
+    def test_common_dates_and_missing_books(self):
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            jobs = [version(name, .1) for name in ('a', 'b', 'c')]
+            jobs[1]['detail']['settings']['decay'] = 20
+            receipt(folder, 'A', [4, 6, 8])
+            receipt(folder, 'B', [6, None, 10])
+            with self.assertRaisesRegex(ValueError, 'Missing daily PnL: C'):
+                compare_basket(jobs, ['a', 'b'], ['c'], [folder])
+            receipt(folder, 'C', [0, 2, 4])
+            report = compare_basket(jobs, ['a', 'b'], ['c'], [folder])
+            self.assertEqual(report['settingDifferences']['decay']['b'], 20)
+            self.assertEqual(report['equalBook']['days'], 2)
+            self.assertEqual(report['excludedDaysByVersion'], {'a': 1, 'b': 0, 'c': 1})
+            self.assertAlmostEqual(report['equalBook']['new']['meanBp'], 3.5)
+            with self.assertRaisesRegex(ValueError, 'repeated Alpha'):
+                compare_basket(jobs, ['a'], ['a'], [folder])
 
 
 class PortfolioTests(unittest.TestCase):

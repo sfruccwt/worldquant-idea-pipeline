@@ -142,3 +142,147 @@ def compare_jobs(base, changed, folders):
     else:
         result['comparison'] = '缺少日盈亏，仅列平台回执。'
     return result
+
+
+def origins(state):
+    """Trace registered parents of admissions. Only follow explicit links between runs."""
+    sources = {}
+
+    def index(path):
+        if path not in sources:
+            rows = json.loads(path.read_text(encoding='utf-8-sig')) if path.is_file() else []
+            sources[path] = ({row['id']: row for row in rows},
+                             {row['alpha']: row for row in rows if row.get('alpha') and actual(row)})
+        return sources[path]
+
+    if not state.is_file():
+        raise FileNotFoundError(state)
+    groups, unresolved, admitted = {}, [], set()
+    for row in index(state)[0].values():
+        admission = row.get('admission') or {}
+        if admission.get('status') != 'admitted':
+            continue
+        name = admission.get('alpha') or row['alpha']
+        if name in admitted:
+            continue
+        admitted.add(name)
+        links, job, path = [], row, state
+        while True:
+            step = {'state': str(path), 'version': job['id']}
+            if step in links:
+                raise ValueError(f"Cyclic parent reference at {job['id']}")
+            links.append(step)
+            member = {'version': row['id'], 'alpha': name, 'parents': links[1:]}
+            parent = job.get('parent') or job.get('externalParentAlpha')
+            if not parent:
+                root = groups.setdefault((path, job['id']), {
+                    **step, 'role': job.get('role'), 'test': job.get('test'),
+                    'prediction': job.get('prediction'), 'startingAlpha': job.get('startingAlpha'),
+                    'members': []})
+                root['members'].append(member)
+                break
+            if job.get('enhancementTodoSource'):
+                path = Path(job['enhancementTodoSource'])
+            by_id, by_alpha = index(path)
+            previous = by_id.get(parent) or by_alpha.get(parent)
+            if previous is None:
+                key = 'externalAlpha' if parent in (job.get('startingAlpha'), job.get('externalParentAlpha')) else 'missingParent'
+                unresolved.append({**member, key: parent, 'source': str(path)})
+                break
+            job = previous
+    return {'admitted': len(admitted), 'roots': list(groups.values()), 'outside': unresolved}
+
+
+def prior_exposure(target, controls):
+    """Estimate slopes on earlier years only. The replica receives no fitted intercept."""
+    years, predicted = {}, []
+    for year, now in controls.groupby(controls.index.year):
+        past = controls.loc[controls.index.year < year]
+        if len(past) <= len(controls.columns):
+            continue
+        y = target.loc[past.index]
+        beta, _, rank, _ = np.linalg.lstsq(past - past.mean(), y - y.mean(), rcond=None)
+        if rank < len(controls.columns):
+            continue
+        replica = now @ beta
+        predicted.append(replica)
+        outcome = target.loc[now.index]
+        years[str(year)] = {'trainDays': len(past), 'days': len(now),
+                            'slopes': dict(zip(controls.columns, beta.tolist())),
+                            'targetMeanBp': float(outcome.mean()), 'fittedMeanBp': float(replica.mean()),
+                            'remaining': mean_spread(outcome - replica)}
+    if not predicted:
+        return {'years': {}, 'reason': '没有更早年份的数据可识别各对照的独立载荷。'}
+    proxy = pd.concat(predicted)
+    outcome = target.loc[proxy.index]
+    diff = outcome - proxy
+    report = {'years': years, 'days': len(outcome), 'targetMeanBp': float(outcome.mean()),
+              'fittedMeanBp': float(proxy.mean()), 'remaining': mean_spread(diff)}
+    if len(diff) > 1 and outcome.var() > 0:
+        report['varianceReduction'] = float(1 - diff.var() / outcome.var())
+    return report
+
+
+def compare_basket(jobs, targets, controls, folders):
+    """Equal book per target. Keep the full requested roster and a common calendar."""
+    if not targets or not controls:
+        raise ValueError('Specify both targets and controls')
+    index = {j['id']: j for j in jobs}
+    ids, curves, settings, missing = {}, {}, {}, []
+    for name in [*targets, *controls]:
+        detail = actual(index.get(name, {}))
+        if not detail:
+            raise ValueError(f'{name}: expected a completed simulation')
+        alpha = detail['id']
+        if alpha in ids.values():
+            raise ValueError(f'{name}: repeated Alpha {alpha}')
+        ids[name] = alpha
+        params = settings[name] = detail['settings']
+        path = next((p for folder in folders if (p := folder / f'{alpha}.json').is_file()), None)
+        if path is None:
+            missing.append(alpha)
+            continue
+        daily = daily_bp(path, alpha, detail['is']['bookSize'])
+        curves[name] = daily.loc[params.get('startDate'):params.get('endDate')]
+    if missing:
+        raise ValueError('Missing daily PnL: ' + ', '.join(missing))
+    common = pd.concat(curves, axis=1, join='inner').sort_index()
+    if len(common) < 2:
+        raise ValueError('Need at least two common days for all versions')
+    product = common[targets].mean(axis=1)
+    refs = common[controls]
+    differences = {}
+    for key in sorted(set().union(*settings.values())):
+        values = {name: params.get(key) for name, params in settings.items()}
+        if any(v != values[targets[0]] for v in values.values()):
+            differences[key] = values
+    return {
+        'targets': targets, 'controls': controls, 'alphas': ids, 'settingDifferences': differences,
+        'excludedDaysByVersion': {name: len(curve) - len(common) for name, curve in curves.items()},
+        'equalBook': paired(refs.mean(axis=1), product),
+        'priorExposure': prior_exposure(product, refs),
+        'scope': '按共同日期比较组合。以往年份估计的载荷只用于分解收益和波动，剩余项仍可能来自筛选、非线性和持仓差异。',
+    }
+
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Trace admitted versions or compare measured portfolios offline')
+    parser.add_argument('--state', type=Path, required=True)
+    parser.add_argument('--targets', nargs='+', metavar='VERSION')
+    parser.add_argument('--controls', nargs='+', metavar='VERSION')
+    parser.add_argument('--pnl-dir', type=Path, action='append', default=[])
+    args = parser.parse_args()
+    try:
+        if args.targets or args.controls:
+            jobs = json.loads(args.state.read_text(encoding='utf-8-sig'))
+            report = compare_basket(jobs, args.targets, args.controls, [args.state.parent / 'daily-pnl', *args.pnl_dir])
+        else:
+            report = origins(args.state)
+    except (ValueError, FileNotFoundError) as error:
+        parser.exit(1, f'{error}\n')
+    print(json.dumps(report, ensure_ascii=False, allow_nan=False))
+
+
+if __name__ == '__main__':
+    main()
