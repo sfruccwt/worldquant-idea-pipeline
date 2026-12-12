@@ -95,12 +95,15 @@ python run/brain_idea_feedback.py example-idea --state $state --compare BASE_ID 
 
 ```powershell
 $research = 'run/brain_idea_evidence.py'
-$history = python $research --state $state | ConvertFrom-Json
+$history = python $research --state $state --pnl-dir output/local-cache/daily-pnl | ConvertFrom-Json
 $history.roots | Select-Object version, role, test, @{ n = 'count'; e = { $_.members.Count } }
 $history.outside
+$history.sameDailyPnl.groups
 ```
 
 沿登记的父版逐级追溯，也读取明确引用的其他运行目录。结果按起始版本分组，保留原预测、试验目的、提案或对照身份和每条入库成品的路径。指向外部 Alpha 或缺失父版的另列。共同起点不改变入库数，也不能据此推断成品持仓或收益相同。
+
+提供日盈亏目录后，在追溯结果中另列所有已完成版本里可见日期和单位资金日盈亏逐日相同的组，并报告缺少曲线的版本数。比较跨题相同曲线时，查看它们各自的原预测与对照。公式修正可能使相同盈亏通过原先未通过的检查，保留两条回执。仅凭相同的历史盈亏不能替代入库去重规则或判定未来持仓相同。
 
 ### 增强后还剩多少独立于原组合的收益
 

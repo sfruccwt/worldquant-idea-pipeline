@@ -95,6 +95,47 @@ def actual(job):
     return job.get('detail') if job.get('state') == 'complete' else None
 
 
+def observed_curve(detail, folders):
+    name = detail['id']
+    path = next((p for folder in folders if (p := folder / f'{name}.json').is_file()), None)
+    if path is None:
+        return None
+    params = detail['settings']
+    values = daily_bp(path, name, detail['is']['bookSize'])
+    return values.loc[params.get('startDate'):params.get('endDate')]
+
+
+def repeated_daily(jobs, folders):
+    """Compare all observed dates and bp values. Keep each version's separate admission result."""
+    groups = []
+    missing, observed = 0, 0
+    for job in jobs:
+        detail = actual(job)
+        if not detail:
+            continue
+        curve = observed_curve(detail, folders)
+        if curve is None or curve.empty:
+            missing += 1
+            continue
+        observed += 1
+        item = {'version': job['id'], 'alpha': detail['id'], 'family': job['family'],
+                'role': job.get('role'), 'test': job.get('test'),
+                'status': (job.get('progress', {}).get('body') or {}).get('status'),
+                'admission': (job.get('admission') or {}).get('status'),
+                'reason': (job.get('admission') or {}).get('reason')}
+        for reference, versions in groups:
+            if reference.equals(curve):
+                versions.append(item)
+                break
+        else:
+            groups.append((curve, [item]))
+    return {'observed': observed, 'missing': missing,
+            'groups': [{'days': len(curve), 'start': str(curve.index[0].date()),
+                        'end': str(curve.index[-1].date()), 'versions': versions}
+                       for curve, versions in groups if len(versions) > 1],
+            'scope': '仅标记可见交易日及单位资金日盈亏完全相同的版本。检查结果和入库资格逐项保留。'}
+
+
 def compare_jobs(base, changed, folders):
     """Keep the proposal and observed results separate. No network fallback."""
     a, b = actual(base), actual(changed)
@@ -122,13 +163,11 @@ def compare_jobs(base, changed, folders):
     curves = []
     for label, detail in [('base', a), ('new', b)]:
         name = detail['id']
-        path = next((p for folder in folders if (p := folder / f'{name}.json').is_file()), None)
-        if path is None:
+        curve = observed_curve(detail, folders)
+        if curve is None:
             result.setdefault('missingDailyPnl', []).append(name)
             continue
         book = detail['is']['bookSize']
-        curve = daily_bp(path, name, book)
-        curve = curve.loc[detail['settings'].get('startDate'):detail['settings'].get('endDate')]
         if detail['is'].get('pnl') is not None:
             result[label]['reportedPnlMinusDailySum'] = round(detail['is']['pnl'] - curve.sum()*book/10000, 3)
         curves.append(curve)
@@ -144,7 +183,7 @@ def compare_jobs(base, changed, folders):
     return result
 
 
-def origins(state):
+def origins(state, folders=()):
     """Trace registered parents of admissions. Only follow explicit links between runs."""
     sources = {}
 
@@ -190,7 +229,10 @@ def origins(state):
                 unresolved.append({**member, key: parent, 'source': str(path)})
                 break
             job = previous
-    return {'admitted': len(admitted), 'roots': list(groups.values()), 'outside': unresolved}
+    report = {'admitted': len(admitted), 'roots': list(groups.values()), 'outside': unresolved}
+    if folders:
+        report['sameDailyPnl'] = repeated_daily(index(state)[0].values(), folders)
+    return report
 
 
 def prior_exposure(target, controls):
@@ -204,6 +246,11 @@ def prior_exposure(target, controls):
         beta, _, rank, _ = np.linalg.lstsq(past - past.mean(), y - y.mean(), rcond=None)
         if rank < len(controls.columns):
             continue
+        for i, name in enumerate(past.columns):
+            if past[name].equals(y):
+                beta[:] = 0.
+                beta[i] = 1.
+                break
         replica = now @ beta
         predicted.append(replica)
         outcome = target.loc[now.index]
@@ -237,13 +284,12 @@ def compare_basket(jobs, targets, controls, folders):
         if alpha in ids.values():
             raise ValueError(f'{name}: repeated Alpha {alpha}')
         ids[name] = alpha
-        params = settings[name] = detail['settings']
-        path = next((p for folder in folders if (p := folder / f'{alpha}.json').is_file()), None)
-        if path is None:
+        settings[name] = detail['settings']
+        daily = observed_curve(detail, folders)
+        if daily is None:
             missing.append(alpha)
             continue
-        daily = daily_bp(path, alpha, detail['is']['bookSize'])
-        curves[name] = daily.loc[params.get('startDate'):params.get('endDate')]
+        curves[name] = daily
     if missing:
         raise ValueError('Missing daily PnL: ' + ', '.join(missing))
     common = pd.concat(curves, axis=1, join='inner').sort_index()
@@ -274,11 +320,12 @@ def main():
     parser.add_argument('--pnl-dir', type=Path, action='append', default=[])
     args = parser.parse_args()
     try:
+        folders = [args.state.parent / 'daily-pnl', *args.pnl_dir]
         if args.targets or args.controls:
             jobs = json.loads(args.state.read_text(encoding='utf-8-sig'))
-            report = compare_basket(jobs, args.targets, args.controls, [args.state.parent / 'daily-pnl', *args.pnl_dir])
+            report = compare_basket(jobs, args.targets, args.controls, folders)
         else:
-            report = origins(args.state)
+            report = origins(args.state, folders if args.pnl_dir else ())
     except (ValueError, FileNotFoundError) as error:
         parser.exit(1, f'{error}\n')
     print(json.dumps(report, ensure_ascii=False, allow_nan=False))

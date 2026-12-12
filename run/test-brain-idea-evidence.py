@@ -30,6 +30,36 @@ def receipt(folder, name, amounts):
 
 
 class CrossIdeaTests(unittest.TestCase):
+    def test_same_returns_preserve_distinct_checks_and_reject_a_shorter_calendar(self):
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            jobs = [version(name, .1) for name in ('a', 'b', 'c', 'd', 'e')]
+            jobs[0]['progress'] = {'body': {'status': 'WARNING'}}
+            jobs[0]['admission'] = {'status': 'rejected'}
+            jobs[1].update(family='other', admission={'alpha': 'B', 'status': 'admitted'})
+            receipt(folder, 'A', [2, 4, 6])
+            receipt(folder, 'B', [2, 4, 6])
+            receipt(folder, 'C', [2, 4])
+            receipt(folder, 'D', [4, 8, 12])
+            state = folder / 'results-state.json'
+            state.write_text(json.dumps(jobs), encoding='utf-8')
+            report = origins(state, [folder])
+            self.assertEqual(report['admitted'], 1)
+            info = report['sameDailyPnl']
+            self.assertEqual((info['observed'], info['missing']), (4, 1))
+            pair, = info['groups']
+            self.assertEqual([v['admission'] for v in pair['versions']], ['rejected', 'admitted'])
+            self.assertEqual(pair['versions'][0]['status'], 'WARNING')
+
+    def test_identical_prior_curve_uses_exact_replica_then_preserves_new_differences(self):
+        idx = pd.date_range('2020-12-29', periods=5)
+        y = pd.Series([.1, .2, .8, 2., 3.], index=idx)
+        past = y.to_frame('control')
+        self.assertEqual(prior_exposure(y, past)['remaining']['meanBp'], 0.)
+        changed = y.copy()
+        changed.iloc[-1] += 1.
+        self.assertEqual(prior_exposure(changed, past)['remaining']['meanBp'], .5)
+
     def test_parent_chain_including_another_directory_and_an_external_alpha(self):
         with TemporaryDirectory() as tmp:
             state, foreign = [Path(tmp) / k for k in ('main.json', 'other.json')]
