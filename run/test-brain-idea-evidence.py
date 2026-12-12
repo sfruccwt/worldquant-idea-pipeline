@@ -301,6 +301,26 @@ class FeedbackTests(unittest.TestCase):
         hints = recurring_guards([old, current, later], [draft])
         self.assertEqual([h['priorWarning'] for h in hints], ['warn'])
 
+    def test_first_batch_extends_a_direct_parents_mixed_sum(self):
+        prefix = 'a=close;b=returns;'
+        parent = warned(prefix + 'if_else(is_nan(a+b),NaN,a)')
+        code = prefix + 'c=volume;rank(if_else(is_nan(a+b+c),a+b+c,b))'
+        first = dict(id='first', family='next', parent='warn', formula=code)
+        edit, = recurring_guards([parent], [first])
+        revised = code[:edit['start']] + edit['after'] + code[edit['start']+len(edit['before']):]
+        self.assertEqual(revised, prefix + 'c=volume;rank(if_else(or(is_nan(a),or(is_nan(b),is_nan(c))),NaN,b))')
+        self.assertEqual(edit['operatorsAfter'], operator_count(revised))
+        self.assertEqual(first['formula'], code)
+        self.assertEqual(edit['priorWarning'], 'warn')
+
+    def test_inherited_warning_requires_the_same_inputs_and_parent(self):
+        parent = warned('a=close;b=returns;is_nan(a+b)')
+        draft = dict(id='first', family='next', parent='warn', formula='a=close;b=returns;c=high;is_nan(a+b+c)')
+        unrelated = [dict(draft, parent='other'), dict(draft, formula=draft['formula'].replace('returns', 'open')),
+                     dict(draft, formula=draft['formula'].replace('a+b+c', 'a+c')),
+                     dict(draft, formula=draft['formula'].replace('is_nan(a+b+c)', 'or(is_nan(a),is_nan(b))'))]
+        self.assertEqual(recurring_guards([parent], unrelated), [])
+
 
 def interval(name, start, end, status='COMPLETE'):
     def stamp(n):

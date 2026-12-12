@@ -124,6 +124,9 @@ def read_feedback(state_path, family):
     return entry
 
 
+SUM_GUARD = r'\bis_nan\s*\(\s*(?P<terms>[A-Za-z_]\w*(?:\s*\+\s*[A-Za-z_]\w*)+)\s*\)'
+
+
 def missing_guard_hint(job):
     """Offer a local edit only inside an actual add-unit warning, never change a request."""
     body = (job.get('progress') or {}).get('body')
@@ -138,12 +141,17 @@ def missing_guard_hint(job):
     if not all(isinstance(loc.get(key), int) for key in ('start', 'end')):
         return None
     part = code[loc['start']:loc['end']]
-    guard = r'\bis_nan\s*\(\s*(?P<terms>[A-Za-z_]\w*(?:\s*\+\s*[A-Za-z_]\w*)+)\s*\)'
-    matches = list(re.finditer(guard, part))
+    matches = list(re.finditer(SUM_GUARD, part))
     if len(matches) != 1:
         return None
-    full = re.search(r'\bif_else\s*\(\s*' + guard + r'\s*,\s*(?P=terms)\s*,', part)
-    match = full or matches[0]
+    return guard_edit(code, matches[0]['terms'], loc['start'], loc['end'])
+
+
+def guard_edit(code, terms, start=0, end=None):
+    part = code[start:end]
+    guard = r'\bis_nan\s*\(\s*' + re.escape(terms) + r'\s*\)'
+    full = re.search(r'\bif_else\s*\(\s*' + guard + r'\s*,\s*' + re.escape(terms) + r'\s*,', part)
+    match = full or re.search(guard, part)
 
     def split(terms):
         if len(terms) == 1:
@@ -151,24 +159,41 @@ def missing_guard_hint(job):
         mid = len(terms) // 2
         return f'or({split(terms[:mid])},{split(terms[mid:])})'
 
-    separate = split(re.split(r'\s*\+\s*', match['terms']))
+    separate = split(re.split(r'\s*\+\s*', terms))
     before = match[0]
     after = f'if_else({separate},NaN,' if full else separate
     from brain_formula_preflight import operator_count, LIMIT
     count = operator_count(code) - operator_count(before) + operator_count(after)
-    return dict(start=loc['start'] + match.start(), before=before, after=after,
+    return dict(start=start + match.start(), before=before, after=after,
                 operatorsAfter=count, withinLimit=count <= LIMIT)
 
 
+def inherited_guard(parent, hint, code):
+    """A direct child can append fields to an earlier mixed-unit sum."""
+    original = parent['request']['regular']
+    definitions = original[:hint['start']].rpartition(';')[0]
+    if not definitions or not code.startswith(definitions + ';'):
+        return None
+    terms = re.search(SUM_GUARD, hint['before'])['terms']
+    prefix = re.split(r'\s*\+\s*', terms)
+    matches = [m['terms'] for m in re.finditer(SUM_GUARD, code)
+               if re.split(r'\s*\+\s*', m['terms'])[:len(prefix)] == prefix]
+    if len(matches) == 1:
+        return guard_edit(code, matches[0])
+
+
 def recurring_guards(versions, proposals):
-    """Flag the same missing-value expression seen in this family's earlier warnings."""
+    """Use only unit warnings available before this draft, including the direct parent's."""
     from brain_formula_preflight import operator_count, LIMIT
     prior = {}
+    parents = {}
+    parent_ids = {row.get('parent') for row in proposals}
+    families = {row['family'] for row in proposals}
     ids = {row['id'] for row in proposals}
     cutoff = min((datetime.fromisoformat(j['registeredAt']) for j in versions
                   if j['id'] in ids and j.get('registeredAt')), default=None)
     for job in versions:
-        if job['id'] in ids:
+        if job['id'] in ids or (job['family'] not in families and job['id'] not in parent_ids):
             continue
         hint = missing_guard_hint(job)
         if hint:
@@ -176,9 +201,17 @@ def recurring_guards(versions, proposals):
             if cutoff and (not observed or datetime.fromisoformat(observed) >= cutoff):
                 continue
             prior[job['family'], hint['before']] = (job['id'], hint['after'])
+            if job['id'] in parent_ids:
+                parents[job['id']] = (job, hint)
     suggestions = []
     for row in proposals:
         code = row.get('formula') or ''
+        parent = row.get('parent')
+        if parent in parents:
+            edit = inherited_guard(*parents[parent], code)
+            if edit:
+                suggestions.append(dict(id=row['id'], priorWarning=parent, **edit))
+                continue
         for (family, before), (source, after) in prior.items():
             if row['family'] == family and before in code:
                 count = operator_count(code.replace(before, after, 1))
@@ -281,15 +314,17 @@ def main():
                         help='Directory of local daily-pnl receipts named by Alpha ID')
     args = parser.parse_args()
     try:
-        feedback = read_feedback((args.state or family_state(args.family)).resolve(), args.family)
-        if args.brief:
-            feedback = brief(feedback)
-        elif args.preview:
+        state = (args.state or family_state(args.family)).resolve()
+        if args.preview:
             proposals = json.loads(args.preview.read_text(encoding='utf-8-sig'))
             if not proposals or any(row['family'] != args.family for row in proposals):
                 raise ValueError('Provide a nonempty draft batch for this family only')
-            feedback = {'family': args.family,
-                        'priorGuardWarnings': recurring_guards(feedback['versions'], proposals)}
+            jobs = json.loads(state.read_text(encoding='utf-8-sig'))
+            feedback = {'family': args.family, 'priorGuardWarnings': recurring_guards(jobs, proposals)}
+        else:
+            feedback = read_feedback(state, args.family)
+        if args.brief:
+            feedback = brief(feedback)
         elif args.compare:
             from brain_idea_evidence import compare_jobs
             rows = feedback['versions'] + feedback['referencedVersions']
