@@ -9,7 +9,7 @@ import pandas as pd
 
 from brain_formula_preflight import operator_count
 from brain_idea_evidence import (compare_basket, compare_jobs, daily_bp, mean_spread, origins,
-                                 paired, prior_exposure, prior_book, compare_inventory)
+                                 paired, prior_exposure, prior_book, compare_inventory, concurrent_conflicts)
 from brain_idea_feedback import brief, feedback_entry, missing_guard_hint, read_feedback, recurring_guards
 from brain_simulation_usage import in_flight_time
 
@@ -30,6 +30,24 @@ def receipt(folder, name, amounts):
 
 
 class CrossIdeaTests(unittest.TestCase):
+    def test_sole_concurrent_conflict_requires_same_earlier_peers(self):
+        a, b = version('a', .1), version('b', .2)
+        for job in (a, b):
+            job.update(registeredAt='2026-12-01T02:00:00Z', completedAt='2026-12-01T02:02:00Z',
+                       prediction='persistent')
+        old = dict(against='P', allowed=True)
+        a['admission'] = dict(status='admitted', pairs=[old])
+        b['admission'] = dict(status='rejected', pairs=[old, dict(against='A', allowed=False, r=.86)])
+        row, = concurrent_conflicts([b, a])
+        self.assertEqual((row['admitted'], row['blocked'], row['priorRosterCount']), ('a', 'b', 1))
+        self.assertEqual(row['blockedReturns'], .2)
+        for allowed in (True, False):
+            other = deepcopy(b)
+            other['admission']['pairs'].append(dict(against='Q', allowed=allowed))
+            self.assertEqual(concurrent_conflicts([a, other]), [])
+        self.assertEqual(concurrent_conflicts([a, dict(b, registeredAt='2026-12-01T10:03:10+08:00')]), [])
+        self.assertEqual(concurrent_conflicts([a, dict(b, prediction='different')]), [])
+
     def test_past_mix_matches_fluctuations_without_choosing_high_mean(self):
         dates = pd.date_range('2020-12-28', periods=7)
         x = pd.DataFrame({'a': [1., 0., -1., 2., 4., 6., 8.],

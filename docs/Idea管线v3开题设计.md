@@ -115,10 +115,13 @@ $history = python $research --state $state --pnl-dir output/local-cache/daily-pn
 $history.roots | Select-Object version, role, test, @{ n = 'count'; e = { $_.members.Count } }
 $history.outside
 $history.admittedHypotheses
+$history.concurrentConflicts
 $history.sameDailyPnl.groups
 ```
 
 `admittedHypotheses` 按运行记录、研究题和原文一致的预测归组，列出本次入库版本和同一预测下其他版本各自的 `role`、`test`、回测及准入结果。`--compare` 的 `hypotheses` 只取本题和已引用的版本。未完成、拒绝受理和重复请求保留状态，不计新结果。
+
+`concurrentConflicts` 对照同题同预测、在首个结果返回前均已登记的两个版本。若后来被拒的版本只与先入库者冲突，且通过的其他对象恰好是先入库者当时比较的全部对象，则列出双方回测和相关性。它说明入库次序影响了逐对检查，替换后的完整检查结果仍然未知。
 
 同一批可以用相反条件检验一句话。若预期上涨时信号更强，而入库的是下跌组，先比较两组原定指标。第三组若只收紧了覆盖范围，应当回到它的直接对照。入库表示符合共存条件，不能给整批预测作证。
 

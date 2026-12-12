@@ -237,6 +237,39 @@ def compare_jobs(base, changed, folders):
     return result
 
 
+def concurrent_conflicts(jobs):
+    """Identify a sole blocker tested concurrently against the same earlier roster."""
+    admitted = {actual(j)['id']: j for j in jobs
+                if actual(j) and (j.get('admission') or {}).get('status') == 'admitted'}
+    rows = []
+    for j in jobs:
+        check = j.get('admission') or {}
+        if not actual(j) or check.get('status') != 'rejected':
+            continue
+        pairs = check.get('pairs', [])
+        failed = [p for p in pairs if not p['allowed']]
+        if len(failed) != 1:
+            continue
+        blocked = failed[0]
+        peer = admitted.get(blocked['against'])
+        if not peer or any(not j.get(k) or peer.get(k) != j[k] for k in ('family', 'prediction')):
+            continue
+        if not all(row.get('registeredAt') and row.get('completedAt') for row in (j, peer)):
+            continue
+        if max(pd.Timestamp(row['registeredAt']) for row in (j, peer)) >= min(
+                pd.Timestamp(row['completedAt']) for row in (j, peer)):
+            continue
+        prior = {p['against'] for p in peer['admission'].get('pairs', [])}
+        if prior != {p['against'] for p in pairs if p['allowed']}:
+            continue
+        old, new = actual(peer)['is'], actual(j)['is']
+        rows.append({'admitted': peer['id'], 'blocked': j['id'], 'priorRosterCount': len(prior),
+                     'correlation': blocked['r'], 'admittedSharpe': old['sharpe'],
+                     'blockedSharpe': new['sharpe'], 'admittedReturns': old['returns'],
+                     'blockedReturns': new['returns']})
+    return rows
+
+
 def origins(state, folders=()):
     """Trace registered parents of admissions. Only follow explicit links between runs."""
     sources = {}
@@ -286,7 +319,8 @@ def origins(state, folders=()):
     jobs = index(state)[0].values()
     selected = [j for j in jobs if (j.get('admission') or {}).get('status') == 'admitted']
     report = {'admitted': len(admitted), 'roots': list(groups.values()), 'outside': unresolved,
-              'admittedHypotheses': hypothesis_groups(jobs, selected)}
+              'admittedHypotheses': hypothesis_groups(jobs, selected),
+              'concurrentConflicts': concurrent_conflicts(jobs)}
     if folders:
         report['sameDailyPnl'] = repeated_daily(index(state)[0].values(), folders)
     return report
