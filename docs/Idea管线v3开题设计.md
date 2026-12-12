@@ -115,6 +115,18 @@ python run/brain_idea_feedback.py example-idea --state $state --compare BASE_ID 
 
 若平台设置相同，回执公式仅改变时间序列算子的天数，简报与成对比较中的 `windowChanges` 列出每一处变动。简报比较登记的父版，成对比较可另选两版。若 `ts_count_nans` 和 `ts_sum` 同时由 20 日变为 5 日，完整历史要求和事件的回看期可能一起变化。先对照不分首次和重复、只改完整历史要求的全体事件版本。平台的 `longCount` 和 `shortCount` 描述组合持仓，不能据此推算进入事件筛选的股票数。
 
+### 跨题寻找相同改动
+
+```powershell
+python run/brain_idea_contrast.py --state $state --replace 'ts_mean(x,20)' 'ts_mean(x,40)' --pnl-dir output/local-cache/daily-pnl
+```
+
+先写出待检查的条件和拟替换的内容。每个 `--replace` 给出一处变化，可重复使用。程序按原式中的完整词元匹配，同一片段出现多次就替换多次，所有指定改动都要发生。只查当前运行中已完成的真实回执，变更后全式及全部设置一致才配成一对。不会生成模拟。相同公式与设置只取一次。查不到对照的来源版本在 `unmatched` 中。不同题里同名变量的经济含义要结合各自的定义解释。
+
+`pairs` 列出每对的实测表现、入库结果和有共同日时的日盈亏比较。任一配对缺少日线时列出 `missingDaily`，不计算截掉缺失对之后的总体效果。资料齐全时，`equalPairs` 固定所有对的共同日期，先在同一天内等权，再用 20 阶和 60 阶 Bartlett HAC 估计平均差值的区间。`sharedControls` 列出反复用到的同一个对照，`omitOnePairBp` 每次去掉一对，日期仍保持不变。多对用到同一批交易日，不能按独立重复试验计数。
+
+这些结果回答在已有组合里改掉某一项之后表现如何。若要区分收益究竟来自信息、风险还是交易限制，还应找各解释预测不同的时点、股票或外部事实。看过结果后才挑选的改动及缺少对照的版本都限制结论外推。
+
 ### 从入库成品追到原始对照
 
 ```powershell
@@ -207,6 +219,7 @@ python run/brain_simulation_usage.py $state --slots 3 --until (Get-Date).ToUnive
 python run/test-brain-current-idea-preflight.py
 python run/test-brain-idea-opening.py
 python run/test-brain-idea-evidence.py
+python run/test-brain-idea-contrast.py
 ```
 
 验证主题与来源在执行者之间共享、断点续取、组内抽取范围、组间不放回、已选 Alpha 拆组后排除、待办优先、结清约束和实际 worker 的家族登记范围。V3 开题规则等待真实试跑后固定稳定版本。
