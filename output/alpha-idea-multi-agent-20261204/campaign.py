@@ -16,7 +16,8 @@ RUN = OUT.parent / 'run'
 sys.path.insert(0, str(RUN))
 import brain_parallel_reserve as reserve
 from brain_idea_feedback import enhancement_todos, feedback_entry
-from brain_idea_opening import DEFAULT_STATE, active_assignment, campaign_results, validate_proposal
+from brain_idea_opening import (DEFAULT_STATE, active_assignment, admission_pending, campaign_results,
+                                locked_state, measured_result, validate_proposal, workdir_key)
 from brain_formula_preflight import describe, inspect_request
 from brain_simulation_usage import result_counts, sample_activity, record_usage
 
@@ -26,7 +27,7 @@ spec.loader.exec_module(idea)
 dispatch, research, _ = idea.load_transport(HERE)
 dispatch.PEER_STOP = HERE / 'STOP'
 ACTIVE = dispatch.ACTIVE | {'unresolved'}
-TARGET = 20
+TARGET = None
 FACTORIAL_STATUS = OUT / 'alpha-idea-factorial-20261205' / 'D' / 'status.json'
 OPENING_STATE = None
 
@@ -70,9 +71,20 @@ def progress(jobs, baseline, slots, active_idea=None):
     prior = set(baseline['submitted'] + baseline['reserve'])
     admitted = {job['alpha']: job['detail']['grade'] for job in jobs
                 if job.get('admission', {}).get('status') == 'admitted' and job['alpha'] in live - prior}
+    shared = dict(admitted)
+    target = TARGET
+    if OPENING_STATE is not None:
+        state = research.read(OPENING_STATE) if OPENING_STATE.exists() else {}
+        target = state.get('target', TARGET)
+        for directory in state.get('campaigns', []):
+            if workdir_key(directory) != workdir_key(HERE):
+                for other in campaign_results(directory):
+                    if (other.get('admission') or {}).get('status') == 'admitted' and other['alpha'] in live:
+                        shared[other['alpha']] = other['detail']['grade']
     removed = {row['alpha']: row for job in jobs if job.get('admission', {}).get('status') == 'admitted'
                for row in job['admission'].get('mechanismReplacements', [])}
-    return {'at': research.now(), 'target': TARGET, 'admitted': admitted, 'removedCombinations': len(removed),
+    return {'at': research.now(), 'target': target, 'admitted': admitted, 'sharedAdmitted': shared,
+            'targetReached': target is not None and len(shared) >= target, 'removedCombinations': len(removed),
             'netCampaignIncrease': len(admitted) - len(removed), 'slots': slots,
             'activeIdea': active_idea,
             **({'roundFeedback': feedback_entry(HERE / 'results-state.json', active_idea)} if active_idea else {}),
@@ -85,26 +97,6 @@ def progress(jobs, baseline, slots, active_idea=None):
                                    for job in jobs if local_formula_error(job)],
             'pendingAdmissions': [job['id'] for job in jobs if admission_pending(job)],
             'enhancementTodos': enhancement_todos(jobs, load('enhancement-decisions.json', {}))}
-
-
-def measured_result(job):
-    if job['state'] == 'complete':
-        return job.get('detail')
-    if job['state'] in {'duplicate', 'platform_reused'}:
-        detail = job.get('returnedDetail')
-        if (detail and detail.get('is')
-                and research.actual_key(detail) == research.request_key(job['request'])):
-            return detail
-    return None
-
-
-def admission_pending(job):
-    detail = measured_result(job)
-    if not detail or detail.get('grade') not in research.QUALITY:
-        return False
-    previous = job.get('admission') or {}
-    return (previous.get('status') in (None, 'pending')
-            or previous.get('status') == 'ineligible')
 
 
 def evaluate_admission(job, get, *, allow_platform_check=True):
@@ -156,11 +148,19 @@ def parent_wait_reason(parent_id, known, archived_detail):
     return f"No matching result for {parent.get('duplicateOf', parent_id)}"
 
 
-def register(jobs, history, batches, active_idea=None, *, account_details=None, opening=None):
+def register(jobs, history, batches, active_idea=None, *, account_details=None, opening=None, peers=()):
     known = {job['id']: job for job in jobs}
     seen = {research.request_key(job['request']): job['id'] for job in jobs
-            if job['state'] not in {'duplicate', 'superseded'}
+            if job['state'] not in {'duplicate', 'superseded', 'parent_failed'}
             and not local_formula_error(job) and not authentication_rejection(job)}
+    peer_history = {}
+    for row in peers:
+        detail = measured_result(row)
+        key = research.request_key(row['request'])
+        if detail and detail.get('is'):
+            peer_history[key] = detail
+        elif row['state'] in ACTIVE | {'planned', 'throttled'}:
+            peer_history.setdefault(key, None)
     reserve_history = None
     waiting = []
 
@@ -181,6 +181,10 @@ def register(jobs, history, batches, active_idea=None, *, account_details=None, 
             if active_idea is not None and proposal['family'] != active_idea:
                 continue
             recorded = known.get(proposal['id'])
+            if recorded and recorded['family'] != proposal['family']:
+                waiting.append({'id': proposal['id'], 'family': proposal['family'], 'parent': None,
+                                'reason': f"Version ID already registered in {recorded['family']}. Rename this version."})
+                continue
             auth_duplicate = (recorded and recorded['state'] == 'duplicate'
                               and authentication_rejection(known.get(recorded.get('duplicateOf'), {})))
             if recorded is not None and not auth_duplicate:
@@ -190,9 +194,28 @@ def register(jobs, history, batches, active_idea=None, *, account_details=None, 
             opening_metadata = validate_proposal(opening, proposal, jobs) if opening else {}
             parent = proposal.get('parent')
             parent_versions = known
+            baseline = (opening or {}).get('baselineRequest')
+            if proposal.get('useStartingAlpha'):
+                if not baseline or parent:
+                    raise ValueError('A baseline must use the selected Alpha as its own starting point')
+                proposal = {**proposal, 'formula': baseline['regular'], 'settings': baseline['settings']}
+            if baseline and parent == opening['selectedAlpha'] and parent not in known:
+                result = archived_detail(parent, research.request_key(baseline))
+                if result and research.actual_key(result) == research.request_key(baseline):
+                    parent_versions = {parent: {'id': parent, 'state': 'complete', 'request': baseline}}
             if opening_metadata.get('enhancementTodoSource'):
                 parent_versions = {job['id']: job for job in campaign_results(opening['todoWorkdir'])}
             if parent and (reason := parent_wait_reason(parent, parent_versions, archived_detail)):
+                source = parent_versions.get(parent, {})
+                if source.get('state') == 'duplicate':
+                    source = parent_versions.get(source.get('duplicateOf'), source)
+                if source.get('state') in {'failed', 'rejected', 'receipt_mismatch', 'superseded', 'parent_failed'}:
+                    job = {**proposal, **opening_metadata, 'state': 'parent_failed',
+                           'disposition': reason, 'registeredAt': research.now()}
+                    jobs.append(job)
+                    known[job['id']] = job
+                    dispatch.save(jobs)
+                    continue
                 waiting.append({'id': proposal['id'], 'family': proposal['family'],
                                 'parent': parent, 'reason': reason})
                 continue
@@ -206,6 +229,8 @@ def register(jobs, history, batches, active_idea=None, *, account_details=None, 
                 if not str(proposal.get('prediction') or '').strip():
                     raise ValueError(f"Missing economic prediction for {proposal['id']}")
             base = parent_versions[parent]['request']['settings'] if parent else research.BASE_SETTINGS
+            if not parent and baseline and research.normalized(proposal['formula']) == research.normalized(baseline['regular']):
+                base = baseline['settings']
             settings = base | proposal.get('settings', {})
             if parent:
                 changed = {key for key in settings if settings[key] != base.get(key)}
@@ -236,6 +261,12 @@ def register(jobs, history, batches, active_idea=None, *, account_details=None, 
             key = research.request_key(request)
             historic_alpha = history.get(key)
             detail = archived_detail(historic_alpha, key) if historic_alpha else reserve_result(key)
+            if not historic_alpha and not detail and key in peer_history:
+                detail = peer_history[key]
+                if not detail:
+                    waiting.append({'id': proposal['id'], 'family': proposal['family'],
+                                    'parent': None, 'reason': 'Matching simulation in another executor'})
+                    continue
             duplicate = historic_alpha or (detail and detail['id']) or seen.get(key)
             job['state'] = 'duplicate' if duplicate else 'planned'
             if duplicate:
@@ -306,10 +337,17 @@ def run(batch=None):
             sample_activity(HERE, research)
             next_activity_check = time.time() + 300
         view = progress(jobs, baseline, slots, active_idea)
-        enough = len(view['admitted']) >= TARGET
+        enough = view['targetReached']
         if can_open and not enough and not draining and not dispatch.stopped():
             batches = [batch] if batch else sorted(HERE.glob('batch-*.json'))
-            waiting_parents = register(jobs, history, batches, active_idea, account_details=account_details, opening=opening)
+            if opening:
+                with locked_state(OPENING_STATE) as state:
+                    peers = [job for path in state['campaigns'] if workdir_key(path) != workdir_key(HERE)
+                             for job in campaign_results(path) if job.get('request')]
+                    waiting_parents = register(jobs, history, batches, active_idea, account_details=account_details,
+                                               opening=opening, peers=peers)
+            else:
+                waiting_parents = register(jobs, history, batches, active_idea, account_details=account_details)
         for job in jobs:
             if time.time() >= pause_at:
                 break
@@ -324,7 +362,7 @@ def run(batch=None):
                     print('ADMITTED', job['id'], job['alpha'], job['detail']['grade'], flush=True)
                 dispatch.save(jobs)
         view = progress(jobs, baseline, slots, active_idea)
-        enough = len(view['admitted']) >= TARGET
+        enough = view['targetReached']
         settled = not view['inflight'] and not view['pendingAdmissions']
         if (enough or draining or dispatch.stopped()) and (settled or time.time() >= pause_at):
             if not draining and not view['inflight']:
@@ -332,7 +370,7 @@ def run(batch=None):
             save('reserve-readback.json', snapshot(*reserve.reference()))
             view = progress(jobs, baseline, slots, active_idea)
             view['waitingParents'] = waiting_parents
-            complete = len(view['admitted']) >= TARGET and not view['inflight'] and not view['pendingAdmissions']
+            complete = view['targetReached'] and not view['inflight'] and not view['pendingAdmissions']
             if draining or dispatch.stopped() or complete:
                 view['phase'] = 'completed' if complete else 'paused'
                 if not complete:
@@ -351,6 +389,9 @@ def run(batch=None):
             handoff_current_round(view)
         if can_open and not enough and not draining and not dispatch.stopped():
             free = max(0, slots - len(view['inflight']))
+            backoff = max((job.get('dispatchDue', 0) for job in jobs if job['state'] == 'throttled'), default=0)
+            if time.time() < backoff:
+                free = 0
             ready = [job for job in jobs if job['state'] in {'planned', 'throttled'}
                      and (scoped is None or job['id'] in scoped)
                      and (active_idea is None or job['family'] == active_idea)

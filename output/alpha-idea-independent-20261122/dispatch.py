@@ -118,7 +118,7 @@ def reconcile(job, jobs):
         receipt = read(file)
         if 'status' in receipt and job.get('dispatch') != receipt:
             recognize(job, receipt)
-    if job['state'] in {'sending', 'uncertain', 'running'}:
+    if job['state'] in {'sending', 'uncertain', 'running', 'unresolved'}:
         records = research.account(full=False, cutoff=job['requestStartedAt'])
         started = datetime.fromisoformat(job['requestStartedAt'])
         matches = [a['id'] for a in records.values()
@@ -127,6 +127,9 @@ def reconcile(job, jobs):
         job['reconciliation'] = {'at': research.now(), 'matches': matches}
         if len(matches) == 1:
             job.update(state='awaiting_detail', alpha=matches[0])
+        elif job['state'] == 'unresolved' and job.get('simulation') and not matches:
+            job['state'] = 'running'
+            job.pop('disposition', None)
     save(jobs)
 
 

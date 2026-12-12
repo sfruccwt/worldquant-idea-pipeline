@@ -207,6 +207,9 @@ def admit(job, get, workdir, *, current_idea=False, mechanism_replacements=None,
     alpha = job['alpha']
     current_idea = current_idea or Path(workdir).name in CURRENT_IDEA_RUNS
     path = Path(workdir) / f'admission-{alpha}.json'
+    root = BANK.parent.parent
+    if not path.is_relative_to(root):
+        root = BANK.resolve().parent.parent
     detail = job['detail']
 
     def record(status, **values):
@@ -250,7 +253,7 @@ def admit(job, get, workdir, *, current_idea=False, mechanism_replacements=None,
         target = BANK / 'representatives.json'
         old = rules.read(target)
         previous = next((row for row in old if row['alpha'] == alpha), None)
-        if previous and previous.get('reserveAdmission', {}).get('report') == path.relative_to(BANK.parent.parent).as_posix():
+        if previous and previous.get('reserveAdmission', {}).get('report') == path.relative_to(root).as_posix():
             return rules.read(path)
         if path.is_file() and any(row['id'] == alpha for row in submitted):
             stored = rules.read(path)
@@ -316,7 +319,7 @@ def admit(job, get, workdir, *, current_idea=False, mechanism_replacements=None,
                 return outcome
 
         now = datetime.now(timezone.utc).isoformat()
-        relative = path.relative_to(BANK.parent.parent).as_posix()
+        relative = path.relative_to(root).as_posix()
         order = max((row.get('reserveOrder', 0) for row in old), default=-1) + 1
         removed = upgrades | {row['alpha'] for row in replacements}
         kept = [deepcopy(row) for row in old if row['alpha'] not in removed]

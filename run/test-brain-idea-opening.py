@@ -195,6 +195,81 @@ class OpeningTests(unittest.TestCase):
             self.assertEqual(jobs[0]['openingTheme'], ticket['theme'])
             self.assertEqual(jobs[0]['openingSource'], 'autonomous')
 
+    def test_duplicate_todo_across_directories_is_claimed_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = opening.empty_state()
+            for name in ('a', 'b', 'c'):
+                path = root / name
+                job = rejected(name, 'original')
+                job['alpha'] = job['admission']['alpha'] = 'same' if name != 'c' else 'alias'
+                job['request'] = {'regular': 'rank(open)', 'settings': campaign.research.BASE_SETTINGS}
+                opening.write(path / 'results-state.json', [job])
+                state['campaigns'].append(str(path))
+            self.assertEqual(opening.claim(state, root / 'x', {})['source'], 'enhancementTodo')
+            self.assertEqual(opening.claim(state, root / 'y', {})['phase'], 'waitingForEnhancementTodos')
+            opening.close(state, root / 'x', '没有独立可检验的后续问题')
+            self.assertEqual(opening.claim(state, root / 'y', {})['source'], 'autonomous')
+
+    def test_unmatched_platform_reuse_cannot_hold_a_family_open(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = opening.empty_state()
+            opening.claim(state, root, {})
+            opening.begin(state, root, 'family')
+            detail = {'grade': 'EXCELLENT', 'is': {'sharpe': 1.5}, 'regular': {'code': 'rank(open)'},
+                      'settings': campaign.research.BASE_SETTINGS | campaign.research.FULL_WINDOW}
+            job = {'id': 'a', 'family': 'family', 'state': 'platform_reused', 'returnedDetail': detail,
+                   'request': {'regular': 'rank(close)', 'settings': campaign.research.BASE_SETTINGS}}
+            opening.write(root / 'results-state.json', [job])
+            self.assertFalse(campaign.admission_pending(job))
+            self.assertEqual(opening.close(state, root, '平台返回的公式不同')['phase'], 'closed')
+
+    def test_starting_alpha_uses_tested_formula_and_historical_settings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            state = opening.empty_state()
+            state['nextSource'] = 'existingAlpha'
+            ticket = opening.claim(state, path, self.pools, self.rng)
+            alpha = ticket['offeredAlphaIds'][0]
+            request = {'regular': 'rank(open)', 'type': 'REGULAR',
+                       'settings': campaign.research.BASE_SETTINGS | {'decay': 0}}
+            material = {'testedFormula': 'rank(open + 0.001)', 'request': request}
+            active = opening.begin(state, path, 'baseline', alpha, {alpha: material})
+            expected = request | {'regular': material['testedFormula']}
+            self.assertEqual(active['baselineRequest'], expected)
+            self.assertEqual(opening.describe(active, {alpha: material})['selectedMaterial']['request'], expected)
+            row = {'id': 'base', 'family': 'baseline', 'useStartingAlpha': True, 'prediction': 'signal',
+                   'designReview': 'review', 'formulaReview': 'review'}
+            batch = path / 'batch-01.json'
+            opening.write(batch, [row])
+            detail = {'id': alpha, 'is': {'sharpe': 1}, 'regular': {'code': expected['regular']},
+                      'settings': expected['settings'] | campaign.research.FULL_WINDOW}
+            jobs = []
+            with patch.object(campaign.dispatch, 'STATE', path / 'results-state.json'):
+                campaign.register(jobs, {campaign.research.request_key(expected): alpha}, [batch],
+                                  opening=active, account_details={alpha: detail})
+            self.assertEqual(jobs[0]['request'], expected)
+            self.assertEqual(jobs[0]['state'], 'duplicate')
+
+    def test_shared_goal_and_continuous_mode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = root / 'openings.json'
+            goal = {'campaigns': [str(root / 'a'), str(root / 'b')]}
+            opening.write(state, goal)
+            jobs = [rejected(str(i), 'test') for i in range(22)]
+            for job in jobs:
+                job['admission']['status'] = 'admitted'
+            opening.write(root / 'b' / 'results-state.json', jobs[20:])
+            with (patch.object(campaign, 'HERE', root / 'a'), patch.object(campaign, 'OPENING_STATE', state),
+                  patch.object(campaign.reserve, 'reference', return_value=([], jobs))):
+                view = campaign.progress(jobs[:21], {'submitted': [], 'reserve': []}, 1)
+                self.assertFalse(view['targetReached'])
+                self.assertEqual(len(view['sharedAdmitted']), 22)
+                opening.write(state, goal | {'target': 22})
+                self.assertTrue(campaign.progress(jobs[:21], {'submitted': [], 'reserve': []}, 1)['targetReached'])
+
     def test_dispatch_loop_respects_the_claim_not_slot_file(self):
         with tempfile.TemporaryDirectory() as directory:
             workdir = Path(directory)

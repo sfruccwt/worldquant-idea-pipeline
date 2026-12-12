@@ -51,7 +51,7 @@ def empty_state():
 
 
 @contextmanager
-def transaction(state_path):
+def locked_state(state_path):
     state_path.parent.mkdir(parents=True, exist_ok=True)
     with state_path.with_suffix('.lock').open('a+b') as lock:
         lock.seek(0)
@@ -63,12 +63,17 @@ def transaction(state_path):
                 if error.errno != EDEADLK:
                     raise
         try:
-            state = read(state_path, empty_state())
-            yield state
-            write(state_path, state)
+            yield read(state_path, empty_state())
         finally:
             lock.seek(0)
             msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+@contextmanager
+def transaction(state_path):
+    with locked_state(state_path) as state:
+        yield state
+        write(state_path, state)
 
 
 def workdir_key(workdir):
@@ -175,6 +180,28 @@ def campaign_todos(workdir):
     return enhancement_todos(campaign_results(workdir), read(workdir / 'enhancement-decisions.json', {}))
 
 
+def measured_result(job):
+    if job['state'] == 'complete':
+        return job.get('detail')
+    if job['state'] in {'duplicate', 'platform_reused'}:
+        from brain_parallel_reserve import policy
+        research = policy().tools.evidence.research
+        detail = job.get('returnedDetail')
+        if (detail and detail.get('is')
+                and research.actual_key(detail) == research.request_key(job['request'])):
+            return detail
+    return None
+
+
+def admission_pending(job):
+    detail = measured_result(job)
+    if not detail or detail.get('grade') not in QUALITY:
+        return False
+    previous = job.get('admission') or {}
+    return (previous.get('status') in (None, 'pending')
+            or previous.get('status') == 'ineligible')
+
+
 def unfinished(workdir, family=None):
     jobs = campaign_results(workdir)
     if family is not None:
@@ -183,13 +210,7 @@ def unfinished(workdir, family=None):
     completed = checkpoint.get('phase') == 'completed'
     unsettled_states = UNSETTLED - {'planned', 'throttled'} if completed else UNSETTLED
     active = [job['id'] for job in jobs if job.get('state') in unsettled_states]
-    pending = []
-    for job in jobs:
-        if job.get('state') not in {'complete', 'duplicate', 'platform_reused'}:
-            continue
-        detail = job.get('detail') or job.get('returnedDetail') or {}
-        if detail.get('grade') in QUALITY and (job.get('admission') or {}).get('status') in (None, 'pending', 'ineligible'):
-            pending.append(job['id'])
+    pending = [job['id'] for job in jobs if admission_pending(job)]
     waiting = [] if completed else checkpoint.get('waitingParents', [])
     waiting = [item['id'] for item in waiting if family is None or item['family'] == family]
     unregistered = []
@@ -204,21 +225,44 @@ def unfinished(workdir, family=None):
 
 def deferred_queue(state, preferred_workdir):
     """Claim a settled family's todo once, even when its original worker is finished."""
-    claimed = {(workdir_key(item.get('todoWorkdir', item['workdir'])), item['todo']['id'])
-               for item in state['openings']
-               if item.get('source') == 'enhancementTodo' and item['phase'] != 'closed'}
-    outstanding, available = [], []
-    for path in state['campaigns']:
+    from brain_parallel_reserve import policy
+    research = policy().tools.evidence.research
+    by_path = {path: campaign_results(path) for path in state['campaigns']}
+    seen, done = set(), set()
+    candidates, outstanding = [], []
+
+    def identities(job):
+        keys = {('alpha', job.get('alpha') or job['admission']['alpha'])}
+        if job.get('request'):
+            keys.add(('request', research.request_key(job['request'])))
+        return keys
+
+    for path, jobs in by_path.items():
+        decisions = read(Path(path) / 'enhancement-decisions.json', {})
+        for job in jobs:
+            if ((job.get('admission') or {}).get('status') == 'admitted'
+                    or decisions.get(job['id'], {}).get('decision') == 'close'):
+                done.update(identities(job))
+        by_id = {job['id']: job for job in jobs}
+        for todo in enhancement_todos(jobs, decisions):
+            candidates.append((path, todo, identities(by_id[todo['id']])))
+    for item in state['openings']:
+        if item.get('source') == 'enhancementTodo' and item['phase'] != 'closed':
+            _, parent = todo_parent(item)
+            seen.update(identities(parent))
+            outstanding.append((item['workdir'], item['todo']))
+    available = []
+    candidates.sort(key=lambda row: workdir_key(row[0]) != workdir_key(preferred_workdir))
+    for path, todo, keys in candidates:
+        if keys & (seen | done):
+            continue
+        seen.update(keys)
+        outstanding.append((path, todo))
         active = current(state, path)
-        completed = read(Path(path) / 'checkpoint.json', {}).get('phase') == 'completed'
-        for todo in campaign_todos(path):
-            outstanding.append((path, todo))
-            if (workdir_key(path), todo['id']) in claimed:
+        if active and active.get('family') == todo['family']:
+            if read(Path(path) / 'checkpoint.json', {}).get('phase') != 'completed':
                 continue
-            if active and active.get('family') == todo['family'] and not completed:
-                continue
-            available.append((path, todo))
-    available.sort(key=lambda pair: workdir_key(pair[0]) != workdir_key(preferred_workdir))
+        available.append((path, todo))
     return outstanding, available
 
 
@@ -263,7 +307,7 @@ def claim(state, workdir, pools, rng=random):
     return opening
 
 
-def begin(state, workdir, family, alpha=None):
+def begin(state, workdir, family, alpha=None, materials=None):
     opening = current(state, workdir)
     if not opening:
         raise ValueError('Claim an opening before beginning a research family')
@@ -282,6 +326,9 @@ def begin(state, workdir, family, alpha=None):
             raise ValueError('Select exactly one Alpha from the offered group')
         state['alphaPools'][str(opening['theme'])]['used'].append(alpha)
         opening['selectedAlpha'] = alpha
+        if materials is not None:
+            row = materials[alpha]
+            opening['baselineRequest'] = {**row['request'], 'regular': row['testedFormula']}
     elif alpha is not None:
         raise ValueError('This opening does not require selection of an existing Alpha')
     opening.update(phase='researching', family=family, beganAt=now())
@@ -321,7 +368,8 @@ def describe(opening, materials):
     if opening.get('phase') == 'offered' and opening.get('source') == 'existingAlpha':
         result['candidates'] = [card(materials[alpha]) for alpha in opening['offeredAlphaIds'] if alpha in materials]
     if opening.get('phase') == 'researching' and opening.get('selectedAlpha'):
-        result['selectedMaterial'] = materials[opening['selectedAlpha']]
+        row = materials[opening['selectedAlpha']]
+        result['selectedMaterial'] = {**row, 'request': {**row['request'], 'regular': row['testedFormula']}}
     if opening.get('source') == 'enhancementTodo' and opening['phase'] != 'closed':
         _, result['parentVersion'] = todo_parent(opening)
     return result
@@ -374,7 +422,7 @@ def main():
                 if args.action == 'claim':
                     opening = claim(state, args.workdir, pools)
                 elif args.action == 'begin':
-                    opening = begin(state, args.workdir, args.family, args.alpha)
+                    opening = begin(state, args.workdir, args.family, args.alpha, materials)
                 else:
                     opening = close(state, args.workdir, args.reason)
                 result = describe(opening, materials)

@@ -150,6 +150,38 @@ class RegistrationTests(unittest.TestCase):
         self.assertNotIn('dispatch', jobs[0])
         self.assertEqual(jobs[1], accepted_job)
 
+    def test_reconciliation_retries_accepted_simulation_without_a_new_post(self):
+        job = {**proposal('pending', 'rank(close)'), 'state': 'unresolved', 'simulation': 'existing',
+               'request': request('rank(close)'), 'requestStartedAt': '2026-01-01T00:00:00+00:00',
+               'dispatchCommand': 'dispatch-pending'}
+        with tempfile.TemporaryDirectory() as directory:
+            with (patch.object(campaign.dispatch, 'HERE', Path(directory)),
+                  patch.object(campaign.dispatch, 'save'), patch.object(campaign.research, 'account', return_value={}) as check):
+                campaign.dispatch.reconcile(job, [job])
+                check.assert_called_once()
+                self.assertEqual(job['state'], 'running')
+                self.assertEqual(job['simulation'], 'existing')
+
+    def test_peer_inflight_waits_then_reuses_and_parent_failure_settles(self):
+        peer = {**proposal('peer', 'rank(close)'), 'state': 'running', 'request': request('rank(close)')}
+        job = {**proposal('bad', 'rank(volume)'), 'state': 'failed', 'request': request('rank(volume)')}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            batch = path / 'batch-01.json'
+            campaign.research.write(batch, [proposal('copy', 'rank(close)'), proposal('child', 'rank(open)', parent='bad')])
+            jobs = [job]
+            with (patch.object(campaign.dispatch, 'STATE', path / 'results-state.json'),
+                  patch.object(campaign.reserve, 'reference', return_value=([], []))):
+                waiting = campaign.register(jobs, {}, [batch], peers=[peer])
+                self.assertEqual([row['id'] for row in waiting], ['copy'])
+                self.assertEqual(jobs[1]['state'], 'parent_failed')
+                peer.update(state='complete', detail={'id': 'original', 'is': {'sharpe': 1.5},
+                            'settings': peer['request']['settings'] | campaign.research.FULL_WINDOW,
+                            'regular': {'code': 'rank(close)'}})
+                self.assertFalse(campaign.register(jobs, {}, [batch], peers=[peer]))
+                self.assertEqual(jobs[-1]['state'], 'duplicate')
+                self.assertEqual(jobs[-1]['returnedDetail']['id'], 'original')
+
     def test_full_reserve_exact_formula_and_settings_are_checked_before_dispatch(self):
         def detail(alpha, formula):
             return {'id': alpha, 'regular': {'code': formula},

@@ -6,8 +6,13 @@ from pathlib import Path
 from urllib.parse import quote
 
 
-STATE = (Path(__file__).resolve().parents[1] / 'output'
-         / 'alpha-idea-multi-agent-20261204' / 'results-state.json')
+def family_state(family):
+    from brain_idea_opening import DEFAULT_STATE, read
+    openings = read(DEFAULT_STATE, {}).get('openings', [])
+    paths = {Path(item['workdir']) / 'results-state.json' for item in openings if item.get('family') == family}
+    if len(paths) != 1:
+        raise ValueError('Specify --state for an unregistered or ambiguous family')
+    return paths.pop()
 QUESTION = ('结合原 Idea、直接父版和历轮结果，这一轮最值得试什么，为什么？'
             '若单做探测，不同结果会怎样改变下一步或对原预测的判断？'
             '本题收口后通过开题调度器关闭，再领取待增强事项或独立开题。')
@@ -112,10 +117,10 @@ def read_feedback(state_path, family):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('family', help='Exact family name of the current Idea')
-    parser.add_argument('--state', type=Path, default=STATE, help='Local results-state.json')
+    parser.add_argument('--state', type=Path, help='Local results-state.json')
     args = parser.parse_args()
     try:
-        feedback = read_feedback(args.state.resolve(), args.family)
+        feedback = read_feedback((args.state or family_state(args.family)).resolve(), args.family)
     except (FileNotFoundError, ValueError) as error:
         parser.exit(1, f'{error}\n')
     print(json.dumps(feedback, ensure_ascii=False))
