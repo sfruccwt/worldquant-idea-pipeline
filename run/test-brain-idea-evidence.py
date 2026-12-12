@@ -9,7 +9,8 @@ import pandas as pd
 
 from brain_formula_preflight import operator_count
 from brain_idea_evidence import (compare_basket, compare_jobs, daily_bp, mean_spread, origins,
-                                 paired, prior_exposure, prior_book, compare_inventory, concurrent_conflicts)
+                                 paired, prior_exposure, prior_book, compare_inventory, concurrent_conflicts,
+                                 swap_effect)
 from brain_idea_feedback import brief, feedback_entry, missing_guard_hint, read_feedback, recurring_guards
 from brain_simulation_usage import in_flight_time
 
@@ -47,6 +48,33 @@ class CrossIdeaTests(unittest.TestCase):
             self.assertEqual(concurrent_conflicts([a, other]), [])
         self.assertEqual(concurrent_conflicts([a, dict(b, registeredAt='2026-12-01T10:03:10+08:00')]), [])
         self.assertEqual(concurrent_conflicts([a, dict(b, prediction='different')]), [])
+
+    def test_swap_uses_both_sharpe_directions_and_keeps_other_blockers(self):
+        base, alt, admitted, better, blocked, extra, missing = [version(k, .1) for k in 'abcdefg']
+        for row in (alt, admitted, better, blocked, extra, missing):
+            row['detail']['settings'].update(instrumentType='EQUITY', region='USA', delay=1,
+                universe='TOP3000', startDate='2019-01-01', endDate='2023-12-31',
+                testPeriod='P1Y', simulationMode='FULL')
+            row['detail']['is'].update(startDate='2019-01-01', sharpe=2.3)
+            row['admission'] = dict(status='rejected', pairs=[
+                dict(against='A', group='reserve', r=.81, allowed=False)])
+        admitted['admission'] = dict(status='admitted', pairs=[
+            dict(against='A', group='reserve', r=.53, allowed=True)])
+        alt['detail']['is']['sharpe'] = 2.52
+        better['detail']['is']['sharpe'] = 2.8
+        blocked['detail']['is']['sharpe'] = 2.29
+        extra['admission']['pairs'].append(dict(against='X', group='submitted', r=.8, allowed=False))
+        sample = pd.Series(range(500), index=pd.date_range('2019-01-01', periods=500))
+        curves = {key: sample for key in 'bcdef'}
+        curves['g'] = sample.iloc[1:]
+        jobs = [base, alt, admitted, better, blocked, extra, missing]
+        report = swap_effect(base, alt, jobs, curves)
+        self.assertEqual(report['compared'], 3)
+        self.assertEqual(report['unavailable'], ['g'])
+        self.assertEqual([v['version'] for v in report['wouldBlock']], ['c'])
+        self.assertEqual([v['version'] for v in report['wouldClear']], ['d', 'e'])
+        curves['b'] = None
+        self.assertEqual(swap_effect(base, alt, jobs, curves)['unavailable'], list('cdeg'))
 
     def test_past_mix_matches_fluctuations_without_choosing_high_mean(self):
         dates = pd.date_range('2020-12-28', periods=7)

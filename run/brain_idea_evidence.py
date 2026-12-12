@@ -112,7 +112,7 @@ def observed_curve(detail, folders):
     return values.loc[params.get('startDate'):params.get('endDate')]
 
 
-def repeated_daily(jobs, folders):
+def repeated_daily(jobs, curves):
     """Compare all observed dates and bp values. Keep each version's separate admission result."""
     groups = []
     missing, observed = 0, 0
@@ -120,7 +120,7 @@ def repeated_daily(jobs, folders):
         detail = actual(job)
         if not detail:
             continue
-        curve = observed_curve(detail, folders)
+        curve = curves[job['id']]
         if curve is None or curve.empty:
             missing += 1
             continue
@@ -274,11 +274,49 @@ def concurrent_conflicts(jobs):
         if prior != {p['against'] for p in pairs if p['allowed']}:
             continue
         old, new = actual(peer)['is'], actual(j)['is']
+        lag = pd.Timestamp(j['completedAt']) - pd.Timestamp(peer['completedAt'])
         rows.append({'admitted': peer['id'], 'blocked': j['id'], 'priorRosterCount': len(prior),
+                     'completionGapSeconds': lag.total_seconds(),
                      'correlation': blocked['r'], 'admittedSharpe': old['sharpe'],
                      'blockedSharpe': new['sharpe'], 'admittedReturns': old['returns'],
                      'blockedReturns': new['returns']})
     return rows
+
+
+def swap_effect(incumbent, alternate, jobs, curves):
+    """Change one reserve name, leaving all other recorded references fixed."""
+    from importlib import import_module
+    rules = import_module('brain-factor-library')
+    before, after = actual(incumbent), actual(alternate)
+    summary = {'compared': 0, 'unavailable': [], 'wouldBlock': [], 'wouldClear': []}
+    for job in jobs:
+        candidate = actual(job)
+        if not candidate or candidate['id'] == after['id']:
+            continue
+        check = job.get('admission') or {}
+        pairs = check.get('pairs', [])
+        old = next((p for p in pairs if p['against'] == before['id'] and p.get('group') == 'reserve'), None)
+        if not old or any(not p['allowed'] for p in pairs if p is not old):
+            continue
+        x, y = curves[alternate['id']], curves[job['id']]
+        if x is None or y is None:
+            summary['unavailable'].append(job['id'])
+            continue
+        x, y = x.align(y, join='inner')
+        if len(x) < 500 or min(x.std(), y.std()) == 0:
+            summary['unavailable'].append(job['id'])
+            continue
+        correlation = float(x.corr(y))
+        same = rules.comparable_sharpe(candidate, after)
+        a, b = candidate['is']['sharpe'], after['is']['sharpe']
+        allowed = (rules.correlation_allowed(correlation, a, b, same)
+                   or rules.correlation_allowed(correlation, b, a, same))
+        summary['compared'] += 1
+        if old['allowed'] != allowed:
+            summary['wouldClear' if allowed else 'wouldBlock'].append({
+                'version': job['id'], 'admission': check['status'], 'days': len(x),
+                'oldR': old['r'], 'newR': correlation, 'sharpe': a, 'comparable': same})
+    return summary
 
 
 def origins(state, folders=()):
@@ -333,7 +371,11 @@ def origins(state, folders=()):
               'admittedHypotheses': hypothesis_groups(jobs, selected),
               'concurrentConflicts': concurrent_conflicts(jobs)}
     if folders:
-        report['sameDailyPnl'] = repeated_daily(index(state)[0].values(), folders)
+        curves = {j['id']: observed_curve(actual(j), folders) for j in jobs if actual(j)}
+        report['sameDailyPnl'] = repeated_daily(jobs, curves)
+        by_id = index(state)[0]
+        for row in report['concurrentConflicts']:
+            row['swap'] = swap_effect(by_id[row['admitted']], by_id[row['blocked']], jobs, curves)
     return report
 
 
