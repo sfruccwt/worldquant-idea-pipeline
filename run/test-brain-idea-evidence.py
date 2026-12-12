@@ -10,7 +10,7 @@ import pandas as pd
 from brain_formula_preflight import operator_count
 from brain_idea_evidence import (compare_basket, compare_jobs, daily_bp, mean_spread, origins,
                                  paired, prior_exposure, prior_book, compare_inventory, concurrent_conflicts,
-                                 swap_effect)
+                                 split_by_fields, swap_effect)
 from brain_idea_feedback import (brief, feedback_entry, missing_guard_hint, read_feedback,
                                  history_concentrations, recurring_guards, sign_comparisons)
 from brain_simulation_usage import in_flight_time
@@ -32,6 +32,18 @@ def receipt(folder, name, amounts):
 
 
 class CrossIdeaTests(unittest.TestCase):
+    def test_direct_fields_exclude_local_names_functions_and_labels(self):
+        codes = {'x': 'a=call_20; a-put_30', 'y': 'put_x=close; put_x*call_20',
+                 'z': 'put_function(call_20)', 'w': 'call_20+group_rank(close,industry)',
+                 'v': 'if_else(tag=="put_30",call_20,0)'}
+        details = {k: {'regular': {'code': code}} for k, code in codes.items()}
+        groups = split_by_fields(details, list(codes), ['call_', 'put_'])
+        self.assertEqual(groups, {'withAll': ['x'], 'remaining': ['y', 'z', 'w', 'v']})
+        with self.assertRaisesRegex(ValueError, 'each group'):
+            split_by_fields(details, list(codes), ['call_'])
+        with self.assertRaisesRegex(ValueError, 'missing measured'):
+            split_by_fields({'z': {}}, ['z'], ['call_'])
+
     def test_sole_concurrent_conflict_requires_same_earlier_peers(self):
         a, b = version('a', .1), version('b', .2)
         for job in (a, b):
@@ -113,6 +125,9 @@ class CrossIdeaTests(unittest.TestCase):
             self.assertEqual(report['roster'], {'P': 'submitted', 'B': 'reserve'})
             self.assertEqual(report['equalBook']['days'], 3)
             self.assertAlmostEqual(report['equalBook']['base']['meanBp'], 1.)
+            split = compare_inventory(jobs, ['y'], 'y', output, [], ['p'])['fieldComparison']
+            self.assertEqual(split['withAll']['members'], ['P'])
+            self.assertEqual(split['remaining']['members'], ['B'])
             with self.assertRaisesRegex(ValueError, 'already counted'):
                 compare_inventory(jobs, ['p'], 'y', output, [])
             with self.assertRaisesRegex(ValueError, 'recorded admission'):

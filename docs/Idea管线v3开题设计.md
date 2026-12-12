@@ -158,7 +158,10 @@ python $research --state $state --targets CHANGED_ID --subtract BASE_ID --contro
 
 ```powershell
 python $research --state $state --targets $targets --reference-of ADMISSION_VERSION
+python $research --state $state --targets $targets --reference-of ADMISSION_VERSION --field-prefixes implied_volatility_call_ implied_volatility_put_
 ```
+
+用 `--field-prefixes` 将当时的对照名单分成两组，比较某类字段对跟踪能力的贡献。例中的 `fieldComparison.withAll` 要求同一个实测表达式同时直接引用两类字段，`remaining` 保留其余全部对照。剔除本地变量、函数名和字符串。两组各自按往年重新拟合，沿用完整比较的目标与交易日。字段共现不能证明收益机制相同。
 
 以某条已经做过逐对比较的版本号指定名单。命令读取那次准入记录的 `admission.pairs`，保留当时的已交与储备范围。用开跑前已有的策略比较本轮成品时，选择首条成品入库之前、名单完整的比较记录。目标不得已在该名单内。保留全部目标和全部对照共同的交易日，按各自总名义资金折算日盈亏。缺少记录时列出相应 Alpha。
 

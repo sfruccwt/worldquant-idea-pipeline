@@ -551,7 +551,26 @@ def prior_book(target, controls):
     return report
 
 
-def compare_inventory(jobs, targets, reference, output, folders):
+def split_by_fields(details, roster, prefixes):
+    """Split the reference list by direct field use in the measured expressions."""
+    from brain_formula_preflight import tokens
+    groups = {'withAll': [], 'remaining': []}
+    for alpha in roster:
+        code = (details[alpha].get('regular') or {}).get('code')
+        if not code:
+            raise ValueError(f'{alpha}: missing measured formula for the field comparison')
+        parts = tokens(code)
+        assigned = {t[0] for i, t in enumerate(parts[:-1]) if parts[i+1][0] == '='}
+        names = {t[0] for i, t in enumerate(parts) if t.lastgroup == 'name'
+                 and t[0] not in assigned and (i+1 == len(parts) or parts[i+1][0] != '(')}
+        hit = all(any(n.startswith(prefix) for n in names) for prefix in prefixes)
+        groups['withAll' if hit else 'remaining'].append(alpha)
+    if not all(groups.values()):
+        raise ValueError('Field prefixes must leave at least one reference in each group')
+    return groups
+
+
+def compare_inventory(jobs, targets, reference, output, folders, field_prefixes=None):
     """Freeze the roster recorded in an actual admission, not today's inventory."""
     index = {j['id']: j for j in jobs}
     source = index.get(reference, {})
@@ -593,11 +612,18 @@ def compare_inventory(jobs, targets, reference, output, folders):
         raise ValueError('Need at least two common days across the inventory')
     y = common[list(ids.values())].mean(axis=1)
     x = common[list(roster)]
-    return {'targets': ids, 'referenceOf': reference, 'roster': roster,
-            'excludedDaysByAlpha': {k: len(v) - len(common) for k, v in curves.items()},
-            'equalBook': paired(x.mean(axis=1), y), 'priorBook': prior_book(y, x),
-            'scope': '按指定准入记录冻结名单。非负权重合计为一，逐年只拟合往年波动。'
-                     '比较以既有策略和名义账本为单位，仍受历史选版、底层仓位抵消和成本影响。'}
+    report = {'targets': ids, 'referenceOf': reference, 'roster': roster,
+              'excludedDaysByAlpha': {k: len(v) - len(common) for k, v in curves.items()},
+              'equalBook': paired(x.mean(axis=1), y), 'priorBook': prior_book(y, x),
+              'scope': '按指定准入记录冻结名单。非负权重合计为一，逐年只拟合往年波动。'
+                       '比较以既有策略和名义账本为单位，仍受历史选版、底层仓位抵消和成本影响。'}
+    if field_prefixes:
+        groups = split_by_fields(details, roster, field_prefixes)
+        split = {'prefixes': field_prefixes}
+        for label, members in groups.items():
+            split[label] = {'members': members, 'priorBook': prior_book(y, x[members])}
+        report['fieldComparison'] = split
+    return report
 
 
 def main():
@@ -609,15 +635,19 @@ def main():
     reference = parser.add_mutually_exclusive_group()
     reference.add_argument('--controls', nargs='+', metavar='VERSION')
     reference.add_argument('--reference-of', metavar='VERSION', help='Use the admission roster recorded for this version')
+    parser.add_argument('--field-prefixes', nargs='+', help='Refit references with all field prefixes and the rest separately')
     parser.add_argument('--pnl-dir', type=Path, action='append', default=[])
     args = parser.parse_args()
+    if args.field_prefixes and not args.reference_of:
+        parser.error('--field-prefixes requires --reference-of')
     if args.subtract and not (args.targets and args.controls):
         parser.error('--subtract requires --targets and --controls')
     try:
         folders = [args.state.parent / 'daily-pnl', *args.pnl_dir]
         if args.reference_of:
             jobs = json.loads(args.state.read_text(encoding='utf-8-sig'))
-            report = compare_inventory(jobs, args.targets, args.reference_of, args.state.resolve().parents[1], folders)
+            report = compare_inventory(jobs, args.targets, args.reference_of, args.state.resolve().parents[1],
+                                       folders, args.field_prefixes)
         elif args.targets or args.controls:
             jobs = json.loads(args.state.read_text(encoding='utf-8-sig'))
             report = compare_basket(jobs, args.targets, args.controls, folders, args.subtract)
