@@ -229,6 +229,30 @@ def sub_universe(metrics):
     return {}
 
 
+def window_changes(base, changed):
+    """Match receipts differing only in explicit lookbacks of two-argument time-series calls."""
+    from brain_formula_preflight import tokens
+    old, new = ([t[0] for t in tokens(d.get('regular', {}).get('code', ''))] for d in (base, changed))
+    if len(old) != len(new) or not base.get('settings') or base['settings'] != changed.get('settings'):
+        return []
+    windows = {'ts_mean', 'ts_sum', 'ts_std_dev', 'ts_delta', 'ts_delay', 'ts_count_nans',
+               'ts_rank', 'ts_arg_max', 'ts_av_diff', 'ts_backfill', 'ts_decay_linear', 'ts_scale'}
+    stack, result = [], []
+    for i, (a, b) in enumerate(zip(old, new)):
+        if a != b:
+            if not (stack and stack[-1][0] in windows and stack[-1][1] == 1
+                    and old[i-1] == ',' and old[i+1:i+2] == [')'] and a.isdigit() and b.isdigit()):
+                return []
+            result.append({'operator': stack[-1][0], 'baseDays': int(a), 'newDays': int(b)})
+        elif a == '(':
+            stack.append([old[i-1] if i else '', 0])
+        elif a == ',' and stack:
+            stack[-1][1] += 1
+        elif a == ')' and stack:
+            stack.pop()
+    return result
+
+
 def hypothesis_groups(jobs, selected):
     """Show each recorded prediction alongside the versions that tested it in this family."""
     groups = {}
@@ -282,7 +306,7 @@ def brief(entry):
         if detail:
             item.update(alpha=detail.get('id'), grade=detail.get('grade'),
                         **{k: metrics.get(k) for k in ('sharpe', 'fitness', 'returns',
-                                                      'drawdown', 'turnover')})
+                                                      'drawdown', 'turnover', 'longCount', 'shortCount')})
             sub = sub_universe(metrics)
             if sub:
                 item['subMargin'] = sub['subMargin']
@@ -296,6 +320,9 @@ def brief(entry):
                         item['parentComparison'] = '设置不同或缺失'
                     else:
                         old = parent['is']
+                        windows = window_changes(parent, detail)
+                        if windows:
+                            item['windowChanges'] = windows
                         item['changeVsParent'] = {
                             k: round(metrics[k] - old[k], 7)
                             for k in ('sharpe', 'returns', 'drawdown', 'turnover')

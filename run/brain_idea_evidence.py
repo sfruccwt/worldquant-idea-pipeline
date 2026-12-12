@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from brain_idea_feedback import hypothesis_groups
+from brain_idea_feedback import hypothesis_groups, window_changes
 
 
 def daily_bp(path, alpha, book_size):
@@ -190,7 +190,8 @@ def compare_jobs(base, changed, folders):
             'grade': detail.get('grade'), 'admission': (job.get('admission') or {}).get('status'),
             'regular': detail['regular']['code'],
             'metrics': {item: detail['is'].get(item)
-                        for item in ('sharpe', 'returns', 'turnover', 'drawdown', 'bookSize')},
+                        for item in ('sharpe', 'returns', 'turnover', 'drawdown', 'bookSize',
+                                     'longCount', 'shortCount')},
         }
     result['isRegisteredParent'] = changed.get('parent') == base['id']
     settings = [v.get('settings') or {} for v in (a, b)]
@@ -204,6 +205,9 @@ def compare_jobs(base, changed, folders):
         return result
     if setting:
         result['singleSetting'] = setting
+    windows = window_changes(a, b)
+    if windows:
+        result['windowChanges'] = windows
     curves = []
     for label, detail in [('base', a), ('new', b)]:
         name = detail['id']
@@ -234,6 +238,13 @@ def compare_jobs(base, changed, folders):
                 f"新版与调整后基版相差 {risk['meanBp']:+.2f} 基点。")
     else:
         result['comparison'] = '缺少日盈亏，仅列平台回执。'
+    if windows:
+        changes = '、'.join(f"{w['operator']} 从 {w['baseDays']} 到 {w['newDays']} 日" for w in windows)
+        result['comparison'] += f'回执只改动时间窗口，{changes}。'
+        ops = {w['operator'] for w in windows}
+        if 'ts_count_nans' in ops:
+            result['comparison'] += ('缺失值统计和其他窗口同时变化。用只改缺失值窗口的对照分开检验。'
+                                     if len(ops) > 1 else '仅缺失值统计窗口变化。核对有效样本与持仓范围。')
     return result
 
 

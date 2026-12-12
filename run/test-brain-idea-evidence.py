@@ -315,6 +315,41 @@ def warned(code):
 
 
 class FeedbackTests(unittest.TestCase):
+    def test_history_requirement_and_recurrence_have_separate_windows(self):
+        a, b = version('a', .10), version('b', .14, 'a')
+        for j, days, count in [(a, 20, 100), (b, 5, 130)]:
+            j['detail']['regular']['code'] = (
+                f'k=ts_count_nans(ts_delay(x,1),{days}); ts_mean(if_else(k>0,NaN,x),20)')
+            j['detail']['is'].update(longCount=count, shortCount=81)
+        with TemporaryDirectory() as tmp:
+            p = Path(tmp) / 'results-state.json'
+            p.write_text(json.dumps([a, b]), encoding='utf-8')
+            item = brief(read_feedback(p, 'idea'))['versions'][1]
+        self.assertEqual(item['windowChanges'], [dict(operator='ts_count_nans', baseDays=20, newDays=5)])
+        self.assertEqual(item['longCount'], 130)
+        report = compare_jobs(a, b, [])
+        self.assertEqual(report['windowChanges'], item['windowChanges'])
+        self.assertIn('仅缺失值', report['comparison'])
+        self.assertNotIn('daily', report)
+        for j, n in [(a, 20), (b, 5)]:
+            r = j['detail']['regular']
+            r['code'] = r['code'].replace('NaN,x', f'NaN,ts_sum(x, {n})')
+        report = compare_jobs(a, b, [])
+        self.assertEqual([w['operator'] for w in report['windowChanges']], ['ts_count_nans', 'ts_sum'])
+        self.assertIn('同时变化', report['comparison'])
+
+    def test_window_matching_excludes_other_changes(self):
+        a, b = version('a', .1), version('b', .15)
+        a['detail']['regular']['code'] = 'ts_mean(if_else(x>0,x,0),20)'
+        for expr in ('ts_mean(if_else(x>1,x,0),5)', 'ts_mean(if_else(x>0,x,0),20)+1',
+                     'ts_sum(if_else(x>0,x,0),5)', 'ts_mean(if_else(x>0,x,0),20)'):
+            b['detail']['regular']['code'] = expr
+            self.assertNotIn('windowChanges', compare_jobs(a, b, []))
+        a['detail']['regular']['code'] = 'ts_mean(x,20)'
+        b['detail']['regular']['code'] = 'ts_mean(x,5)'
+        b['detail']['settings']['decay'] = 6
+        self.assertNotIn('windowChanges', compare_jobs(a, b, []))
+
     def test_sub_universe_moves_with_its_limit(self):
         a, b, c = version('a', .15), version('b', .17, 'a'), version('c', .11, 'b')
         for job, value, limit, decision in [(a, 1.05, 1.11, 'FAIL'), (b, 1.07, 1.17, 'FAIL'),

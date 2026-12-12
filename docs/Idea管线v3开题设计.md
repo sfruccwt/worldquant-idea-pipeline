@@ -107,6 +107,8 @@ python run/brain_idea_feedback.py example-idea --state $state --compare BASE_ID 
 
 相关下降可伴随平均收益减少。这个分解说明哪些共同波动变了，不能单凭剩余项认定新增了可预测收益或刻意规避某个风险。
 
+若平台设置相同，回执公式仅改变时间序列算子的天数，简报与成对比较中的 `windowChanges` 列出每一处变动。简报比较登记的父版，成对比较可另选两版。若 `ts_count_nans` 和 `ts_sum` 同时由 20 日变为 5 日，完整历史要求和事件的回看期可能一起变化。先对照不分首次和重复、只改完整历史要求的全体事件版本。平台的 `longCount` 和 `shortCount` 描述组合持仓，不能据此推算进入事件筛选的股票数。
+
 ### 从入库成品追到原始对照
 
 ```powershell
