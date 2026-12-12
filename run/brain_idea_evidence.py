@@ -191,9 +191,14 @@ def compare_jobs(base, changed, folders):
     settings = [v.get('settings') or {} for v in (a, b)]
     result['settingChanges'] = {k: [r.get(k) for r in settings] for k in sorted(set().union(*settings))
                                 if settings[0].get(k) != settings[1].get(k)}
-    if not all(settings) or result['settingChanges']:
+    changes = result['settingChanges']
+    same_code = result['base']['regular'] == result['new']['regular']
+    setting = next(iter(changes)) if same_code and len(changes) == 1 else None
+    if not all(settings) or (changes and setting not in ('neutralization', 'decay', 'truncation')):
         result['comparison'] = '设置缺失或不同，无法单独比较公式改动。'
         return result
+    if setting:
+        result['singleSetting'] = setting
     curves = []
     for label, detail in [('base', a), ('new', b)]:
         name = detail['id']
@@ -207,10 +212,11 @@ def compare_jobs(base, changed, folders):
         curves.append(curve)
     if len(curves) == 2:
         result['daily'] = paired(*curves)
-        changes = conflict_changes(base, changed, *curves)
-        if changes:
-            result['priorConflicts'] = changes
-        result['comparison'] = '同设置的整条策略差。核对原式、覆盖与同时改动的条件，再判断能否归给某一项。'
+        conflicts = conflict_changes(base, changed, *curves)
+        if conflicts:
+            result['priorConflicts'] = conflicts
+        result['comparison'] = (f'平台回执中公式相同，仅改变 {setting}。差额衡量该设置对组合的影响。'
+                                if setting else '同设置的整条策略差。核对原式、覆盖与同时改动的条件，再判断能否归给某一项。')
         change = result['daily'].get('sharpeChange252')
         if (change and change['total'] > 0 and change['mean'] <= 0
                 and result['daily']['new']['dailySdBp'] < result['daily']['base']['dailySdBp']):

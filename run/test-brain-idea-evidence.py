@@ -215,6 +215,26 @@ class PortfolioTests(unittest.TestCase):
             row, = compare_jobs(base, new, [folder])['priorConflicts']
             self.assertIn('unavailable', row)
 
+    def test_isolate_one_portfolio_setting_with_unchanged_platform_code(self):
+        a, b = version('a', .1), version('b', .2)
+        a['detail']['settings']['neutralization'] = 'INDUSTRY'
+        b['detail']['settings']['neutralization'] = 'MARKET'
+        with TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            receipt(p, 'A', [-2, 4, 0])
+            receipt(p, 'B', [0, 4, 4])
+            self.assertNotIn('daily', compare_jobs(a, b, [p]))
+            b['detail']['regular']['code'] = a['detail']['regular']['code']
+            result = compare_jobs(a, b, [p])
+            self.assertEqual(result['singleSetting'], 'neutralization')
+            self.assertAlmostEqual(result['daily']['change']['meanBp'], 1.)
+            b['detail']['settings']['decay'] = 8
+            self.assertNotIn('daily', compare_jobs(a, b, [p]))
+            b['detail']['settings']['neutralization'] = 'INDUSTRY'
+            self.assertEqual(compare_jobs(a, b, [p])['singleSetting'], 'decay')
+            b['detail']['settings'] = dict(a['detail']['settings'], universe='TOP500')
+            self.assertNotIn('daily', compare_jobs(a, b, [p]))
+
     def test_identical_risk_and_flat_curve(self):
         x = pd.Series([1., -1., 3.], index=pd.date_range('2023-01-01', periods=3))
         self.assertEqual(paired(x, x+1)['sharpeChange252']['volatility'], 0.)

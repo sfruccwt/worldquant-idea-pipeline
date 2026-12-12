@@ -87,7 +87,9 @@ python run/brain_idea_feedback.py example-idea --state $state --preview draft.js
 python run/brain_idea_feedback.py example-idea --state $state --compare BASE_ID NEW_ID --pnl-dir output/local-cache/daily-pnl
 ```
 
-选用本题或引用记录中的两个已完成版本编号。先读运行目录的 `daily-pnl`，再查指定目录中按 Alpha ID 命名的 JSON，可重复指定。缺失时列出所缺回执。设置不同则列出差异。命令只读本地，依赖 NumPy 和 pandas。
+选用本题或引用记录中的两个已完成版本编号。先读运行目录的 `daily-pnl`，再查指定目录中按 Alpha ID 命名的 JSON，可重复指定。缺失时列出所缺回执。命令只读本地，依赖 NumPy 和 pandas。
+
+平台回执中公式相同，且仅改变 `neutralization`、`decay` 或 `truncation` 一项时，`singleSetting` 记录变动项，同期收益差反映这项持仓设置的影响。若公式与设置同时变化、改变多项设置或更换股票池，只列回执与差异。
 
 选对照以研究问题为准。若新版本既改变权重又延长窗口，先与同窗口、未改权重的版本比，再比较两种权重下延长窗口各自带来的变化。`isRegisteredParent` 只表示登记关系。股票池、可用字段、筛选和持仓限制一起变化时，差值只能归给整组改动。
 
