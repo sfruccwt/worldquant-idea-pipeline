@@ -188,6 +188,14 @@ def recurring_guards(versions, proposals):
     return suggestions
 
 
+def sub_universe(metrics):
+    check = next((c for c in metrics.get('checks', []) if c.get('name') == 'LOW_SUB_UNIVERSE_SHARPE'), None)
+    if check and check.get('value') is not None and check.get('limit') is not None:
+        value, limit = check['value'], check['limit']
+        return {'subSharpe': value, 'subLimit': limit, 'subMargin': round(value - limit, 7)}
+    return {}
+
+
 def brief(entry):
     """First read for a research decision, without repeated payloads and pair histories."""
     rows = entry['versions'] + entry['referencedVersions']
@@ -216,6 +224,9 @@ def brief(entry):
             item.update(alpha=detail.get('id'), grade=detail.get('grade'),
                         **{k: metrics.get(k) for k in ('sharpe', 'fitness', 'returns',
                                                       'drawdown', 'turnover')})
+            sub = sub_universe(metrics)
+            if sub:
+                item['subMargin'] = sub['subMargin']
             if job['state'] == 'duplicate':
                 item['source'] = 'archived'
             else:
@@ -230,6 +241,9 @@ def brief(entry):
                             k: round(metrics[k] - old[k], 7)
                             for k in ('sharpe', 'returns', 'drawdown', 'turnover')
                             if metrics.get(k) is not None and old.get(k) is not None}
+                        prior = sub_universe(old)
+                        if sub and prior:
+                            item['changeVsParent'].update({k: round(sub[k] - prior[k], 7) for k in sub})
             item['checks'] = [c for c in metrics.get('checks', [])
                               if c.get('result') in ('FAIL', 'WARNING')
                               or c.get('name') == 'LOW_SUB_UNIVERSE_SHARPE']

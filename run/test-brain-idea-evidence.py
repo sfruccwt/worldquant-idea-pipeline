@@ -219,6 +219,27 @@ def warned(code):
 
 
 class FeedbackTests(unittest.TestCase):
+    def test_sub_universe_moves_with_its_limit(self):
+        a, b, c = version('a', .15), version('b', .17, 'a'), version('c', .11, 'b')
+        for job, value, limit, decision in [(a, 1.05, 1.11, 'FAIL'), (b, 1.07, 1.17, 'FAIL'),
+                                             (c, .94, .93, 'PASS')]:
+            job['detail']['is']['checks'] = [dict(name='LOW_SUB_UNIVERSE_SHARPE',
+                                                   value=value, limit=limit, result=decision)]
+        missing = version('d', .12, 'a')
+        with TemporaryDirectory() as tmp:
+            p = Path(tmp) / 'results-state.json'
+            p.write_text(json.dumps([a, b, c, missing]), encoding='utf-8')
+            first, longer, mixed, last = brief(read_feedback(p, 'idea'))['versions']
+        self.assertEqual((first['subMargin'], longer['subMargin'], mixed['subMargin']), (-.06, -.10, .01))
+        self.assertEqual(longer['changeVsParent']['subSharpe'], .02)
+        self.assertEqual(longer['changeVsParent']['subLimit'], .06)
+        self.assertEqual(longer['changeVsParent']['subMargin'], -.04)
+        self.assertEqual(mixed['changeVsParent']['subSharpe'], -.13)
+        self.assertEqual(mixed['changeVsParent']['subMargin'], .11)
+        self.assertEqual(mixed['checks'][0]['result'], 'PASS')
+        self.assertNotIn('subMargin', last)
+        self.assertNotIn('subMargin', last['changeVsParent'])
+
     def test_archive_prediction_checks_and_parent_change(self):
         a = version('a', .16)
         archive = dict(id='origin', family='idea', state='duplicate', duplicateOf='A', returnedDetail=a['detail'])
