@@ -311,17 +311,125 @@ def compare_basket(jobs, targets, controls, folders):
     }
 
 
+def book_weights(y, x):
+    """Fit fluctuations with a fully allocated nonnegative mixture of existing books."""
+    from scipy.optimize import minimize
+
+    a = (x - x.mean()).to_numpy()
+    b = (y - y.mean()).to_numpy()
+    scale = b @ b
+    h = (a.T @ a) / scale
+    g = (a.T @ b) / scale
+    start = np.zeros(len(g))
+    start[np.argmin(h.diagonal() - 2 * g)] = 1.
+    result = minimize(lambda w: w @ (h @ w - 2 * g), start,
+                      jac=lambda w: 2 * (h @ w - g), method='SLSQP',
+                      bounds=[(0., 1.)] * len(g),
+                      constraints=[{'type': 'eq', 'fun': lambda w: w.sum() - 1.,
+                                    'jac': lambda w: np.ones(len(w))}],
+                      options={'maxiter': 300, 'ftol': 1.e-10})
+    if not result.success:
+        raise ValueError(f'Book allocation: {result.message}')
+    return pd.Series(result.x, index=x.columns)
+
+
+def prior_book(target, controls):
+    """Rebalance each year using only earlier observations. Preserve the realized mean gap."""
+    years, pieces = {}, []
+    for year, now in controls.groupby(controls.index.year):
+        past = controls.loc[controls.index.year < year]
+        y = target.loc[past.index]
+        if len(y) < 2 or y.std() == 0:
+            continue
+        weights = book_weights(y, past)
+        replica = now @ weights
+        pieces.append(replica)
+        delta = target.loc[now.index] - replica
+        years[str(year)] = {'trainDays': len(y), 'days': len(now),
+                            'weights': weights[weights > 1.e-8].sort_values(ascending=False).to_dict(),
+                            'remaining': mean_spread(delta, 60)}
+    if not pieces:
+        return {'years': {}, 'reason': '没有更早年份的可用波动记录。'}
+    proxy = pd.concat(pieces)
+    outcome = target.loc[proxy.index]
+    delta = outcome - proxy
+    report = {'years': years, 'days': len(proxy), 'targetMeanBp': float(outcome.mean()),
+              'fittedMeanBp': float(proxy.mean()), 'remaining': mean_spread(delta, 60)}
+    if len(delta) > 1:
+        report.update(targetSdBp=float(outcome.std()), fittedSdBp=float(proxy.std()),
+                      remainingSdBp=float(delta.std()))
+        if outcome.var() > 0:
+            report['varianceReduction'] = float(1 - delta.var() / outcome.var())
+            if proxy.var() > 0:
+                report['correlation'] = float(proxy.corr(outcome))
+    return report
+
+
+def compare_inventory(jobs, targets, reference, output, folders):
+    """Freeze the roster recorded in an actual admission, not today's inventory."""
+    index = {j['id']: j for j in jobs}
+    source = index.get(reference, {})
+    pairs = (source.get('admission') or {}).get('pairs')
+    if not pairs or not targets:
+        raise ValueError('Provide targets and a version with recorded admission pairs')
+    roster = {p['against']: p['group'] for p in pairs}
+    ids = {}
+    details = {}
+    for name in targets:
+        detail = actual(index.get(name, {}))
+        if not detail:
+            raise ValueError(f'{name}: expected a completed simulation')
+        alpha = detail['id']
+        if alpha in roster or alpha in details:
+            raise ValueError(f'{name}: target already counted in comparison: {alpha}')
+        ids[name] = alpha
+        details[alpha] = detail
+    bank = output / 'alpha-submit-ready-40-20261121'
+    submitted = json.loads((bank / 'submitted-current.json').read_text(encoding='utf-8-sig'))
+    reserve = json.loads((bank / 'representatives.json').read_text(encoding='utf-8-sig'))
+    for d in [*submitted['body']['results'], *(r['detail'] for r in reserve)]:
+        if d['id'] in roster:
+            details[d['id']] = d
+    paths = {p.stem: p for p in output.glob('*/daily-pnl/*.json')}
+    paths.update({p.name.removesuffix('-daily-pnl.json'): p for p in output.glob('*/*-daily-pnl.json')})
+    for folder in [bank / 'daily-pnl', *reversed(folders)]:
+        paths.update({p.stem: p for p in folder.glob('*.json')})
+    missing = sorted((set(ids.values()) | set(roster)) - (details.keys() & paths.keys()))
+    if missing:
+        raise ValueError('Missing reference details or daily PnL: ' + ', '.join(missing))
+    curves = {}
+    for alpha, detail in details.items():
+        amounts = daily_bp(paths[alpha], alpha, detail['is']['bookSize'])
+        s = detail['settings']
+        curves[alpha] = amounts.loc[s.get('startDate'):s.get('endDate')]
+    common = pd.concat(curves, axis=1, join='inner').sort_index()
+    if len(common) < 2:
+        raise ValueError('Need at least two common days across the inventory')
+    y = common[list(ids.values())].mean(axis=1)
+    x = common[list(roster)]
+    return {'targets': ids, 'referenceOf': reference, 'roster': roster,
+            'excludedDaysByAlpha': {k: len(v) - len(common) for k, v in curves.items()},
+            'equalBook': paired(x.mean(axis=1), y), 'priorBook': prior_book(y, x),
+            'scope': '按指定准入记录冻结名单。非负权重合计为一，逐年只拟合往年波动。'
+                     '比较以既有策略和名义账本为单位，仍受历史选版、底层仓位抵消和成本影响。'}
+
+
 def main():
     import argparse
     parser = argparse.ArgumentParser(description='Trace admitted versions or compare measured portfolios offline')
     parser.add_argument('--state', type=Path, required=True)
     parser.add_argument('--targets', nargs='+', metavar='VERSION')
-    parser.add_argument('--controls', nargs='+', metavar='VERSION')
+    reference = parser.add_mutually_exclusive_group()
+    reference.add_argument('--controls', nargs='+', metavar='VERSION')
+    reference.add_argument('--reference-of', metavar='VERSION', help='Use the admission roster recorded for this version')
     parser.add_argument('--pnl-dir', type=Path, action='append', default=[])
     args = parser.parse_args()
     try:
         folders = [args.state.parent / 'daily-pnl', *args.pnl_dir]
-        if args.targets or args.controls:
+        if args.reference_of:
+            jobs = json.loads(args.state.read_text(encoding='utf-8-sig'))
+            report = compare_inventory(jobs, args.targets, args.reference_of, args.state.resolve().parents[1], folders)
+        elif args.targets or args.controls:
             jobs = json.loads(args.state.read_text(encoding='utf-8-sig'))
             report = compare_basket(jobs, args.targets, args.controls, folders)
         else:

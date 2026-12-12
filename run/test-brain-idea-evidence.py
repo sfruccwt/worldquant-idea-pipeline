@@ -9,7 +9,7 @@ import pandas as pd
 
 from brain_formula_preflight import operator_count
 from brain_idea_evidence import (compare_basket, compare_jobs, daily_bp, mean_spread, origins,
-                                 paired, prior_exposure)
+                                 paired, prior_exposure, prior_book, compare_inventory)
 from brain_idea_feedback import brief, feedback_entry, missing_guard_hint, read_feedback, recurring_guards
 from brain_simulation_usage import in_flight_time
 
@@ -30,6 +30,47 @@ def receipt(folder, name, amounts):
 
 
 class CrossIdeaTests(unittest.TestCase):
+    def test_past_mix_matches_fluctuations_without_choosing_high_mean(self):
+        dates = pd.date_range('2020-12-28', periods=7)
+        x = pd.DataFrame({'a': [1., 0., -1., 2., 4., 6., 8.],
+                          'b': [10., 9., 11., 12., 14., 16., 18.]}, index=dates)
+        y = .75 * x.a + .25 * x.b + 4
+        y.iloc[-1] += 12
+        report = prior_book(y, x)
+        self.assertEqual(report['days'], 3)
+        self.assertAlmostEqual(report['years']['2021']['weights']['a'], .75, places=5)
+        self.assertAlmostEqual(report['remaining']['meanBp'], 8., places=5)
+        limited = prior_book(2*x.a - x.b, x)
+        self.assertAlmostEqual(limited['years']['2021']['weights']['a'], 1.)
+        self.assertEqual(prior_book(y.iloc[:4], x.iloc[:4])['years'], {})
+
+    def test_admission_freezes_roster_including_earlier_receipt_names(self):
+        with TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            bank = output / 'alpha-submit-ready-40-20261121'
+            folder = bank / 'daily-pnl'
+            folder.mkdir(parents=True)
+            prior, benefit, outside, goal = [version(s, .1) for s in ('p', 'b', 'x', 'y')]
+            listed = {'body': {'results': [prior['detail']]}}
+            (bank / 'submitted-current.json').write_text(json.dumps(listed), encoding='utf8')
+            (bank / 'representatives.json').write_text(json.dumps([benefit, outside]), encoding='utf8')
+            goal['admission'] = {'pairs': [{'against': 'P', 'group': 'submitted'},
+                                            {'against': 'B', 'group': 'reserve'}]}
+            jobs = [goal, prior]
+            receipt(folder, 'P', [1, 2, 4]).rename(bank / 'P-daily-pnl.json')
+            receipt(folder, 'Y', [2, 3, 4])
+            with self.assertRaisesRegex(ValueError, 'daily PnL: B'):
+                compare_inventory(jobs, ['y'], 'y', output, [])
+            receipt(folder, 'B', [2, 2, 1])
+            report = compare_inventory(jobs, ['y'], 'y', output, [])
+            self.assertEqual(report['roster'], {'P': 'submitted', 'B': 'reserve'})
+            self.assertEqual(report['equalBook']['days'], 3)
+            self.assertAlmostEqual(report['equalBook']['base']['meanBp'], 1.)
+            with self.assertRaisesRegex(ValueError, 'already counted'):
+                compare_inventory(jobs, ['p'], 'y', output, [])
+            with self.assertRaisesRegex(ValueError, 'recorded admission'):
+                compare_inventory(jobs, ['y'], 'p', output, [])
+
     def test_same_returns_preserve_distinct_checks_and_reject_a_shorter_calendar(self):
         with TemporaryDirectory() as tmp:
             folder = Path(tmp)
