@@ -11,7 +11,8 @@ from brain_formula_preflight import operator_count
 from brain_idea_evidence import (compare_basket, compare_jobs, daily_bp, mean_spread, origins,
                                  paired, prior_exposure, prior_book, compare_inventory, concurrent_conflicts,
                                  swap_effect)
-from brain_idea_feedback import brief, feedback_entry, missing_guard_hint, read_feedback, recurring_guards
+from brain_idea_feedback import (brief, feedback_entry, missing_guard_hint, read_feedback,
+                                 recurring_guards, sign_comparisons)
 from brain_simulation_usage import in_flight_time
 
 
@@ -385,6 +386,38 @@ def warned(code):
 
 
 class FeedbackTests(unittest.TestCase):
+    LEGS = ('j=ts_delay(close,1); o=group_neutralize(open/j,industry); '
+            'l=group_neutralize((close-open)/j,industry); v=group_neutralize(returns,industry); '
+            'if_else(is_nan(v*o*l*z),NaN,if_else(max(z*v, z*l)<0,z,0))')
+
+    def test_preview_mixed_sign_keeps_returns_and_the_missing_mask(self):
+        for legs, split in [('z*v, z*l', 'and(z*v<0,z*l<0)'),
+                            ('z*v,z*o,z*l', 'and(and(z*v<0,z*o<0),z*l<0)')]:
+            code = self.LEGS.replace('z*v, z*l', legs)
+            draft = {'id': 'draft', 'formula': code}
+            edit, = sign_comparisons([draft])
+            self.assertEqual(edit['proposedFormula'], code.replace(f'max({legs})<0', split))
+            self.assertEqual(edit['operatorsAfter'], operator_count(edit['proposedFormula']))
+            self.assertEqual(draft['formula'], code)
+
+    def test_preview_reuses_a_product_only_to_fit_the_limit(self):
+        code = self.LEGS + '+1' * (64 - operator_count(self.LEGS))
+        edit, = sign_comparisons([{'id': 'draft', 'formula': code}])
+        self.assertEqual(edit['operatorsIfSplit'], 65)
+        self.assertTrue(edit['withinLimit'])
+        self.assertEqual(operator_count(edit['proposedFormula']), 64)
+        self.assertIn('move_product=z*v;', edit['proposedFormula'])
+        self.assertIn('is_nan(move_product*o*l)', edit['proposedFormula'])
+        self.assertIn('and(move_product<0,z*l<0)', edit['proposedFormula'])
+        over, = sign_comparisons([{'id': 'more', 'formula': code + '+1'}])
+        self.assertFalse(over['withinLimit'])
+
+    def test_preview_skips_price_sum_unguarded_or_nonzero_comparisons(self):
+        codes = [self.LEGS.replace('group_neutralize(returns,industry)', 'o+l'),
+                 self.LEGS.replace('z*v, z*l', 'z*o,z*l'), self.LEGS.replace('v*o*l*z', 'v*o*z'),
+                 self.LEGS.replace('<0', '<0.1'), self.LEGS.replace('<0', '<0+z')]
+        self.assertFalse(sign_comparisons([{'id': str(i), 'formula': c} for i, c in enumerate(codes)]))
+
     def test_history_requirement_and_recurrence_have_separate_windows(self):
         a, b = version('a', .10), version('b', .14, 'a')
         for j, days, count in [(a, 20, 100), (b, 5, 130)]:

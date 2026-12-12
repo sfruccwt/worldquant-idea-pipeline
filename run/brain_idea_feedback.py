@@ -221,6 +221,59 @@ def recurring_guards(versions, proposals):
     return suggestions
 
 
+def sign_comparisons(proposals):
+    """Preview mixed return and price legs in a guarded max(...) < 0 test."""
+    from brain_formula_preflight import LIMIT, operator_count
+    suggestions = []
+    for row in proposals:
+        code = row.get('formula') or ''
+        head, _, tail = code.rpartition(';')
+        definitions = {name.strip(): re.sub(r'\s+', '', rhs)
+                       for line in head.split(';') for name, sep, rhs in [line.partition('=')] if sep}
+        daily = {k for k, expr in definitions.items() if expr == 'group_neutralize(returns,industry)'}
+        lag = {k for k, expr in definitions.items() if expr == 'ts_delay(close,1)'}
+        prices = {k for k, expr in definitions.items() for base in lag
+                  if expr in (f'group_neutralize(open/{base},industry)',
+                              f'group_neutralize((close-open)/{base},industry)')}
+        if not daily or not prices:
+            continue
+        guard = re.search(r'\bif_else\s*\(\s*(?:or\s*\(\s*)?is_nan\s*\(\s*(\w+(?:\s*\*\s*\w+)+)\s*\)', tail)
+        if not guard:
+            continue
+        factors = re.split(r'\s*\*\s*', guard[1])
+        product = r'\w+\s*\*\s*\w+'
+        comparison = rf'\bmax\s*\(\s*({product}(?:\s*,\s*{product})+)\s*\)\s*<\s*0(?=\s*[,)]|$)'
+        for test in re.finditer(comparison, tail):
+            pairs = re.findall(r'(\w+)\s*\*\s*(\w+)', test[1])
+            names = {b for _, b in pairs}
+            common = pairs[0][0]
+            if (common in names or any(a != common for a, _ in pairs)
+                    or not (names & daily and names & prices) or not names <= daily | prices
+                    or not (names | {common}) <= set(factors) or guard.end() >= test.start()):
+                continue
+            parts = [f'{a}*{b}<0' for a, b in pairs]
+            split = parts[0]
+            for part in parts[1:]:
+                split = f'and({split},{part})'
+            revised = tail[:test.start()] + split + tail[test.end():]
+            candidate = head + ';' + revised
+            direct = operator_count(candidate)
+            if direct > LIMIT and not re.search(r'\bmove_product\b', code):
+                # Compute one product once for both its sign and the missing-value test.
+                a, b = pairs[0]
+                terms = factors.copy()
+                terms[terms.index(b)] = 'move_product'
+                terms.remove(a)
+                revised = revised[:guard.start(1)] + '*'.join(terms) + revised[guard.end(1):]
+                revised = revised.replace(split, split.replace(parts[0], 'move_product<0', 1), 1)
+                candidate = f'{head}; move_product={a}*{b};' + revised
+            count = operator_count(candidate)
+            suggestions.append(dict(id=row['id'], before=test[0], split=split,
+                                    operatorsIfSplit=direct, operatorsAfter=count, withinLimit=count <= LIMIT,
+                                    proposedFormula=candidate))
+    return suggestions
+
+
 def sub_universe(metrics):
     check = next((c for c in metrics.get('checks', []) if c.get('name') == 'LOW_SUB_UNIVERSE_SHARPE'), None)
     if check and check.get('value') is not None and check.get('limit') is not None:
@@ -361,7 +414,7 @@ def main():
     parser.add_argument('--state', type=Path, help='Local results-state.json')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--brief', action='store_true', help='Show metrics, checks and conflicts only')
-    mode.add_argument('--preview', type=Path, help='Check a draft batch against earlier unit warnings')
+    mode.add_argument('--preview', type=Path, help='Check a draft for unit conflicts and repeated warnings')
     mode.add_argument('--compare', nargs=2, metavar=('BASE', 'NEW'), help='Compare measured version IDs')
     parser.add_argument('--pnl-dir', type=Path, action='append', default=[],
                         help='Directory of local daily-pnl receipts named by Alpha ID')
@@ -373,7 +426,8 @@ def main():
             if not proposals or any(row['family'] != args.family for row in proposals):
                 raise ValueError('Provide a nonempty draft batch for this family only')
             jobs = json.loads(state.read_text(encoding='utf-8-sig'))
-            feedback = {'family': args.family, 'priorGuardWarnings': recurring_guards(jobs, proposals)}
+            feedback = {'family': args.family, 'priorGuardWarnings': recurring_guards(jobs, proposals),
+                        'signComparisonHints': sign_comparisons(proposals)}
         else:
             feedback = read_feedback(state, args.family)
         if args.brief:
