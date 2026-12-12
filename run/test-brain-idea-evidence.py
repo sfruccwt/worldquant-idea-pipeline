@@ -281,6 +281,33 @@ class PortfolioTests(unittest.TestCase):
             b['detail']['settings'] = dict(a['detail']['settings'], universe='TOP500')
             self.assertNotIn('daily', compare_jobs(a, b, [p]))
 
+    def test_concentration_day_stays_with_its_own_receipt(self):
+        a, b = version('a', .1), version('b', .2)
+        bad = dict(name='CONCENTRATED_WEIGHT', result='FAIL', date='2023-01-04',
+                   value=.124, limit=.10)
+        a['detail']['is']['checks'] = [bad]
+        b['detail']['is']['checks'] = [dict(bad, result='PASS')]
+        with TemporaryDirectory() as folder:
+            p = Path(folder)
+            receipt(p, 'A', [1] * 26)
+            receipt(p, 'B', [1] * 3 + [5, 9, -1] + [1] * 18 + [3, 1])
+            result = compare_jobs(a, b, [p])
+            event, = result['daily']['concentrationDays']
+            self.assertEqual(event['failed'], ['base'])
+            self.assertEqual((event['onDateBp'], event['afterSumBp']), (2., 3.))
+            self.assertEqual((event['days'], event['sumBp']), (24, 5.))
+            self.assertEqual((event['outsideDays'], event['outsideMeanBp']), (2, .5))
+            b['detail']['is']['checks'] = [dict(bad, value=.118)]
+            event, = compare_jobs(a, b, [p])['daily']['concentrationDays']
+            self.assertEqual(event['failed'], ['base', 'new'])
+            bad['date'] = '2024-01-02'
+            b['detail']['is']['checks'] = [dict(name='CONCENTRATED_WEIGHT', result='FAIL')]
+            result = compare_jobs(a, b, [p])
+            event, = result['daily']['concentrationDays']
+            self.assertEqual(event, dict(failed=['base'], date='2024-01-02', observed=False))
+            self.assertEqual(result['new']['concentration']['result'], 'FAIL')
+            self.assertNotIn('date', result['new']['concentration'])
+
     def test_identical_risk_and_flat_curve(self):
         x = pd.Series([1., -1., 3.], index=pd.date_range('2023-01-01', periods=3))
         self.assertEqual(paired(x, x+1)['sharpeChange252']['volatility'], 0.)

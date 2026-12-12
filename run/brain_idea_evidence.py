@@ -174,6 +174,33 @@ def conflict_changes(base, changed, x, y):
     return reports
 
 
+def concentration_days(base, changed, x, y):
+    """Measure differences around platform-reported concentration dates on the shared calendar."""
+    dates = {}
+    for name, detail in [('base', base), ('new', changed)]:
+        for check in detail['is'].get('checks', []):
+            if check.get('name') == 'CONCENTRATED_WEIGHT' and check.get('result') == 'FAIL' and check.get('date'):
+                dates.setdefault(check['date'], []).append(name)
+    gap = (y - x).dropna().sort_index()
+    observations = []
+    for day, versions in sorted(dates.items()):
+        ts = pd.Timestamp(day)
+        entry = {'date': day, 'failed': versions, 'observed': ts in gap.index}
+        if entry['observed']:
+            i = gap.index.get_loc(ts)
+            before = max(0, i - 20)
+            window = gap.iloc[before:i + 21]
+            outside = gap.drop(window.index)
+            after = gap.iloc[i+1:i+3]
+            entry.update(onDateBp=float(gap.loc[ts]), afterDates=[str(t.date()) for t in after.index],
+                         afterSumBp=float(after.sum()) if len(after) else None,
+                         start=str(window.index[0].date()), end=str(window.index[-1].date()),
+                         days=len(window), sumBp=float(window.sum()), outsideDays=len(outside),
+                         outsideMeanBp=float(outside.mean()) if len(outside) else None)
+        observations.append(entry)
+    return observations
+
+
 def compare_jobs(base, changed, folders):
     """Keep the proposal and observed results separate. No network fallback."""
     a, b = actual(base), actual(changed)
@@ -193,6 +220,10 @@ def compare_jobs(base, changed, folders):
                         for item in ('sharpe', 'returns', 'turnover', 'drawdown', 'bookSize',
                                      'longCount', 'shortCount')},
         }
+        limit = next((c for c in detail['is'].get('checks', [])
+                      if c.get('name') == 'CONCENTRATED_WEIGHT'), None)
+        if limit:
+            result[key]['concentration'] = limit
     result['isRegisteredParent'] = changed.get('parent') == base['id']
     settings = [v.get('settings') or {} for v in (a, b)]
     result['settingChanges'] = {k: [r.get(k) for r in settings] for k in sorted(set().union(*settings))
@@ -221,6 +252,9 @@ def compare_jobs(base, changed, folders):
         curves.append(curve)
     if len(curves) == 2:
         result['daily'] = paired(*curves)
+        events = concentration_days(a, b, *curves)
+        if events:
+            result['daily']['concentrationDays'] = events
         conflicts = conflict_changes(base, changed, *curves)
         if conflicts:
             result['priorConflicts'] = conflicts
