@@ -202,6 +202,34 @@ def both_correlations(response):
     return all((response.get('verdicts') or {}).get(key) in ('PASS', 'FAIL') for key in (SC, PC))
 
 
+def empty_rechecks(jobs):
+    """Measure the immediate follow-up to a confirmed empty response with a positive Retry-After."""
+    groups = defaultdict(Counter)
+    for job in jobs:
+        history = check_history(job)
+        for prior, current in zip(history, history[1:]):
+            raw = prior.get('response') or {}
+            if (raw.get('status') != 200 or raw.get('body') != '' or prior.get('verdicts')
+                    or not prior.get('at') or not current.get('at') or current.get('elapsedSeconds') is None):
+                continue
+            retry = (raw.get('headers') or {}).get('retry-after')
+            if not retry or float(retry) <= 0:
+                continue
+            wait = seconds(prior['at'], current['at']) - current['elapsedSeconds']
+            group = groups['under15' if wait < 900 else '15to30' if wait < 1800 else '30plus']
+            group['requests'] += 1
+            status = current.get('status')
+            if status != 200:
+                group['throttled' if status == 429 else 'unavailable'] += 1
+                continue
+            verdicts = current.get('verdicts') or {}
+            if not all(verdicts.get(k) for k in (SC, PC)):
+                group['missingFields'] += 1
+                continue
+            group['bothJudged' if both_correlations(current) else 'unresolved'] += 1
+    return {key: dict(counts) for key, counts in groups.items()}
+
+
 def check_throttles(jobs):
     """Distinguish the next HTTP success from a return of conclusive SC and PC results."""
     events = [(job['id'], i, h) for job in jobs for i,h in enumerate(check_history(job), 1)
@@ -422,6 +450,7 @@ def check_report(jobs, until):
                            untilDue=distribution(-x for x in elapsed if x < 0))
     return dict(requests=sum(r['attempts'] for r in rows), versions=sum(r['attempts']>0 for r in rows),
                 throttled=check_throttles(jobs), windows=check_windows(jobs, until),
+                emptyRechecks=empty_rechecks(jobs),
                 flow=[check_flow(jobs, until, m) for m in (15,30,60)],
                 contention=check_contention(jobs, until),
                 pendingOnlyWarnings=blocked,

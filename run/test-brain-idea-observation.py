@@ -7,7 +7,8 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase, main
 
 from brain_consultant import WINDOW, MANDATORY
-from brain_idea_observation import SC, PC, snapshot, check_report, check_flow, observe, stages, dispatch_report, curve_arrivals
+from brain_idea_observation import (SC, PC, snapshot, check_report, check_flow, observe, stages,
+                                    dispatch_report, curve_arrivals, empty_rechecks)
 from brain_reserve_categories import CURRENT_IDEA_FILE
 
 
@@ -38,6 +39,33 @@ def report(jobs, *, baseline=(), current=(), submitted=(), slots=None):
 
 
 class Observation(TestCase):
+    def test_time_after_empty_measures_request_start_and_terminal_pair(self):
+        def pair(at, verdicts, status=200):
+            return dict(checkHistory=[
+                dict(status=200, at=START, verdicts={},
+                     response=dict(status=200, body='', headers={'retry-after':'1.0'})),
+                dict(status=status, at=at, elapsedSeconds=1.5, verdicts=verdicts)])
+        checks = empty_rechecks([
+            pair('2026-12-18T02:15:01.499Z', {}),
+            pair('2026-12-18T02:15:01.500Z', {SC:'PASS',PC:'ERROR'}),
+            pair('2026-12-18T02:30:01.499Z', {SC:'PASS',PC:'FAIL'}),
+            pair('2026-12-18T02:30:01.500Z', {}, 429),
+            pair('2026-12-18T02:31:01.500Z', {}, None)])
+        self.assertEqual(checks, {
+            'under15':dict(requests=1, missingFields=1),
+            '15to30':dict(requests=2, unresolved=1, bothJudged=1),
+            '30plus':dict(requests=2, throttled=1, unavailable=1)})
+
+    def test_only_immediate_confirmed_empty_return_is_counted(self):
+        late = dict(status=200, at='2026-12-18T02:20:00Z', elapsedSeconds=1, verdicts={SC:'PASS',PC:'PASS'})
+        limited = dict(status=429, at='2026-12-18T02:16:00Z', elapsedSeconds=1, verdicts={})
+        prior = dict(status=200, at=START, verdicts={})
+        jobs = [dict(checkHistory=[prior, late])]
+        for body,retry in [(None, '1.0'), ('',None), ('','0'), ({},'1.0'), ('','1.0')]:
+            raw = dict(status=200, headers={'retry-after':retry}, body=body)
+            jobs.append(dict(checkHistory=[dict(prior,response=raw), limited, late]))
+        self.assertEqual(empty_rechecks(jobs), {'15to30':dict(requests=1, throttled=1)})
+
     def test_unstarted(self):
         summary = report([])
         self.assertIsNone(summary['admittedPer100'])
