@@ -912,13 +912,32 @@ def compare_inventory(jobs, targets, reference, output, folders, field_prefixes=
     return report
 
 
+def centered_pairs(series, panel):
+    """Center separately on the dates observed for both the candidate and each reference."""
+    y = panel.to_numpy(dtype=float)
+    x = series.reindex(panel.index).to_numpy(dtype=float)[:, None]
+    valid = np.isfinite(y) & np.isfinite(x)
+    counts = valid.sum(axis=0).clip(min=1)
+
+    def centered(values):
+        means = np.where(valid,values,0.).sum(axis=0) / counts
+        return np.where(valid,values-means,0.)
+
+    return centered(x), centered(y), valid
+
+
+def reference_correlations(series, panel):
+    """Pearson correlations on the recorded pair-specific windows."""
+    x,y,_ = centered_pairs(series,panel)
+    scale = np.sqrt((x*x).sum(axis=0) * (y*y).sum(axis=0))
+    with np.errstate(divide='ignore',invalid='ignore'):
+        values = (x*y).sum(axis=0) / scale
+    return pd.Series(values.clip(-1,1), index=panel.columns)
+
+
 def removal_correlations(series, panel, periods):
     """Recenter the retained sample using sums for each omitted period."""
-    y = panel.to_numpy(dtype=float)
-    x = series.to_numpy(dtype=float)[:, None]
-    valid = np.isfinite(y)
-    y = np.where(valid, y - np.nanmean(y, axis=0), 0.)
-    x = np.where(valid, x - (valid * x).sum(axis=0) / valid.sum(axis=0), 0.)
+    x,y,valid = centered_pairs(series,panel)
 
     def totals(a):
         if periods is None:
@@ -947,7 +966,7 @@ def admission_sensitivity(job, curves):
     by_id = {p['against']: p for p in pairs}
     references = {k: curves[k].loc[p['start']:p['end']] for k, p in by_id.items()}
     panel = pd.concat(references, axis=1, sort=False).reindex(pnl.index)
-    measured = panel.corrwith(pnl)
+    measured = reference_correlations(pnl,panel)
     eligible = []
     for k, p in by_id.items():
         if (panel[k].count() != p['days'] or not np.isclose(measured[k], p['r'], rtol=0, atol=1e-8)):

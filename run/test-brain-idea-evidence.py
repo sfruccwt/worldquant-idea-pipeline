@@ -11,7 +11,7 @@ import pandas as pd
 
 from brain_formula_preflight import operator_count
 from brain_idea_evidence import (compare_basket, compare_jobs, daily_bp, mean_spread, origins,
-                                 pending_coexistence, simultaneous_bound,
+                                 pending_coexistence, simultaneous_bound, reference_correlations,
                                  paired, prior_exposure, prior_book, compare_inventory, concurrent_conflicts,
                                  field_usage, split_by_fields, swap_effect, admission_sensitivity,
                                  opposing_weights, decompose_change, admission_basis,
@@ -41,6 +41,18 @@ class PendingCoexistenceTests(unittest.TestCase):
         self.assertEqual(simultaneous_bound([],[]),[])
         self.assertEqual(simultaneous_bound(list('abcd'),[('a','b'),('a','d')]),list('bcd'))
         self.assertEqual(simultaneous_bound(list('abc'),[('a','b'),('b','c'),('a','c')]),['a'])
+
+    def test_pair_specific_windows_align_by_date_and_keep_missing_references_unknown(self):
+        days = pd.bdate_range('2019-01-01',periods=1200)
+        raw = pd.Series(np.sin(np.arange(len(days))),index=days)
+        target = raw.drop(days[50:95]).iloc[::-1]
+        panel = pd.DataFrame(dict(a=raw.shift(1),b=raw.loc[days[350]:]*-3,
+                                  c=raw.rolling(3).mean(),flat=0.,missing=np.nan)).iloc[:-10]
+        expected = panel.iloc[:,:3].corrwith(target)
+        actual = reference_correlations(target,panel)
+        self.assertEqual(actual.index.tolist(),panel.columns.tolist())
+        np.testing.assert_allclose(actual.iloc[:3],expected,atol=1e-12)
+        self.assertTrue(actual.iloc[3:].isna().all())
 
     @patch('brain_idea_evidence.observed_curve')
     def test_two_windows_and_one_order_for_the_sharpe_exception(self,read):
