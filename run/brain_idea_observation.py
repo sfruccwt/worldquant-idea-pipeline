@@ -61,15 +61,19 @@ def check_observation(job, until):
     if not history and status not in ('pending', 'deferred'):
         return None
     completed = job.get('completedAt')
-    first = history[0].get('at') if history else None
-    last = history[-1].get('at') if history else None
+    responses = [r for r in history if r.get('status') is not None]
+    missing = [r for r in history if r.get('status') is None]
+    first = responses[0].get('at') if responses else None
+    last = responses[-1].get('at') if responses else None
     ended = status in ('admitted', 'rejected') and bool(final)
     result = dict(version=job['id'], state=status, attempts=len(history),
-                  httpSeconds=[r.get('elapsedSeconds') for r in history],
-                  httpStatus=[r.get('status') for r in history],
+                  httpSeconds=[r.get('elapsedSeconds') for r in responses],
+                  httpStatus=[r.get('status') for r in responses],
+                  transportErrors=[r.get('transportError','unknown') for r in missing],
+                  unavailableSeconds=[r.get('elapsedSeconds') for r in missing],
                   firstAt=first, lastAt=last,
                   verdicts=[{k: (r.get('verdicts') or {}).get(k, 'MISSING') for k in (SC, PC)}
-                            for r in history])
+                            for r in responses])
     if completed:
         if first:
             result['toFirstReceipt'] = seconds(completed, first)
@@ -86,7 +90,9 @@ def check_report(jobs, until):
     latest = [row['verdicts'][-1] for row in rows if row['verdicts']]
     def summary(records):
         return {k: dict(Counter(v[k] for v in records)) for k in (SC, PC)}
-    return dict(requests=len(attempts), versions=len(latest),
+    return dict(requests=sum(r['attempts'] for r in rows), versions=sum(r['attempts']>0 for r in rows),
+                received=len(attempts),transportErrors=dict(Counter(k for r in rows for k in r['transportErrors'])),
+                unavailableSeconds=distribution(s for r in rows for s in r['unavailableSeconds']),
                 responses=summary(attempts), lastByVersion=summary(latest),
                 errorResponses=sum('ERROR' in v.values() for v in attempts),
                 status=dict(Counter(str(code) for item in rows for code in item['httpStatus'])),

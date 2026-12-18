@@ -446,6 +446,47 @@ class AutomaticAdmissionTests(unittest.TestCase):
             self.assertTrue(campaign.evaluate_admission(row, None))
             self.assertEqual(row['admission']['status'], 'admitted')
 
+    def test_restart_honors_check_delay_across_versions(self):
+        row = self.measured('slow')
+        receipt = {'status': 429, 'headers': {'retry-after': '1200'}}
+        pending = {'status': 'pending', 'coexistenceChecked': True, 'fullCheck': receipt}
+        row['checkAttempts'] = 3
+        with (patch.object(campaign.time, 'time', return_value=1000),
+              patch.object(campaign.research, 'now', return_value='1970-01-01T00:16:40Z'),
+              patch.object(campaign.reserve, 'admit', return_value=pending)):
+            campaign.evaluate_admission(row, None)
+        self.assertEqual(row['admission']['status'], 'deferred')
+        self.assertEqual(row['checkDue'], 2200)
+        other = {'checkHistory': [{'at': '1970-01-01T00:20:00Z', 'status': 200}]}
+        self.assertEqual(campaign.resume_check_time([row, other]), 2200)
+        row['checkHistory'][-1].pop('retryAfter')
+        self.assertEqual(campaign.resume_check_time([row, other]), 2200)
+        receipt['headers'].clear()
+        self.assertEqual(campaign.resume_check_time([row, other]), 1230)
+        self.assertEqual(campaign.resume_check_time([{'checkDue': 5000}]), 0)
+
+    def test_unavailable_check_remains_pending_with_a_timed_attempt(self):
+        for error, category in [('Browser response unavailable for /check', 'responseTimeout'),
+                                ('Failed to fetch', 'fetchFailed')]:
+            row = self.measured('slow')
+            def admit(candidate, get, *args, **kwargs):
+                return {'status': 'pending', 'coexistenceChecked': True,
+                        'fullCheck': get('/alphas/slow/check')}
+            with (patch.object(campaign.research, 'api', side_effect=RuntimeError(error)) as api,
+                  patch.object(campaign.time, 'monotonic', side_effect=[5,145]),
+                  patch.object(campaign.reserve, 'admit', side_effect=admit)):
+                campaign.evaluate_admission(row, campaign.timed_check)
+            api.assert_called_once_with('/alphas/slow/check')
+            self.assertTrue(campaign.admission_pending(row))
+            attempt = row['checkHistory'][-1]
+            self.assertEqual(attempt['elapsedSeconds'], 140)
+            self.assertEqual(attempt['transportError'], category)
+            self.assertIsNone(attempt['status'])
+            self.assertNotIn(error, str(row))
+        with (patch.object(campaign.research, 'api', side_effect=RuntimeError('Protocol mismatch')),
+              self.assertRaisesRegex(RuntimeError, 'Protocol mismatch')):
+            campaign.timed_check('/alphas/slow/check')
+
     def test_pending_and_duplicate_do_not_create_enhancement_todos(self):
         pending = self.measured('pending')
         duplicate = self.measured('duplicate')

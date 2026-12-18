@@ -306,7 +306,7 @@ class OpeningTests(unittest.TestCase):
 
 
     def test_login_loss_holds_queue_until_same_account_is_back(self):
-        for source in ('dispatch', 'activity'):
+        for source in ('dispatch', 'activity', 'check'):
             with self.subTest(source=source), tempfile.TemporaryDirectory() as directory:
                 path = Path(directory)
                 archive = path / 'brain-daily-submission' / 'old'
@@ -317,6 +317,9 @@ class OpeningTests(unittest.TestCase):
                 opening.write(archive / 'account-latest.json', [detail])
                 opening.write(path / 'slot-allocation.json', {'slots': 3})
                 jobs = [{'id': k, 'family': 'topic', 'state': 'planned'} for k in 'abc']
+                if source == 'check':
+                    jobs.append({'id': 'done', 'family': 'topic', 'state': 'complete',
+                                 'detail': {**detail, 'type': 'REGULAR', 'id': 'candidate'}})
                 opening.write(path / 'results-state.json', jobs)
                 clock = 1000
                 attempts, polls, reads, snapshots = [], [], [], []
@@ -325,9 +328,18 @@ class OpeningTests(unittest.TestCase):
                                 {'status': 200, 'body': {'id': 'owner'}}])
 
                 def identify(endpoint):
+                    if source == 'check' and endpoint == '/alphas/candidate/check':
+                        if reads:
+                            return {'status': 200}
+                        return {'status': 401, 'headers': {'retry-after': '45'}}
                     self.assertEqual(endpoint, '/users/self')
                     reads.append(clock)
                     return next(replies)
+
+                def admit(job, get, *args, **kwargs):
+                    self.assertEqual(source, 'check')
+                    return {'status':'pending', 'coexistenceChecked':True,
+                            'fullCheck':get('/alphas/candidate/check')}
 
                 def send(job, jobs):
                     attempts.append((job['id'], clock))
@@ -351,6 +363,8 @@ class OpeningTests(unittest.TestCase):
                       patch.object(campaign.research, 'get', return_value={'body': {'id': 'owner'}}),
                       patch.object(campaign.research, 'account', return_value={}),
                       patch.object(campaign.research, 'api', side_effect=identify),
+                      patch.object(campaign.reserve, 'admit', side_effect=admit),
+                      patch.object(campaign.dispatch, 'save'),
                       patch.object(campaign, 'sample_activity', return_value={'accountActivity': {'httpStatus': status}}),
                       patch.object(campaign.dispatch, 'stopped', return_value=False),
                       patch.object(campaign.dispatch, 'send', side_effect=send),
@@ -368,6 +382,10 @@ class OpeningTests(unittest.TestCase):
                     self.assertEqual(polls, [('a', 1150)])
                     self.assertEqual(snapshots[-2]['queued'], ['c'])
                     self.assertEqual(snapshots[-2]['platformRejected'], 1)
+                elif source == 'check':
+                    self.assertEqual(reads, [1060, 1120, 1150])
+                    self.assertEqual(attempts, [(k, 1150) for k in 'abc'])
+                    self.assertEqual(polls, [])
                 else:
                     self.assertEqual(reads, [1030, 1090, 1120])
                     self.assertEqual(attempts, [(k, 1120) for k in 'abc'])

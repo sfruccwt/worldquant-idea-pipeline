@@ -126,6 +126,26 @@ class Observation(TestCase):
         self.assertEqual(checks['openSeconds']['min'],160)
         self.assertNotIn('toFirstReceipt',checks['rows'][0])
 
+    def test_timeout_is_neither_a_response_nor_a_correlation_error(self):
+        job=sample(result='pending')
+        job['checkHistory']=[dict(at='2026-12-18T02:01:45Z',status=None,
+                                  transportError='fetchFailed',elapsedSeconds=21)]
+        checks=check_report([job],END)
+        self.assertEqual(checks['requests'],1)
+        self.assertEqual(checks['received'],0)
+        self.assertEqual(checks['transportErrors'],{'fetchFailed':1})
+        self.assertEqual(checks['unavailableSeconds']['total'],21)
+        self.assertEqual(checks['errorResponses'],0)
+        self.assertEqual(checks['responses'][SC],{})
+        self.assertEqual(checks['toFirstReceipt']['n'],0)
+        job['checkHistory'].append(dict(at='2026-12-18T02:02:11Z',status=200,
+                                       verdicts={SC:'PASS',PC:'PENDING'},elapsedSeconds=2))
+        checks=check_report([job],END)
+        self.assertEqual(checks['requests'],2)
+        self.assertEqual(checks['received'],1)
+        self.assertEqual(checks['toFirstReceipt']['median'],51)
+        self.assertEqual(checks['elapsedSeconds']['total'],2)
+
     def test_capacity_split_mid_flight_with_open_right_tail(self):
         a,b,c=sample(),sample('b'),sample('c')
         a['registeredAt']=START

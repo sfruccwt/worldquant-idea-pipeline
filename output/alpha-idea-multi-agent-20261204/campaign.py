@@ -101,6 +101,37 @@ def progress(jobs, baseline, slots, active_idea=None):
             'enhancementTodos': enhancement_todos(jobs, load('enhancement-decisions.json', {}))}
 
 
+def resume_check_time(jobs):
+    """Restore the worker-wide /check delay separately from per-Alpha deferrals."""
+    due = 0
+    for job in jobs:
+        receipt = (job.get('admission') or {}).get('fullCheck') or {}
+        history = job.get('checkHistory') or []
+        last = history[-1] if history else {}
+        at = last.get('at') or receipt.get('at')
+        if at:
+            delay = last.get('retryAfter') or dispatch.retry(receipt)
+            due = max(due, datetime.fromisoformat(at).timestamp() + max(30, delay))
+    return due
+
+
+def timed_check(path):
+    """Leave unavailable GET responses undecided and retry through the normal queue."""
+    started = time.monotonic()
+    try:
+        response = research.api(path)
+    except RuntimeError as error:
+        if 'Browser response unavailable' in str(error):
+            reason = 'responseTimeout'
+        elif 'Failed to fetch' in str(error):
+            reason = 'fetchFailed'
+        else:
+            raise
+        response = {'at': research.now(), 'status': None, 'transportError': reason}
+    response['elapsedSeconds'] = round(time.monotonic() - started, 3)
+    return response
+
+
 def evaluate_admission(job, get, *, allow_platform_check=True):
     """Classify consultant simulations and keep slow checks outside the opening queue."""
     previous = job.get('admission') or {}
@@ -120,6 +151,8 @@ def evaluate_admission(job, get, *, allow_platform_check=True):
     if receipt:
         job.setdefault('checkHistory', []).append({
             'at': research.now(), 'status': receipt.get('status'), 'elapsedSeconds': receipt.get('elapsedSeconds'),
+            'retryAfter': dispatch.retry(receipt),
+            **({'transportError': receipt['transportError']} if 'transportError' in receipt else {}),
             'verdicts': {x['name']: x['result'] for x in rows if x['name'] in ('PROD_CORRELATION', 'SELF_CORRELATION')}})
     job['consultantProfile'] = outcome.get('consultantProfile') or v4.profile(
         detail['is'], rows or detail['is'].get('checks', []), {})
@@ -129,7 +162,7 @@ def evaluate_admission(job, get, *, allow_platform_check=True):
         if job['checkAttempts'] >= 4:
             outcome['status'] = 'deferred'
             delay = 900
-    job['checkDue'] = time.time() + delay
+    job['checkDue'] = time.time() + max(delay, dispatch.retry(receipt))
     return True
 
 
@@ -368,18 +401,17 @@ def run(batch=None):
     account_details = simulation_history(account)
     history = {research.actual_key(row): row['id'] for row in account_details.values()}
     waiting_parents = load('checkpoint.json', {}).get('waitingParents', [])
-    next_check = 0
+    next_check = resume_check_time(jobs)
     next_activity_check = 0
     login_check_at = None
 
     def get(path):
-        nonlocal next_check
+        nonlocal next_check, login_check_at
         if path.endswith('/check'):
-            started = time.monotonic()
-            response = research.api(path)
-            response['elapsedSeconds'] = round(time.monotonic() - started, 3)
-            retry_after = float(response.get('headers', {}).get('retry-after') or 0)
-            next_check = time.time() + max(30, retry_after)
+            response = timed_check(path)
+            next_check = time.time() + max(30, dispatch.retry(response))
+            if response.get('status') == 401:
+                login_check_at = next_check
             return response
         return research.get(path)
 
@@ -459,7 +491,7 @@ def run(batch=None):
         save('checkpoint.json', view)
         if draining:
             handoff_current_round(view)
-        if can_open and not enough and not draining and not dispatch.stopped():
+        if login_check_at is None and can_open and not enough and not draining and not dispatch.stopped():
             free = max(0, slots - len(view['inflight']))
             backoff = max((job.get('dispatchDue', 0) for job in jobs if job['state'] == 'throttled'), default=0)
             if time.time() < backoff:
