@@ -202,18 +202,20 @@ def both_correlations(response):
     return all((response.get('verdicts') or {}).get(key) in ('PASS', 'FAIL') for key in (SC, PC))
 
 
+def confirmed_empty(attempt):
+    raw = attempt.get('response') or {}
+    return (attempt.get('status') == raw.get('status') == 200 and raw.get('body') == ''
+            and not attempt.get('verdicts') and float((raw.get('headers') or {}).get('retry-after') or 0) > 0)
+
+
 def empty_rechecks(jobs):
     """Measure the immediate follow-up to a confirmed empty response with a positive Retry-After."""
     groups = defaultdict(Counter)
     for job in jobs:
         history = check_history(job)
         for prior, current in zip(history, history[1:]):
-            raw = prior.get('response') or {}
-            if (raw.get('status') != 200 or raw.get('body') != '' or prior.get('verdicts')
-                    or not prior.get('at') or not current.get('at') or current.get('elapsedSeconds') is None):
-                continue
-            retry = (raw.get('headers') or {}).get('retry-after')
-            if not retry or float(retry) <= 0:
+            if (not confirmed_empty(prior) or not prior.get('at') or not current.get('at')
+                    or current.get('elapsedSeconds') is None):
                 continue
             wait = seconds(prior['at'], current['at']) - current['elapsedSeconds']
             group = groups['under15' if wait < 900 else '15to30' if wait < 1800 else '30plus']
@@ -228,6 +230,49 @@ def empty_rechecks(jobs):
                 continue
             group['bothJudged' if both_correlations(current) else 'unresolved'] += 1
     return {key: dict(counts) for key, counts in groups.items()}
+
+
+def after_three_empty(jobs):
+    """Describe requests following three other recent empty responses. This does not set a rate limit."""
+    events = []
+    for job in jobs:
+        history = check_history(job)
+        latest = (job.get('admission') or {}).get('fullCheck')
+        if history and latest and 'response' not in history[-1]:
+            history[-1] = {**history[-1], 'response': latest}
+        for i, h in enumerate(history, 1):
+            if h.get('at'):
+                events.append((datetime.fromisoformat(h['at']).timestamp(), job['id'], i, h))
+    starts, previous, last_ok = {}, {}, {}
+    counts = defaultdict(Counter)
+    for end, version, _, h in sorted(events):
+        elapsed = h.get('elapsedSeconds')
+        start = end - (elapsed or 0)
+        starts = {k: t for k, t in starts.items() if 0 <= start - t < 300}
+        if len(starts) >= 3 and version not in starts and elapsed is not None:
+            age = start - last_ok[version] if version in last_ok else None
+            if age is None or age >= 1800:
+                kind = 'noRecent200'
+            elif age >= 900 and confirmed_empty(previous[version]):
+                kind = 'timedRecheck'
+            else:
+                kind = 'other'
+            group = counts[kind]
+            group['requests'] += 1
+            if h.get('status') == 429:
+                group['throttled'] += 1
+            elif h.get('status') == 200 and all((h.get('verdicts') or {}).get(k) for k in (SC, PC)):
+                group['bothFields'] += 1
+                if both_correlations(h):
+                    group['bothJudged'] += 1
+            else:
+                group['other'] += 1
+        if confirmed_empty(h):
+            starts.setdefault(version, end)
+        if h.get('status') == 200:
+            last_ok[version] = end
+        previous[version] = h
+    return {key: dict(group) for key, group in counts.items()}
 
 
 def check_throttles(jobs):
@@ -450,7 +495,7 @@ def check_report(jobs, until):
                            untilDue=distribution(-x for x in elapsed if x < 0))
     return dict(requests=sum(r['attempts'] for r in rows), versions=sum(r['attempts']>0 for r in rows),
                 throttled=check_throttles(jobs), windows=check_windows(jobs, until),
-                emptyRechecks=empty_rechecks(jobs),
+                emptyRechecks=empty_rechecks(jobs), afterThreeEmpty=after_three_empty(jobs),
                 flow=[check_flow(jobs, until, m) for m in (15,30,60)],
                 contention=check_contention(jobs, until),
                 pendingOnlyWarnings=blocked,

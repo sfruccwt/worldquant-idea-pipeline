@@ -1,13 +1,13 @@
 """Exercise V4 observations using only local receipt shapes."""
 from copy import deepcopy
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase, main
 
 from brain_consultant import WINDOW, MANDATORY
-from brain_idea_observation import (SC, PC, snapshot, check_report, check_flow, observe, stages,
+from brain_idea_observation import (SC, PC, snapshot, check_report, check_flow, observe, stages, after_three_empty,
                                     dispatch_report, curve_arrivals, empty_rechecks)
 from brain_reserve_categories import CURRENT_IDEA_FILE
 
@@ -39,6 +39,44 @@ def report(jobs, *, baseline=(), current=(), submitted=(), slots=None):
 
 
 class Observation(TestCase):
+    def test_cluster_uses_distinct_prior_empty_starts_and_keeps_counterexamples(self):
+        def event(second, status=200, fields=None):
+            at = (datetime.fromisoformat(START) + timedelta(seconds=second)).isoformat()
+            entry = dict(at=at, status=status, elapsedSeconds=1, verdicts=fields or {})
+            if status == 200 and not fields:
+                entry['response'] = dict(status=200, body='', headers={'retry-after':'1.0'})
+            return entry
+        jobs = [
+            dict(id='timed', checkHistory=[event(0),event(955,fields={SC:'PASS',PC:'ERROR'})]),
+            dict(id='first', checkHistory=[event(800),event(850),event(980)]),
+            dict(id='second', checkHistory=[event(840)]),
+            dict(id='beforeThird', checkHistory=[event(870,429)]),
+            dict(id='third', checkHistory=[event(880)]),
+            dict(id='new', checkHistory=[event(910,429)]),
+            dict(id='exception', checkHistory=[event(990,fields={SC:'PASS',PC:'FAIL'})]),
+            dict(id='boundary', checkHistory=[event(1101,429)])]
+        before = deepcopy(jobs)
+        self.assertEqual(after_three_empty(jobs[::-1]), {
+            'timedRecheck':dict(requests=1, bothFields=1),
+            'noRecent200':dict(requests=2, throttled=1, bothFields=1, bothJudged=1)})
+        self.assertEqual(jobs, before)
+
+    def test_cluster_needs_real_headers_and_does_not_treat_repeat_429_as_empty(self):
+        empty = dict(status=200, body='', headers={'retry-after':'1.0'})
+        def call(at, status=200):
+            return dict(at='2026-12-18T02:'+at+'Z', status=status, elapsedSeconds=1,
+                        response=empty if status == 200 else {'status':status})
+        jobs = [dict(id='a',checkHistory=[call('28:00')]),
+                dict(id='b',checkHistory=[call('29:00')]),
+                dict(id='c',checkHistory=[dict(call('30:00'), response=dict(status=200,body=''))]),
+                dict(id='stale',checkHistory=[call('01:00'),call('31:01',429)]),
+                dict(id='interrupted',checkHistory=[call('12:00'),call('14:00',429),call('31:10',429)])]
+        self.assertEqual(after_three_empty(jobs), {})
+        jobs[2]['checkHistory'][0] = call('30:00')
+        self.assertEqual(after_three_empty(jobs), {
+            'noRecent200':dict(requests=1, throttled=1),
+            'other':dict(requests=1, throttled=1)})
+
     def test_time_after_empty_measures_request_start_and_terminal_pair(self):
         def pair(at, verdicts, status=200):
             return dict(checkHistory=[
