@@ -85,8 +85,8 @@ def profile(metrics, rows, counts):
     pyramid = checks.get('MATCHES_PYRAMID', {})
     pc = checks.get('PROD_CORRELATION', {}).get('value')
     sc = checks.get('SELF_CORRELATION', {}).get('value')
-    return dict(pyramids=categories, fills=[k for k in categories if counts[k] == 2],
-                advances=[k for k in categories if counts[k] < 3],
+    return dict(pyramids=categories, fills=[k for k in categories if counts.get(k, 0) == 2],
+                advances=[k for k in categories if counts.get(k, 0) < 3],
                 theme=theme.get('result') == 'PASS',
                 pyramidMultiplier=pyramid.get('multiplier') or 1,
                 retention=retention, prod=pc, self=sc,

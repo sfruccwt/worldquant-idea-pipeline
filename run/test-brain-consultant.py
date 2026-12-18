@@ -67,6 +67,16 @@ class Consultant(TestCase):
         three = v4.profile(metrics, [tower(3)], counts)
         self.assertLess(v4.priority(one, metrics), v4.priority(three, metrics))
 
+    def test_pending_profile_with_new_categories(self):
+        rows = checks(PROD_CORRELATION='PENDING') + [tower(2)]
+        self.assertEqual(v4.decision(rows), 'pending')
+        profile = v4.profile({}, rows, {})
+        self.assertEqual(profile['fills'], [])
+        self.assertEqual(profile['advances'], ['A', 'B'])
+        mixed = v4.profile({}, rows, {'A': 2})
+        self.assertEqual(mixed['fills'], ['A'])
+        self.assertEqual(mixed['advances'], ['A', 'B'])
+
     def test_historical_increment(self):
         s = pd.Series([1, -0.9, 0.7]*200)
         self.assertEqual(v4.portfolio_change(s[:150], [s]), {})
