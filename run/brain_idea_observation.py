@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 from statistics import median
 
-from brain_consultant import decision, pyramids, scope
+from brain_consultant import BASIC, LABELS, MANDATORY, TIME_TEST, decision, pyramids, scope
 from brain_reserve_categories import CURRENT_IDEA_FILE
 from brain_simulation_usage import in_flight_time
 
@@ -45,6 +45,18 @@ def measured(job):
 def checks_from(receipt):
     body = receipt.get('body')
     return (body.get('is') or {}).get('checks', []) if isinstance(body, dict) else []
+
+
+def warning_review(rows, *, simulation):
+    """Identify unclassified WARNINGs without treating a required test as a label."""
+    warnings = {r['name'] for r in rows if r.get('result')=='WARNING'}
+    unknown = warnings - LABELS - BASIC - MANDATORY - TIME_TEST
+    if not unknown:
+        return [],False
+    kept = [r for r in rows if r['name'] not in unknown or r.get('result')!='WARNING']
+    pending_only = (decision(rows,simulation=simulation)=='pending'
+                    and decision(kept,simulation=simulation)=='passed')
+    return sorted(unknown),pending_only
 
 
 def check_observation(job, until):
@@ -88,9 +100,17 @@ def check_report(jobs, until):
     rows = [item for job in jobs if (item := check_observation(job, until))]
     attempts = [record for row in rows for record in row['verdicts']]
     latest = [row['verdicts'][-1] for row in rows if row['verdicts']]
+    blocked = {}
+    for job in jobs:
+        receipt = (job.get('admission') or {}).get('fullCheck') or {}
+        if receipt.get('status')==200:
+            names,only = warning_review(checks_from(receipt),simulation=False)
+            if only:
+                blocked[job['id']] = names
     def summary(records):
         return {k: dict(Counter(v[k] for v in records)) for k in (SC, PC)}
     return dict(requests=sum(r['attempts'] for r in rows), versions=sum(r['attempts']>0 for r in rows),
+                pendingOnlyWarnings=blocked,
                 received=len(attempts),transportErrors=dict(Counter(k for r in rows for k in r['transportErrors'])),
                 unavailableSeconds=distribution(s for r in rows for s in r['unavailableSeconds']),
                 responses=summary(attempts), lastByVersion=summary(latest),
@@ -309,18 +329,25 @@ def stages(jobs):
     causes = Counter()
     labels = Counter()
     towers = Counter()
+    warnings = Counter()
+    unresolved = []
     for job in jobs:
         labels[outcome(job)] += 1
         detail = measured(job)
         if not detail:
             continue
         checks = detail['is'].get('checks', [])
+        names,only = warning_review(checks,simulation=True)
+        warnings.update(names)
+        if only:
+            unresolved.append(job['id'])
         regular[decision(checks, simulation=True)] += 1
         towers.update(pyramids(checks))
         failed = {c['name'] for c in checks if c.get('result') == 'FAIL'}
         failed.update(c['name'] for c in (job.get('admission') or {}).get('failedChecks', []))
         causes.update(sorted(failed - {'REGULAR_SUBMISSION'}))
     return dict(count=len(jobs), measured=sum(regular.values()), regular=dict(regular),
+                unclassifiedWarnings=dict(warnings),pendingOnlyWarnings=unresolved,
                 outcomes=dict(labels), failures=dict(causes), potentialCategories=dict(towers))
 
 
