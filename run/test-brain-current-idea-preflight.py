@@ -532,6 +532,59 @@ class AutomaticAdmissionTests(unittest.TestCase):
             expected = other if (status, body, delay)==(200, '', '1') else oldest
             self.assertIs(campaign.next_correlation_check([oldest,other], 900), expected)
 
+    def test_first_response_keeps_odd_turns_and_requires_the_whole_simulation_verdict(self):
+        oldest, pending, candidate, later = [self.measured(k) for k in ('old','unknown','candidate','later')]
+        for due, row in enumerate((oldest, pending, candidate, later), 1):
+            row.update(checkDue=due, admission=dict(status='pending', coexistenceChecked=True))
+        checks = [dict(name=k, result='PASS') for k in campaign.v4.BASIC | {'LOW_2Y_SHARPE'}]
+        candidate['detail']['is']['checks'] = checks + [dict(name='HT_TURNOVER', result='WARNING')]
+        later['detail']['is']['checks'] = checks
+        pending['detail']['is']['checks'] = checks + [dict(name='HT_AFTER_COST_SHARPE', result='WARNING')]
+        past = dict(admission=dict(status='rejected'))
+        jobs = [later, candidate, pending, oldest, past]
+        for n in range(1, 18):
+            past['checkHistory'] = [dict(status=429)] * (n-1)
+            self.assertIs(campaign.next_correlation_check(jobs, 1200), candidate if n % 8 == 0 else oldest)
+        past['checkHistory'] = [dict(status=429)] * 6
+        candidate['checkHistory'] = [dict(status=429)]
+        self.assertIs(campaign.next_correlation_check(jobs, 1200), candidate)
+        candidate['checkDue'] = 1201
+        self.assertIs(campaign.next_correlation_check(jobs, 1200), later)
+        candidate['checkDue'] = 3
+        candidate['admission']['coexistenceChecked'] = False
+        self.assertIs(campaign.next_correlation_check(jobs, 1200), later)
+        candidate['admission']['coexistenceChecked'] = True
+        candidate['checkHistory'] = [dict(status=200), dict(status=429)]
+        past['checkHistory'].pop()
+        self.assertIs(campaign.next_correlation_check(jobs, 1200), later)
+        later['admission']['fullCheck'] = dict(status=200)
+        self.assertIs(campaign.next_correlation_check(jobs, 1200), oldest)
+
+    def test_first_response_preserves_expiring_or_multiple_rechecks_and_skips_recent_clusters(self):
+        oldest, candidate = [self.measured(k) for k in ('old','candidate')]
+        for due, row in enumerate((oldest, candidate), 1):
+            row.update(checkDue=due, admission=dict(status='pending', coexistenceChecked=True))
+        candidate['detail']['is']['checks'] = [
+            dict(name=k, result='PASS') for k in campaign.v4.BASIC | {'IS_LADDER_SHARPE'}]
+        def empty(k, at, due=5):
+            raw = dict(status=200, body='', headers={'retry-after':'1.0'})
+            return dict(id=k, checkDue=due, admission=dict(status='deferred', coexistenceChecked=True, fullCheck=raw),
+                        checkHistory=[campaign.check_attempt(raw, '1970-01-01T'+at+'Z')])
+        waiting = empty('waiting','00:00:00')
+        past = dict(admission=dict(status='rejected'), checkHistory=[dict(status=429)]*6)
+        jobs = [oldest, candidate, waiting, past]
+        self.assertIs(campaign.next_correlation_check(jobs, 1499), candidate)
+        self.assertIs(campaign.next_correlation_check(jobs, 1500), waiting)
+        jobs.append(empty('also','00:01:00'))
+        past['checkHistory'].pop()
+        self.assertIs(campaign.next_correlation_check(jobs, 1400), waiting)
+        jobs.pop()
+        for i in range(3):
+            jobs.append(empty(str(i),'00:20:00',2100))
+        past['checkHistory'] = [dict(status=429)] * 3
+        self.assertIs(campaign.next_correlation_check(jobs, 1400), waiting)
+        self.assertIs(campaign.next_correlation_check(jobs, 1801), candidate)
+
     def test_wait_expires_while_loading_daily_pnl_and_oldest_check_gets_the_same_round(self):
         first, second, before, after = [self.measured(k) for k in ('first', 'second', 'before', 'after')]
         jobs = [second, first, before, after]

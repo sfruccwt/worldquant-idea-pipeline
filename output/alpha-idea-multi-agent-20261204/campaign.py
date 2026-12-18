@@ -139,25 +139,46 @@ def timed_check(path):
     return response
 
 
+def empty_check_at(row):
+    receipt = (row.get('admission') or {}).get('fullCheck') or {}
+    history = row.get('checkHistory') or []
+    if (receipt.get('status') == 200 and receipt.get('body') == '' and dispatch.retry(receipt) > 0
+            and history and history[-1].get('status') == 200 and not history[-1].get('verdicts')):
+        return datetime.fromisoformat(history[-1]['at']).timestamp()
+    return None
+
+
+def awaiting_first_response(row):
+    """Full simulation verdict, with no check yet or only throttled requests."""
+    receipt = (row.get('admission') or {}).get('fullCheck')
+    if receipt and receipt.get('status') != 429:
+        return False
+    if any(h.get('status') != 429 for h in row.get('checkHistory') or []):
+        return False
+    detail = (row.get('detail') or {}).get('is') or {}
+    return v4.decision(detail.get('checks') or [], simulation=True) == 'passed'
+
+
 def next_correlation_check(jobs, now):
     """Reserve at least every other check for the oldest due version."""
     ready = [row for row in jobs if (row.get('admission') or {}).get('coexistenceChecked')
              and row['admission']['status'] in ('pending', 'deferred') and row.get('checkDue', 0) <= now]
     oldest = min(ready, key=lambda row: row.get('checkDue', 0), default=None)
-    if len(ready) < 2 or sum(len(row.get('checkHistory') or []) for row in jobs) % 2 == 0:
+    position = 1 + sum(len(row.get('checkHistory') or []) for row in jobs)
+    if len(ready) < 2 or position % 2:
         return oldest
 
-    # Only a recent empty response that actually asked for another poll qualifies.
-    waiting = []
-    for row in ready:
-        receipt = row['admission'].get('fullCheck') or {}
-        history = row.get('checkHistory') or []
-        if (receipt.get('status') != 200 or receipt.get('body') != '' or dispatch.retry(receipt) <= 0
-                or not history or history[-1].get('status') != 200 or history[-1].get('verdicts')):
-            continue
-        at = datetime.fromisoformat(history[-1]['at']).timestamp()
-        if 900 <= now - at < 1800:
-            waiting.append((at, row))
+    waiting = [(at, row) for row in ready
+               if (at := empty_check_at(row)) is not None and 900 <= now - at < 1800]
+    # Leave the next even turn free to retrieve a single nonurgent empty response.
+    if position % 8 == 0 and (not waiting or len(waiting) == 1 and now - waiting[0][0] < 1500):
+        first = min((row for row in ready if awaiting_first_response(row)),
+                    key=lambda row: row.get('checkDue', 0), default=None)
+        if first is not None and first is not oldest:
+            recent = sum(1 for row in jobs
+                         if (at := empty_check_at(row)) is not None and 0 <= now - at < 300)
+            if recent < 3:
+                return first
     return min(waiting, key=lambda pair: pair[0])[1] if waiting else oldest
 
 
