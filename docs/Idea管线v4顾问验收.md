@@ -32,16 +32,20 @@ python -B -X utf8 output/alpha-idea-multi-agent-20261204/campaign.py --workdir $
 
 ## 离线观察
 
-在独立分支运行 [生产观察](../run/brain_idea_observation.py)。命令只读已保存的结果、基线、检查点、最新 Idea 和已交名单。固定名额时给出 `--slots`，中途调整过名额时省略，只统计回执。
+在独立分支运行 [生产观察](../run/brain_idea_observation.py)。命令只读已保存的结果、基线、检查点、最新 Idea 和已交名单。固定名额可用 `--slots`。分配发生变化时用 `--allocations` 指向按生效时间排列的 JSON 数组，每条包含带时区的 `asOf` 和当时实际的 `slots`。缺少分配历史时可省略两个参数。
 
 ```powershell
-python -B -X utf8 run/brain_idea_observation.py $workdir --slots 3
+python -B -X utf8 run/brain_idea_observation.py $workdir --allocations "$observation/allocations.json"
 python -B -X utf8 run/test-brain-idea-observation.py
 ```
 
 受理按 HTTP 201 和模拟 ID 计数。平台返回已有结果也可能占用一次受理。纯本地复用另列。每百次受理分别报告历史新增入库、其中本轮新测入库，以及观察时仍在最新库或已经正式提交的数量。出现差异时，查看 `products` 的来源与去向，结合检查点时间复核。无受理时比率留空。
 
-完整检查把每次请求和每版最后一次结果分开。自身、生产相关共用一次 HTTP。单次请求耗时、从模拟完成至首次完整检查回执、至完整终判和未决版本已等待时长分别统计。常规失败项可重叠，版本去向互斥。类别取平台检查，组合增量取入库时的对照名单与共同日期。
+利用率把跨时段任务按实际在途秒数拆分，等待时间按受理时段归组。原始派发文件包含后来重试成功的 429，进度轮询另计。模拟必需项通过与所有标签判定通过分列。未知 WARNING 仍按原规则待核。
+
+自身、生产相关共用一次 HTTP。单次请求耗时、模拟完成至首次完整检查回执、至两项均有 PASS 或 FAIL、至完整终判分别统计。未决版本按本地核对、待首查、尚缺相关判定、已见两项判定但整体未决分组。HTTP 200 未含两项结果、明确的相关性 ERROR、未收到 HTTP 回执分开。类别取平台检查，组合增量取入库时的对照名单与共同日期。
+
+本分支的执行器在已经通过本地逐对检查的版本中，按 `checkDue` 最早的到期版本分配下一次完整检查。同一到期时间沿用登记顺序。新完成版本可先做本地核对。所有复核保留账户、最新名单和逐对核验。执行器重启时，从已保存的最后一次检查恢复跨版本等待，另行遵守单版延后时刻。
 
 [字段使用统计](Idea管线v3开题设计.md#衡量已有储备能复现多少)中的 `consultant` 分列当前窗口的新测、已核对复用、常规通过、完整通过、待核和延后版本。旧评级列只统计历史口径。字段统计按版本展开，去重后的新增产出以生产观察为准。题内简报和原始对照把已匹配且完成验收登记的复用回执标为 `archived`。
 
@@ -50,8 +54,9 @@ python -B -X utf8 run/test-brain-idea-observation.py
 ```powershell
 python -B -X utf8 run/brain_idea_evidence.py --state "$workdir/results-state.json" --increment
 python -B -X utf8 run/brain_idea_evidence.py --state "$workdir/results-state.json" --increment VERSION --pnl-dir "$workdir/daily-pnl"
+python -B -X utf8 run/brain_idea_evidence.py --state "$workdir/results-state.json" --sensitivity VERSION --pnl-dir "$workdir/daily-pnl"
 ```
 
-使用每份入库记录中当时的已交名单，不加入未交储备。在共同历史上按各自日波动归一化后等权，复核原组合增量、人数和共同日数。缺少原始日盈亏或无法还原记录时给出缺口。均值和波动贡献采用先换均值与先换波动两条路径的平均值。
+默认复算入库记录。将 `VERSION` 替换为版本编号，也可复核保留原始逐对名单的落选版本。`--sensitivity` 核对各参照的原始窗口、相关值、Sharpe 例外和删期后的冲突。`--increment` 使用记录中当时的已交名单，不加入未交储备。在共同历史上按各自日波动归一化后等权，复核组合增量、人数和共同日数。缺少原始日盈亏或无法还原记录时给出缺口。均值和波动贡献采用先换均值与先换波动两条路径的平均值。
 
 分别取截至模拟末日的最近四年、逐次删除一个自然年度或季度，重新估计波动与 Sharpe。少于 500 日或无法计算的样本单列。另从第二个自然年起只用往年历史确定风险权重，和相同日期上全期估计的结果并列。正负变化只说明历史判断的敏感性，保留原有验收和排序。
