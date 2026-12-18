@@ -44,3 +44,14 @@ python -B -X utf8 run/test-brain-idea-observation.py
 完整检查把每次请求和每版最后一次结果分开。自身、生产相关共用一次 HTTP。单次请求耗时、从模拟完成至首次完整检查回执、至完整终判和未决版本已等待时长分别统计。常规失败项可重叠，版本去向互斥。类别取平台检查，组合增量取入库时的对照名单与共同日期。
 
 [字段使用统计](Idea管线v3开题设计.md#衡量已有储备能复现多少)中的 `consultant` 分列当前窗口的新测、已核对复用、常规通过、完整通过、待核和延后版本。旧评级列只统计历史口径。字段统计按版本展开，去重后的新增产出以生产观察为准。题内简报和原始对照把已匹配且完成验收登记的复用回执标为 `archived`。
+
+### 组合增量对比较窗口有多敏感
+
+```powershell
+python -B -X utf8 run/brain_idea_evidence.py --state "$workdir/results-state.json" --increment
+python -B -X utf8 run/brain_idea_evidence.py --state "$workdir/results-state.json" --increment VERSION --pnl-dir "$workdir/daily-pnl"
+```
+
+使用每份入库记录中当时的已交名单，不加入未交储备。在共同历史上按各自日波动归一化后等权，复核原组合增量、人数和共同日数。缺少原始日盈亏或无法还原记录时给出缺口。均值和波动贡献采用先换均值与先换波动两条路径的平均值。
+
+分别取截至模拟末日的最近四年、逐次删除一个自然年度或季度，重新估计波动与 Sharpe。少于 500 日或无法计算的样本单列。另从第二个自然年起只用往年历史确定风险权重，和相同日期上全期估计的结果并列。正负变化只说明历史判断的敏感性，保留原有验收和排序。

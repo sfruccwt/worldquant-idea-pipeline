@@ -4,14 +4,17 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
+import numpy as np
 import pandas as pd
 
 from brain_formula_preflight import operator_count
 from brain_idea_evidence import (compare_basket, compare_jobs, daily_bp, mean_spread, origins,
                                  paired, prior_exposure, prior_book, compare_inventory, concurrent_conflicts,
                                  field_usage, split_by_fields, swap_effect, admission_sensitivity,
-                                 opposing_weights, decompose_change, admission_basis)
+                                 opposing_weights, decompose_change, admission_basis,
+                                 personal_pool, portfolio_increment)
 from brain_idea_feedback import (brief, feedback_entry, missing_guard_hint, read_feedback,
                                  history_concentrations, recurring_guards, sign_comparisons)
 from brain_simulation_usage import in_flight_time
@@ -21,6 +24,54 @@ def version(name, returns, parent=None):
     return dict(id=name, family='idea', state='complete', parent=parent, prediction=name,
                 detail={'id': name.upper(), 'settings': {'decay': 4}, 'regular': {'code': name},
                         'is': {'returns': returns, 'sharpe': 1, 'bookSize': 20000}})
+
+
+class PortfolioIncrementTests(unittest.TestCase):
+    def setUp(self):
+        self.days = pd.bdate_range('2019-01-01', '2023-12-31')
+        rng = np.random.default_rng(22)
+        frame = pd.DataFrame(rng.normal(size=(len(self.days), 2)), index=self.days)
+        centered = frame - frame.groupby(self.days.year).transform('mean')
+        self.pool = centered[0] + .08
+        self.candidate = centered[1].copy()
+        self.candidate.loc['2019'] += .9
+
+    def test_increment_uses_same_dates_and_flags_year_dependence(self):
+        changed = self.candidate.drop(self.days[100])
+        result = portfolio_increment(changed, [self.pool], '2023-12-31')
+        self.assertEqual(result['days'], len(self.days)-1)
+        self.assertEqual(result['baseSize'], 1)
+        self.assertGreater(result['deltaSharpe'], 0)
+        self.assertIn('2019', result['omitYear']['signChanges'])
+        self.assertLess(result['recentFourYears'], 0)
+        self.assertAlmostEqual(result['meanContribution'] + result['volatilityContribution'],
+                               result['deltaSharpe'])
+        self.assertAlmostEqual(result['priorVolatility']['sameDates'], result['recentFourYears'])
+        self.assertAlmostEqual(result['omitYear']['deltaSharpe']['2019'], result['recentFourYears'])
+        self.assertEqual(len(result['omitQuarter']['deltaSharpe']), 20)
+
+    def test_scale_invariance_and_short_windows(self):
+        result = portfolio_increment(self.pool*2, [self.pool], '2020-12-31')
+        self.assertAlmostEqual(result['deltaSharpe'], 0)
+        self.assertEqual(result['omitYear']['insufficient'], ['2019','2020'])
+        self.assertNotIn('priorVolatility', result)
+        with self.assertRaisesRegex(ValueError, '500'):
+            portfolio_increment(self.pool, [self.pool], '2019-12-31')
+
+    def test_submitted_only_and_recorded_delta_check(self):
+        job = version('a', .1)
+        job['detail']['settings']['endDate'] = '2023-12-31'
+        job['admission'] = dict(status='admitted', pairs=[
+            dict(against='P', group='submitted'), dict(against='R', group='reserve')])
+        with patch('brain_idea_evidence.inventory_curves',
+                   return_value={'A': self.candidate, 'P': self.pool}) as inventory:
+            result = personal_pool([job], [], Path('.'), [])[0]
+            self.assertEqual(inventory.call_args.args[1], {'P'})
+            self.assertEqual(result['baseSize'], 1)
+            job['admission']['consultantProfile'] = dict(baseSize=1, commonDays=result['days'],
+                                                        deltaSharpe=result['deltaSharpe']+.01)
+            with self.assertRaisesRegex(ValueError, 'reproduce'):
+                personal_pool([job], ['a'], Path('.'), [])
 
 
 class AdmissionSensitivityTests(unittest.TestCase):

@@ -892,12 +892,96 @@ def admission_stress(jobs, names, output, folders):
     return [admission_sensitivity(j, curves) for j in selected]
 
 
+def portfolio_increment(candidate, submitted, end_date):
+    """Study sign changes on one fixed roster, re-estimating risk on each retained sample."""
+    from brain_consultant import portfolio_change
+    if not submitted:
+        raise ValueError('Need submitted references')
+    panel = pd.concat([*submitted, candidate], axis=1, join='inner').dropna().sort_index()
+    end = pd.Timestamp(end_date)
+    panel = panel.loc[:end]
+
+    def change(part):
+        if len(part) < 500:
+            return None
+        columns = [part.iloc[:, i] for i in range(part.shape[1] - 1)]
+        return portfolio_change(part.iloc[:, -1], columns).get('deltaSharpe')
+
+    delta = change(panel)
+    if delta is None:
+        raise ValueError('Need 500 common dates and nonzero risk for the portfolio comparison')
+    scaled = panel / panel.std()
+    before = scaled.iloc[:, :-1].mean(axis=1)
+    after = scaled.mean(axis=1)
+    mean = (after.mean() - before.mean()) * (.5 / before.std() + .5 / after.std()) * sqrt(252)
+    result = dict(days=len(panel), baseSize=len(submitted), start=panel.index[0].date().isoformat(),
+                  end=panel.index[-1].date().isoformat(), deltaSharpe=delta,
+                  meanContribution=float(mean), volatilityContribution=float(delta - mean),
+                  recentFourYears=change(panel.loc[panel.index > end - pd.DateOffset(years=4)]))
+    for label, freq in [('omitYear', 'Y'), ('omitQuarter', 'Q')]:
+        periods = panel.index.to_period(freq)
+        values = {str(k): change(panel.loc[periods != k]) for k in periods.unique()}
+        result[label] = {'deltaSharpe': values,
+                         'signChanges': [k for k, v in values.items() if v is not None and (v < 0) != (delta < 0)],
+                         'insufficient': [k for k, v in values.items() if v is None]}
+
+    pieces = []
+    for year in panel.index.year.unique()[1:]:
+        vol = panel.loc[panel.index.year < year].std()
+        if (vol > 0).all():
+            y = panel.loc[panel.index.year == year] / vol
+            pieces.append(pd.DataFrame({'before': y.iloc[:, :-1].mean(axis=1), 'after': y.mean(axis=1)}))
+    if pieces:
+        prior = pd.concat(pieces)
+        if len(prior) >= 500 and (prior.std() > 0).all():
+            sharpe = prior.mean() / prior.std() * sqrt(252)
+            result['priorVolatility'] = dict(days=len(prior), deltaSharpe=float(sharpe['after'] - sharpe['before']),
+                                             sameDates=change(panel.loc[prior.index]))
+    return result
+
+
+def personal_pool(jobs, names, output, folders):
+    """Reconstruct each admission's own submitted roster, excluding unsubmitted reserves."""
+    admitted = {j['id']: j for j in jobs if actual(j) and (j.get('admission') or {}).get('status') == 'admitted'}
+    selected = []
+    rosters = {}
+    for name in names or admitted:
+        job = admitted.get(name)
+        if not job:
+            raise ValueError(f'{name}: expected an admitted version')
+        roster = [p['against'] for p in job['admission'].get('pairs', []) if p['group'] == 'submitted']
+        if not roster or len(set(roster)) != len(roster) or actual(job)['id'] in roster:
+            raise ValueError(f'{name}: incomplete or repeated submitted references')
+        rosters[name] = roster
+        selected.append(job)
+    if not selected:
+        return []
+    details = {actual(j)['id']: actual(j) for j in selected}
+    curves = inventory_curves(details, set().union(*rosters.values()), output, folders)
+    report = []
+    for job in selected:
+        name = job['id']
+        detail = actual(job)
+        result = portfolio_increment(curves[detail['id']], [curves[k] for k in rosters[name]],
+                                     detail['settings']['endDate'])
+        saved = job['admission'].get('consultantProfile') or job.get('consultantProfile') or {}
+        if saved.get('deltaSharpe') is not None and (
+                result['days'] != saved.get('commonDays') or result['baseSize'] != saved.get('baseSize')
+                or abs(result['deltaSharpe'] - saved['deltaSharpe']) > 1.e-8):
+            raise ValueError(f'{name}: cannot reproduce the recorded portfolio increment')
+        report.append(dict(version=name, alpha=detail['id'], **result))
+    return report
+
+
 def main():
     import argparse
     parser = argparse.ArgumentParser(description='Trace admitted versions or compare measured portfolios offline')
     parser.add_argument('--state', type=Path, required=True)
-    parser.add_argument('--sensitivity', nargs='*', metavar='VERSION',
-                        help='Omit one day or quarter for each admission, optionally by ID')
+    diagnostics = parser.add_mutually_exclusive_group()
+    diagnostics.add_argument('--sensitivity', nargs='*', metavar='VERSION',
+                             help='Omit one day or quarter for each admission, optionally by ID')
+    diagnostics.add_argument('--increment', nargs='*', metavar='VERSION',
+                             help='Recompute portfolio increments on the recorded submitted rosters')
     parser.add_argument('--targets', nargs='+', metavar='VERSION')
     parser.add_argument('--subtract', metavar='VERSION', help='Subtract this version before fitting controls')
     reference = parser.add_mutually_exclusive_group()
@@ -906,15 +990,19 @@ def main():
     parser.add_argument('--field-prefixes', nargs='+', help='Count field use by source, or split a reference portfolio')
     parser.add_argument('--pnl-dir', type=Path, action='append', default=[])
     args = parser.parse_args()
-    if args.sensitivity is not None and any((args.targets, args.controls, args.reference_of, args.field_prefixes)):
-        parser.error('Use --sensitivity with --state and optional --pnl-dir only')
+    if (args.sensitivity is not None or args.increment is not None) and any(
+            (args.targets, args.controls, args.reference_of, args.field_prefixes)):
+        parser.error('Use admission diagnostics with --state and optional --pnl-dir only')
     if args.field_prefixes and (args.targets or args.controls) and not args.reference_of:
         parser.error('With targets, --field-prefixes requires --reference-of')
     if args.subtract and not (args.targets and args.controls):
         parser.error('--subtract requires --targets and --controls')
     try:
         folders = [args.state.parent / 'daily-pnl', *args.pnl_dir]
-        if args.sensitivity is not None:
+        if args.increment is not None:
+            jobs = json.loads(args.state.read_text(encoding='utf-8-sig'))
+            report = personal_pool(jobs, args.increment, args.state.resolve().parents[1], folders)
+        elif args.sensitivity is not None:
             jobs = json.loads(args.state.read_text(encoding='utf-8-sig'))
             report = admission_stress(jobs, args.sensitivity, args.state.resolve().parents[1], folders)
         elif args.reference_of:
