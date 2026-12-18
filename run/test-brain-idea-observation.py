@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase, main
 
 from brain_consultant import WINDOW, MANDATORY
-from brain_idea_observation import SC, PC, snapshot, check_report, observe, stages, dispatch_report, curve_arrivals
+from brain_idea_observation import SC, PC, snapshot, check_report, check_flow, observe, stages, dispatch_report, curve_arrivals
 from brain_reserve_categories import CURRENT_IDEA_FILE
 
 
@@ -370,6 +370,38 @@ class Observation(TestCase):
                                        both=1, errors=1, throttled=1))
         self.assertEqual(rows[1], dict(rows[0],minutes=15,pc=2))
         self.assertEqual([r['versions'] for r in rows[2:]],[0,0])
+
+    def test_check_flow_counts_demand_and_first_judgments_once_at_window_edges(self):
+        old, new, late, closed, local = [sample(k) for k in ('old','new','late','done','local')]
+        for row in (old, new, late, local):
+            row['admission'] = dict(status='pending', coexistenceChecked=row is not local)
+        old['checkHistory'] = [
+            dict(at='2026-12-18T02:03:00Z', status=429),
+            dict(at='2026-12-18T02:05:00Z', status=200, verdicts={SC:'PASS', PC:'ERROR'}),
+            dict(at='2026-12-18T02:06:00Z', status=200, verdicts={SC:'PASS', PC:'ERROR'}),
+            dict(at='2026-12-18T02:07:00Z', status=429),
+            dict(at='2026-12-18T02:20:00Z', status=200, verdicts={SC:'PASS', PC:'PASS'})]
+        new['completedAt'] = '2026-12-18T02:18:00Z'
+        late['completedAt'] = '2026-12-18T02:20:00Z'
+        late['checkHistory'] = [dict(at='2026-12-18T02:21:00Z', status=200)]
+        closed['checkHistory'] = [dict(at='2026-12-18T02:15:00Z', status=200, verdicts={PC:'FAIL'})]
+        result = check_flow([old,new,late,closed,local], '2026-12-18T02:20:00Z', 15)
+        self.assertEqual(result['before'], dict(open=2,noAttempt=1,no200=1,noSC=1,noPC=2))
+        self.assertEqual(result['after'], dict(open=3,noAttempt=2,no200=2,noSC=2,noPC=2))
+        self.assertEqual((result['entered'],result['closed']), (2,1))
+        self.assertEqual((result['first'],result['secondToFourth'],result['fifthOrLater']), (1,2,1))
+        self.assertEqual((result['first200'],result['firstSC'],result['firstPC']), (1,0,2))
+        self.assertEqual((result['attempts'],result['throttled'],result['errors'],result['http200']), (4,1,1,3))
+        self.assertFalse(result['excluded'])
+
+    def test_check_flow_keeps_undated_reuse_outside_the_queue(self):
+        reuse, missing, earlier = sample('reuse',state='duplicate'), sample('missing'), sample('earlier')
+        missing['checkHistory'] = [dict(status=429)]
+        earlier['completedAt'] = END
+        result = check_flow([reuse,missing,earlier], END, 15)
+        self.assertEqual(result['excluded'], ['reuse','missing','earlier'])
+        self.assertEqual(result['after']['open'], 0)
+        self.assertEqual(result['attempts'], 0)
 
     def test_unclassified_warnings_preserve_pending_and_any_failure(self):
         job=sample(result='pending')

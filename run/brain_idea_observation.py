@@ -193,6 +193,66 @@ def check_windows(jobs, until):
     return windows
 
 
+def check_flow(jobs, until, minutes):
+    """Reconcile new demand, first attempts, repeat checks and closures over (start, end]."""
+    span = minutes * 60
+    events = Counter()
+    before, after = Counter(), Counter()
+    skipped = []
+    for job in jobs:
+        history = check_history(job)
+        admission = job.get('admission') or {}
+        if not (history or admission.get('coexistenceChecked')):
+            continue
+        completed = job.get('completedAt')
+        if not completed or any(not h.get('at') for h in history):
+            skipped.append(job['id'])
+            continue
+        age = seconds(completed, until)
+        if age < 0:
+            continue
+        dated = [(seconds(h['at'], until), h) for h in history]
+        if dated and dated[0][0] > age:
+            skipped.append(job['id'])
+            continue
+        closed = bool(dated and admission.get('fullCheck') and admission.get('status') in ('admitted','rejected'))
+        if age < span:
+            events['entered'] += 1
+        if closed and 0 <= dated[-1][0] < span:
+            events['closed'] += 1
+        first = {}
+        for n,(ago,h) in enumerate(dated, 1):
+            if ago < 0:
+                continue
+            if ago < span:
+                events['attempts'] += 1
+                events['first' if n == 1 else 'secondToFourth' if n <= 4 else 'fifthOrLater'] += 1
+                events['throttled'] += h.get('status') == 429
+                events['http200'] += h.get('status') == 200
+                events['errors'] += 'ERROR' in (h.get('verdicts') or {}).values()
+            if h.get('status') == 200:
+                first.setdefault('first200', ago)
+                for name,key in ((SC,'firstSC'), (PC,'firstPC')):
+                    if (h.get('verdicts') or {}).get(name) in ('PASS','FAIL'):
+                        first.setdefault(key, ago)
+        for key,ago in first.items():
+            events[key] += ago < span
+        for offset,queue in ((span,before), (0,after)):
+            if age < offset or (closed and dated[-1][0] >= offset):
+                continue
+            queue['open'] += 1
+            queue['noAttempt'] += not dated or dated[0][0] < offset
+            queue['no200'] += first.get('first200', -1) < offset
+            queue['noSC'] += first.get('firstSC', -1) < offset
+            queue['noPC'] += first.get('firstPC', -1) < offset
+    fields = ('open','noAttempt','no200','noSC','noPC')
+    counts = ('entered','closed','attempts','first','secondToFourth','fifthOrLater',
+              'http200','throttled','errors','first200','firstSC','firstPC')
+    return dict(minutes=minutes, before={k:before[k] for k in fields},
+                after={k:after[k] for k in fields}, excluded=skipped,
+                **{k:events[k] for k in counts})
+
+
 def check_contention(jobs, until):
     """Count intervening requests and project the next turn of each already due version."""
     end = datetime.fromisoformat(until).timestamp()
@@ -297,6 +357,7 @@ def check_report(jobs, until):
                            untilDue=distribution(-x for x in elapsed if x < 0))
     return dict(requests=sum(r['attempts'] for r in rows), versions=sum(r['attempts']>0 for r in rows),
                 throttled=check_throttles(jobs), windows=check_windows(jobs, until),
+                flow=[check_flow(jobs, until, m) for m in (15,30,60)],
                 contention=check_contention(jobs, until),
                 pendingOnlyWarnings=blocked,
                 waiting=queues, versionsWithValue=numbers,
