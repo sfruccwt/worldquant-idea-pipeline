@@ -151,27 +151,32 @@ def pending_coexistence(jobs, folders):
     names = sorted(details,key=lambda k:details[k]['is'].get('sharpe') or 0)
     conflicts = {'full':set(),'recent':set()}
     unknown = {'full':set(),'recent':set()}
+    # Pairwise deletion preserves each pair's own dates, including when a third curve starts late.
+    found = {k:v for k,v in curves.items() if v is not None}
+    panel = pd.concat(found,axis=1,sort=True) if found else pd.DataFrame()
+    full = panel.corr(min_periods=500)
+    groups = {}
+    for k in found:
+        end = details[k]['settings'].get('endDate')
+        if end:
+            groups.setdefault(end,[]).append(k)
+    recent = {}
+    for date,members in groups.items():
+        if len(members) < 2 or len(panel) < 500:
+            continue
+        end = pd.Timestamp(date)
+        data = panel.loc[end-pd.DateOffset(years=4)+pd.Timedelta(days=1):end,members]
+        recent[date] = data.corr(min_periods=500)
     for a,b in combinations(names,2):
         x,y = details[a],details[b]
-        if curves[a] is None or curves[b] is None:
-            for pairs in unknown.values():
-                pairs.add((a,b))
-            continue
-        data = pd.concat([curves[a],curves[b]],axis=1,join='inner').dropna()
-        ends = {d['settings'].get('endDate') for d in (x,y)}
+        end = x['settings'].get('endDate')
+        short = recent.get(end) if end == y['settings'].get('endDate') else None
         same = rules.comparable_sharpe(x,y)
-        for window in conflicts:
-            subset = data
-            if window=='recent':
-                if len(ends)!=1 or None in ends:
-                    unknown[window].add((a,b))
-                    continue
-                end = pd.Timestamp(next(iter(ends)))
-                subset = data.loc[end-pd.DateOffset(years=4)+pd.Timedelta(days=1):end]
-            if len(subset)<500 or min(subset.std())<=0:
+        for window,matrix in (('full',full),('recent',short)):
+            if matrix is None or a not in found or b not in found or pd.isna(matrix.at[a,b]):
                 unknown[window].add((a,b))
                 continue
-            r = float(subset.iloc[:,0].corr(subset.iloc[:,1]))
+            r = min(1., max(-1., float(matrix.at[a,b])))
             # For comparable positive Sharpes only the stronger version can follow a high correlation.
             if not rules.correlation_allowed(r,y['is'].get('sharpe'),x['is'].get('sharpe'),same):
                 conflicts[window].add((a,b))

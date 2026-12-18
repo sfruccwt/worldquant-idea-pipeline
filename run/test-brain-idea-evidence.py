@@ -57,6 +57,22 @@ class PendingCoexistenceTests(unittest.TestCase):
         self.assertEqual(pending_coexistence([a,b,c],[])['both']['upperBound'],1)
 
     @patch('brain_idea_evidence.observed_curve')
+    def test_pending_pairs_keep_their_own_dates_and_distinct_ends(self,read):
+        jobs = [self.job(k,2) for k in 'abcd']
+        raw = pd.Series(np.tile([1.,-1.],251),index=pd.bdate_range('2021-01-01',periods=502))
+        curves = dict(A=raw.iloc[1:],B=raw.iloc[:-1],C=raw.iloc[3:],D=raw*0)
+        read.side_effect = lambda d,_: curves[d['id']]
+        result = pending_coexistence(jobs,[])
+        for key in ('full','recent','both'):
+            self.assertEqual((result[key]['conflicts'],result[key]['unknown']), (1,5))
+        jobs[1]['detail']['settings']['endDate']='2023-06-30'
+        result = pending_coexistence(jobs,[])
+        self.assertEqual(result['recent']['unknown'],6)
+        self.assertEqual(result['both']['conflicts'],1)
+        read.side_effect = lambda d,_: None
+        self.assertEqual(pending_coexistence(jobs,[])['both']['unknown'],6)
+
+    @patch('brain_idea_evidence.observed_curve')
     def test_local_waiting_and_reuse_are_not_extra_candidates(self,read):
         a,b,c,d,e = [self.job(k,2) for k in 'abcde']
         e['detail']['id']='A'
