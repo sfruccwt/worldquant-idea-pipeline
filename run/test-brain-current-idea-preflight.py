@@ -33,6 +33,8 @@ class SubmittedReferenceTests(unittest.TestCase):
                      'settings': {'delay': 1}}
         detail = {**submitted, 'id': 'candidate', 'grade': None, 'is': {}, 'type': 'REGULAR',
                   'settings': campaign.research.BASE_SETTINGS | campaign.research.FULL_WINDOW}
+        detail['is']['checks'] = [dict(name=k, result='PASS')
+                                  for k in campaign.v4.BASIC | {'LOW_2Y_SHARPE'}]
         submitted['settings'] = detail['settings']
         job = {'alpha': 'candidate', 'detail': detail, 'family': 'research', 'reserveByAlpha': True}
         with tempfile.TemporaryDirectory() as directory:
@@ -595,6 +597,27 @@ class AutomaticAdmissionTests(unittest.TestCase):
             allocation.pop('shutdown')
             campaign.fill_slots(jobs, None, 'test', 8, float('inf'))
             self.assertEqual(sent, ['last', 'first'])
+
+    def test_validation_dispatch_caps_include_inflight_and_failed_simulations(self):
+        allocation = dict(slots=9, validationOnly=True)
+        opening = dict(id=5, family='test')
+        jobs = [dict(id=str(i), family='prev', state='failed', dispatch=dict(status=201)) for i in range(298)]
+        jobs += [dict(id='live', state='uncertain', family='prev')]
+        jobs += [dict(id=str(i), family='test', state='planned') for i in range(300, 310)]
+        with (patch.object(campaign, 'load', return_value=allocation),
+              patch.object(campaign, 'OPENING_STATE', 'test'),
+              patch.object(campaign, 'active_assignment', return_value=opening),
+              patch.object(campaign.dispatch, 'stopped', return_value=False),
+              patch.object(campaign.dispatch, 'send') as send):
+            campaign.fill_slots(jobs, None, 'test', 9, float('inf'))
+            self.assertEqual(send.call_count, 1)
+            send.reset_mock()
+            opening['id'] = 6
+            campaign.fill_slots(jobs[-10:], None, 'test', 9, float('inf'))
+            self.assertFalse(send.called)
+            opening['id'] = 5
+            campaign.fill_slots(jobs[-10:], None, 'test', 9, float('inf'))
+            self.assertEqual(send.call_count, 8)
 
     def test_unlimited_run_refills_after_due_check_before_local_review(self):
         for target in (None, 1):

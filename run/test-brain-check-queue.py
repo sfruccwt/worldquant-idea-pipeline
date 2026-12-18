@@ -160,6 +160,51 @@ class Checks(unittest.TestCase):
             self.assertIs(queue.choose([a,b,c], 2900), a)
             self.assertEqual(queue.delay([dict(event(2900, 429), retryAfter=700)]), 700)
 
+    def test_prod_lanes_survive_restart_and_release_at_deadline(self):
+        import brain_prod_check as prod
+        a, b, c = row('a', due=450), row('b'), row('c')
+        a.update(prodStarted=100, checkHistory=[dict(event(100), kind='prod')])
+        with patch.object(queue, 'similarity', return_value=.2):
+            self.assertIsNone(queue.choose([a,b,c], 400, 1))
+            self.assertIs(queue.choose([a,b,c], 400, 2), b)
+            self.assertIs(queue.choose([a,b,c], 450, 1), a)
+            self.assertIs(queue.choose([a,b,c], 450, 2), b)
+            self.assertIs(queue.choose([a], 450, 2), a)
+            self.assertFalse(prod.expire([a], 1599))
+            self.assertTrue(prod.expire([a], 1600))
+            self.assertEqual(a['admission']['status'], 'prod_timeout')
+            self.assertIs(queue.choose([a,b,c], 1600, 1), b)
+
+    def test_expired_lane_without_probes_does_not_deadlock(self):
+        import brain_prod_check as prod
+        a = row('a', *[dict(event(t), kind='prod') for t in (1, 61, 1401)])
+        a.update(prodStarted=1)
+        saved = {}
+        self.assertTrue(prod.expire([a], 1501, saved.__setitem__))
+        self.assertEqual(saved['admission-a.json']['status'], 'prod_timeout')
+        self.assertTrue(queue.health([a], 1502)['pauseSimulations'])
+        self.assertFalse(queue.health([a], 1701)['pauseSimulations'])
+        b = row('b')
+        self.assertIs(queue.choose([a,b], 1701, 1), b)
+
+    def test_prod_retry_after_and_429_survive_restart(self):
+        import brain_prod_check as prod
+        h = dict(event(100, 429), kind='prod')
+        a = row('a', h, due=160)
+        a.update(prodStarted=100)
+        self.assertFalse(prod.occupies(a))
+        self.assertEqual(campaign.resume_check_time([a]), 160)
+        h['retryAfter'] = 180
+        self.assertEqual(campaign.resume_check_time([a]), 280)
+        self.assertEqual(prod.next_delay(h, 100, 100), 180)
+        self.assertEqual([prod.next_delay({}, 100, t) for t in (108,190,460)], [30,60,120])
+
+    def test_prod_recovery_does_not_require_full_verdict(self):
+        a = row('a', *[dict(event(i), kind='prod') for i in [0,60,120]])
+        self.assertTrue(queue.health([a], 900)['pauseSimulations'])
+        a['checkHistory'].append(dict(event(920), kind='prod', values={queue.PC:.78}))
+        self.assertFalse(queue.health([a], 921)['pauseSimulations'])
+
     def test_diagnostics_do_not_count_as_verdicts(self):
         a = row('a',event(1,SELF_CORRELATION='ERROR'))
         info = queue.health([a],30)

@@ -16,6 +16,7 @@ sys.path.insert(0, str(RUN))
 from brain_data import OUTPUT as OUT
 import brain_consultant as v4
 import brain_check_queue as checks
+import brain_prod_check as prod
 import brain_idea_opening as scheduler
 import brain_parallel_reserve as reserve
 from brain_idea_feedback import enhancement_todos, feedback_entry
@@ -35,11 +36,29 @@ FACTORIAL_STATUS = OUT / 'alpha-idea-factorial-20261205' / 'D' / 'status.json'
 OPENING_STATE = None
 
 
+PROD_LANES = 1
+
+
 def configure_workdir(workdir, opening_state):
-    global HERE, dispatch, research, ACTIVE, OPENING_STATE
+    global HERE, dispatch, research, ACTIVE, OPENING_STATE, PROD_LANES
     HERE = Path(workdir).resolve()
     HERE.mkdir(parents=True, exist_ok=True)
     OPENING_STATE = Path(opening_state).resolve()
+    allocation = load('slot-allocation.json', {})
+    PROD_LANES = allocation.get('prodLanes', 1)
+    if PROD_LANES not in (1, 2):
+        raise ValueError('Use one or two production correlation lanes')
+    reserve.BANK = reserve.PRIMARY_BANK
+    if allocation.get('validationOnly'):
+        if OPENING_STATE.parent != HERE:
+            raise ValueError('Validation needs an independent opening state in the run directory')
+        reserve.BANK = HERE / 'validation-bank'
+        if not all((reserve.BANK / f).is_file() for f in ('representatives.json', 'submitted-current.json')):
+            raise ValueError('Missing validation baseline')
+        evidence = reserve.policy().tools.evidence
+        evidence.PNL = reserve.BANK / 'daily-pnl'
+        evidence.PNL.mkdir(exist_ok=True)
+        evidence._curves.update({path.stem: path for path in evidence.PNL.glob('*.json')})
     dispatch, research, _ = idea.load_transport(HERE)
     dispatch.PEER_STOP = HERE / 'STOP'
     ACTIVE = dispatch.ACTIVE | {'unresolved'}
@@ -89,7 +108,11 @@ def progress(jobs, baseline, slots, active_idea=None):
     return {'at': research.now(), 'target': target, 'admitted': admitted, 'sharedAdmitted': shared,
             'targetReached': target is not None and len(shared) >= target, 'removedCombinations': len(removed),
             'netCampaignIncrease': len(admitted) - len(removed), 'slots': slots,
-            'activeIdea': active_idea, 'pipeline': 'V4.1',
+            'activeIdea': active_idea, 'pipeline': 'V4.2',
+            'prodLanes': PROD_LANES,
+            'prodActive': [r['id'] for r in jobs if prod.occupies(r)],
+            'prodReviews': [r['id'] for r in jobs if (r.get('admission') or {}).get('status')
+                            in ('research_review', 'prod_review', 'prod_timeout')],
             'checkQueue': checks.health(jobs, time.time()),
             **({'roundFeedback': feedback_entry(HERE / 'results-state.json', active_idea, jobs)} if active_idea else {}),
             **result_counts(jobs),
@@ -112,7 +135,7 @@ def due_admissions(jobs, now):
 
 
 def resume_check_time(jobs):
-    """Restore the worker-wide /check delay separately from per-Alpha deferrals."""
+    """Restore the worker-wide request gap separately from per-Alpha deferrals."""
     due = 0
     for job in jobs:
         receipt = (job.get('admission') or {}).get('fullCheck') or {}
@@ -123,7 +146,8 @@ def resume_check_time(jobs):
         at = last.get('at') or receipt.get('at')
         if at:
             delay = last.get('retryAfter') or dispatch.retry(receipt)
-            due = max(due, datetime.fromisoformat(at).timestamp() + max(30, delay))
+            gap = 60 if last.get('kind') == 'prod' and last.get('status') == 429 else 30
+            due = max(due, datetime.fromisoformat(at).timestamp() + max(gap, delay))
     return due
 
 
@@ -145,7 +169,7 @@ def timed_check(path):
 
 
 def next_correlation_check(jobs, now):
-    return checks.choose(jobs, now)
+    return checks.choose(jobs, now, PROD_LANES)
 
 
 def admission_turns(jobs, check_available, *, refill=False):
@@ -188,6 +212,8 @@ def evaluate_admission(job, get, *, allow_platform_check=True, jobs=()):
     if not (admission_pending(job) or deferred):
         return False
     now = time.time()
+    if prod.expire([job], now, save):
+        return True
     if now < job.get('checkDue', 0):
         return False
     if allow_platform_check:
@@ -207,12 +233,14 @@ def evaluate_admission(job, get, *, allow_platform_check=True, jobs=()):
     job['admission'] = reserve.admit({**job, 'state': 'complete'}, get, HERE,
                                     current_idea=True, allow_platform_check=allow_platform_check)
     outcome = job['admission']
-    receipt = outcome.get('fullCheck') or {}
+    receipt = outcome.get('prodCheck') or outcome.get('fullCheck') or {}
     body = receipt.get('body')
     rows = ((body.get('is') or {}).get('checks') or []) if isinstance(body, dict) else []
     if receipt:
         attempt = check_attempt(receipt, research.now())
         # Refreshing submitted references and comparing curves can cross a recheck boundary.
+        if outcome.get('prodCheck'):
+            prod_delay = prod.track(job, attempt, now, time.time())
         attempt['checkGroup'] = group
         attempt['representative'] = bool(group and group == job['alpha'])
         attempt['selectedAt'] = datetime.fromtimestamp(now, timezone.utc).isoformat()
@@ -220,7 +248,10 @@ def evaluate_admission(job, get, *, allow_platform_check=True, jobs=()):
     job['consultantProfile'] = outcome.get('consultantProfile') or v4.profile(
         detail['is'], rows or detail['is'].get('checks', []), {})
     delay = 30
-    if outcome['status'] == 'pending' and ('fullCheck' in outcome or not outcome.get('coexistenceChecked')):
+    if outcome.get('prodCheck') and outcome['status'] == 'pending':
+        job['checkAttempts'] = job.get('checkAttempts', 0) + 1
+        delay = prod_delay
+    elif outcome['status'] == 'pending' and ('fullCheck' in outcome or not outcome.get('coexistenceChecked')):
         job['checkAttempts'] = job.get('checkAttempts', 0) + 1
         if job['checkAttempts'] >= 4:
             outcome['status'] = 'deferred'
@@ -228,6 +259,8 @@ def evaluate_admission(job, get, *, allow_platform_check=True, jobs=()):
         if receipt and job['checkAttempts'] <= len(job['checkHistory']):
             delay = checks.delay(job['checkHistory'])
     job['checkDue'] = time.time() + max(delay, dispatch.retry(receipt))
+    if outcome.get('researchEvidence'):
+        job.update(consultantProfile=outcome['consultantProfile'], researchEvidence=outcome['researchEvidence'])
     return True
 
 
@@ -420,10 +453,17 @@ def dispatch_queue(jobs, scoped, active_idea, now):
 
 def fill_slots(jobs, scoped, active_idea, slots, drain_at):
     allocation = load('slot-allocation.json', {'slots': 0})
-    free = min(slots, allocation['slots']) - sum(job['state'] in ACTIVE for job in jobs)
+    live = sum(job['state'] in ACTIVE for job in jobs)
+    free = min(slots, allocation['slots'], 8) - live
+    if allocation.get('validationOnly'):
+        reservations = sum(r['state'] in ACTIVE or (r.get('dispatch') or {}).get('status') == 201
+                           or bool(r.get('simulation')) for r in jobs)
+        free = min(free, 300 - reservations)
     if OPENING_STATE is not None:
         current = active_assignment(OPENING_STATE, HERE)
         if not current or current['family'] != active_idea:
+            return None
+        if allocation.get('validationOnly') and current['id'] > 5:
             return None
         free = min(free, scheduler.budget(current, jobs)['remaining'])
     if free <= 0 or checks.health(jobs, time.time())['pauseSimulations']:
@@ -526,7 +566,8 @@ def run(batch=None):
         nonlocal next_check, login_check_at
         if path.endswith('/check') or '/correlations/' in path:
             response = timed_check(path)
-            next_check = time.time() + max(30, dispatch.retry(response))
+            gap = 60 if response.get('status') == 429 else prod.GAP
+            next_check = time.time() + max(gap, dispatch.retry(response))
             if response.get('status') == 401:
                 login_check_at = next_check
             return response
@@ -590,29 +631,20 @@ def run(batch=None):
                     job['reconcileDue'] = time.time() + 90
                 if job['state'] in {'running', 'awaiting_detail'}:
                     dispatch.receive(job, jobs)
+        if prod.expire(jobs, time.time(), save):
+            dispatch.save(jobs)
         health = checks.health(jobs, time.time())
         if health['pauseSimulations']:
             slots = 0
-        if (health['unresolvedSince'] is not None and not draining and login_check_at is None
-                and time.time() >= next_check and not dispatch.stopped()
-                and (health['pauseSimulations'] or next_correlation_check(jobs, time.time()) is None)):
-            probe = checks.diagnostic(jobs, health, time.time())
-            if probe:
-                row, kind = probe
-                receipt = get(f"/alphas/{row['alpha']}/correlations/{kind}")
-                record = check_attempt(receipt, research.now())
-                record.update(kind=kind, since=health['unresolvedSince'])
-                row.setdefault('correlationProbes', []).append(record)
-                dispatch.save(jobs)
         refill = (can_open and not enough and not dispatch.stopped()
                   and sum(job['state'] in ACTIVE for job in jobs) < slots
                   and bool(dispatch_queue(jobs, scoped, active_idea, time.time())))
         filled = False
-        checking = not draining and not dispatch.stopped()
+        checking = not draining and not dispatch.stopped() and not prod.daily_busy()
         for job in admission_turns(jobs, lambda now: checking and now >= next_check, refill=refill):
             if login_check_at is not None or time.time() >= pause_at:
                 break
-            # Leave a due /check first so a 401 still stops dispatch. An unlimited run can
+            # Let a due correlation request detect 401 before dispatch. An unlimited run can
             # start the next simulations before the slow local review of a finished Alpha.
             if refill and not filled and view['target'] is None and time.time() < next_check:
                 filled = True

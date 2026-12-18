@@ -14,8 +14,10 @@ from brain_reserve_categories import CURRENT_IDEA_FILE, CURRENT_IDEA_RUNS, categ
 
 from brain_data import OUTPUT
 import brain_consultant as v4
+import brain_prod_check as prod
 
-BANK = OUTPUT / 'alpha-submit-ready-40-20261121'
+PRIMARY_BANK = OUTPUT / 'alpha-submit-ready-40-20261121'
+BANK = PRIMARY_BANK
 BASIC_CHECKS = v4.BASIC
 
 @lru_cache(maxsize=1)
@@ -222,9 +224,15 @@ def admit(job, get, workdir, *, current_idea=False, mechanism_replacements=None,
     if not current_idea or detail.get('type') != 'REGULAR' or not v4.scope(detail.get('settings', {})):
         return record('ineligible', reason='非顾问美股 D1 FULL 回执')
     rows = detail['is'].get('checks', [])
-    if v4.decision(rows, simulation=True) == 'rejected':
+    simulation = v4.decision(rows, simulation=True)
+    if simulation == 'rejected':
         return record('rejected', reason='模拟检查未通过',
                       failedChecks=[x for x in rows if x['result'] == 'FAIL' and x['name'] != 'REGULAR_SUBMISSION'])
+
+    split = bool(job.get('reserveByAlpha'))
+    if split and simulation != 'passed':
+        return record('research_review', reason='模拟指标待核，保留警告原文',
+                      simulationChecks=rows)
 
     def platform_check():
         receipt = get(f'/alphas/{alpha}/check')
@@ -239,8 +247,24 @@ def admit(job, get, workdir, *, current_idea=False, mechanism_replacements=None,
                                    fullCheck=receipt)
         return receipt, None
 
+    def production_check():
+        receipt = get(prod.endpoint(alpha))
+        pc = prod.value(receipt, alpha)
+        if pc is None:
+            return receipt, record('pending', reason='等待生产相关性', coexistenceChecked=True, prodCheck=receipt)
+        if pc >= .70:
+            return receipt, record('prod_review', reason='需另核高相关 Sharpe 例外', coexistenceChecked=True,
+                                   prodCheck=receipt, prodMax=pc)
+        return receipt, None
+
+    receipt = None
+    if split and allow_platform_check and (job.get('admission') or {}).get('coexistenceChecked'):
+        # Poll outside the bank lock. On success recheck the current portfolio before admission.
+        receipt, outcome = production_check()
+        if outcome:
+            return outcome
     check = None
-    if not job.get('reserveByAlpha'):
+    if not split:
         check, outcome = platform_check()
         if outcome:
             return outcome
@@ -310,22 +334,33 @@ def admit(job, get, workdir, *, current_idea=False, mechanism_replacements=None,
                 (predecessors if pair['allowed'] else after_candidate).add(other_id)
         if issues:
             platform_evidence = {'fullCheck': check} if check is not None else {}
+            if receipt:
+                platform_evidence['prodCheck'] = receipt
             return record('rejected', reason=issues[0], issues=issues, pairs=pairs, **platform_evidence)
 
-        if check is None:
+        evidence = {'fullCheck': check}
+        if split:
             if not allow_platform_check:
-                return {'status': 'pending', 'alpha': alpha, 'reason': '等待完整检查', 'coexistenceChecked': True}
-            check, outcome = platform_check()
-            if outcome:
-                if outcome['status'] == 'pending':
-                    outcome['coexistenceChecked'] = True
-                return outcome
-
-        profile = v4.profile(detail['is'], check['body']['is']['checks'], v4.coverage(submitted))
+                return dict(status='pending', alpha=alpha, reason='等待生产相关性', coexistenceChecked=True)
+            if receipt is None:
+                receipt, outcome = production_check()
+                if outcome:
+                    return outcome
+            local = prod.local_evidence(alpha, rows, pairs, receipt)
+            pc = local['prodMax']
+            evidence = dict(prodCheck=receipt, researchEvidence=local)
+            profile = v4.profile(detail['is'], rows, v4.coverage(submitted))
+            sc = local['localSelfMax']
+            profile.update(prod=pc, self=sc, distinct=sc is not None and sc < .5 and pc < .5)
+        else:
+            profile = v4.profile(detail['is'], check['body']['is']['checks'], v4.coverage(submitted))
         if submitted:
             series = rules.tools.evidence.series
             profile.update(v4.portfolio_change(series(alpha), [series(row['id']) for row in submitted]))
         job = {**job, 'consultantProfile': profile}
+        if split:
+            job.pop('fullCheck', None)
+            job.pop('admission', None)
         now = datetime.now(timezone.utc).isoformat()
         relative = path.relative_to(root).as_posix()
         order = max((row.get('reserveOrder', 0) for row in old), default=-1) + 1
@@ -337,7 +372,7 @@ def admit(job, get, workdir, *, current_idea=False, mechanism_replacements=None,
                 deps.add(alpha)
             row['reservePredecessors'] = sorted(deps)
         entry = {
-            **job, 'state': 'complete', 'metrics': detail['is'], 'fullCheck': check,
+            **job, 'state': 'complete', 'metrics': detail['is'], **evidence,
             'reserveOrder': order, 'reservePredecessors': sorted(predecessors),
             'reserveAdmission': {
                 'active': True, 'asOf': now, 'submittedIds': sorted(row['id'] for row in submitted),
@@ -349,7 +384,7 @@ def admit(job, get, workdir, *, current_idea=False, mechanism_replacements=None,
             },
         }
         decision = record('admitted', consultantProfile=profile, action='upgrade' if upgrades else 'new',
-                          pairs=pairs, replaces=sorted(upgrades), fullCheck=check,
+                          pairs=pairs, replaces=sorted(upgrades), **evidence,
                           **({'mechanismReplacements': replacements} if replacements else {}))
         rows = kept + [entry]
         rules.write(target, rows)

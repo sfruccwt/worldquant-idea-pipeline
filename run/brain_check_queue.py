@@ -5,6 +5,7 @@ from itertools import groupby
 from math import ceil
 
 import brain_consultant as rules
+import brain_prod_check as prod
 
 PC = 'PROD_CORRELATION'
 
@@ -94,7 +95,11 @@ def health(jobs, now):
             if fresh and t > now - 300:
                 starts.append(t)
             verdict = h.get('verdicts') or {}
-            if blank(h) or h.get('status') == 429:
+            if h.get('kind') == 'prod' and PC in h.get('values', {}):
+                unavailable.clear()
+                errors.clear()
+                continue
+            if h.get('kind') == 'prod' or blank(h) or h.get('status') == 429:
                 # A single stale retry before a long stop is not a continuing incident.
                 if unavailable and len(unavailable) < 3 and t - unavailable[-1] >= 1800:
                     unavailable.clear()
@@ -124,7 +129,11 @@ def health(jobs, now):
     if len(unresolved) >= 3 and now - since >= 1800:
         reasons.append('correlation_pending')
     if len(unavailable) >= 3 and now - unavailable[0] >= 900:
-        reasons.append('check_unavailable')
+        # With no ID to probe after the last timeout, allow a new candidate after the quiet period.
+        exhausted = (events[-1][2].get('kind') == 'prod' and now >= unavailable[-1] + 300
+                     and not any(queued(row) for row in jobs))
+        if not exhausted:
+            reasons.append('check_unavailable')
     return dict(newLimit=limit, recentStarts=len(starts), unresolvedRepresentatives=len(unresolved),
                 unresolvedSince=since, unavailableSince=unavailable[0] if unavailable else None,
                 unavailableCount=len(unavailable), pauseReasons=reasons,
@@ -212,13 +221,18 @@ def check_group(job, jobs):
                  for row, leader in group_members(ordinary_candidates(jobs)) if row is job), None)
 
 
-def choose(jobs, now):
+def choose(jobs, now, lanes=1):
     ready = [r for r in jobs if queued(r)]
     if not ready:
         return None
     state = health(jobs, now)
     if now < state['nextProbeAt']:
         return None
+    running = [row for row in ready if prod.occupies(row)]
+    due_running = [row for row in running if row.get('checkDue', 0) <= now]
+    revisit = min(due_running, key=lambda row: row.get('checkDue', 0), default=None)
+    if len(running) >= lanes or (revisit and state['pauseSimulations']):
+        return revisit
     available = state['recentStarts'] < state['newLimit']
     groups, normal, incomplete = {}, [], []
     for row in ready:
@@ -247,13 +261,21 @@ def choose(jobs, now):
             return (1, row.get('checkDue', 0))
         return (2, row.get('checkDue', 0))
 
+    # Do not start another representative of an already active PnL group.
+    def clear(row):
+        return not any(row is other or
+                       (row.get('alpha') and other.get('alpha') and
+                        (row['alpha'] == other['alpha'] or
+                         (similarity(row['alpha'], other['alpha']) or 0) >= .90))
+                       for other in running)
+
     # A 429 must not inherit priority from an older empty 200 response.
     throttled = []
 
     def pick(rows, key=priority):
         eligible = []
         for row in rows:
-            if not due(row):
+            if not due(row) or not clear(row):
                 continue
             history = row.get('checkHistory')
             if history and history[-1].get('status') == 429:
@@ -266,4 +288,5 @@ def choose(jobs, now):
             or pick(representatives(normal))
             or pick(samples)
             or pick(incomplete, lambda r: (not blank(last_success(r) or {}), r.get('checkDue', 0)))
+            or revisit
             or min(throttled, key=lambda r: seconds(r['checkHistory'][-1]['at']), default=None))

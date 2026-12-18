@@ -109,6 +109,49 @@ class Consultant(TestCase):
             self.assertEqual(partial['fills'], ['A'])
             self.assertEqual(partial['advances'], ['A', 'B'])
 
+    def test_split_admission_uses_only_the_matching_production_endpoint(self):
+        rules = reserve.policy()
+        with TemporaryDirectory() as tmp:
+            bank = Path(tmp)/'output'/'bank'
+            bank.mkdir(parents=True)
+            rules.write(bank/'representatives.json', [])
+            candidate = job()
+            rows = checks(SELF_CORRELATION='PENDING', PROD_CORRELATION='PENDING',
+                          DATA_DIVERSITY='PENDING', REGULAR_SUBMISSION='PENDING')
+            candidate['detail']['is']['checks'] = rows + [tower(3)]
+            endpoint = '/alphas/new/correlations/prod'
+            with patch.object(reserve, 'BANK', bank), patch.object(reserve, 'sync_submitted', return_value=[]), \
+                    patch.object(reserve, 'curve', return_value=True):
+                def evaluate(maximum, path=endpoint, status=200):
+                    def get(url):
+                        self.assertEqual(url, endpoint)
+                        return dict(path=path, status=status,
+                                    body=dict(schema=dict(name='prodCorrelation'), max=maximum))
+                    return reserve.admit(candidate, get, bank, current_idea=True)
+                local = reserve.admit(candidate, self.fail, bank, current_idea=True, allow_platform_check=False)
+                self.assertTrue(local['coexistenceChecked'])
+                candidate['admission'] = local
+                with patch.object(reserve, 'sync_submitted', side_effect=AssertionError):
+                    self.assertEqual(evaluate(None)['status'], 'pending')
+                self.assertEqual(evaluate(.4, '/alphas/other/correlations/prod')['status'], 'pending')
+                self.assertEqual(evaluate(.4, status=429)['status'], 'pending')
+                for number in (None, True, '0.1', 1.1, -2):
+                    self.assertEqual(evaluate(number)['status'], 'pending')
+                self.assertEqual(evaluate(.70)['status'], 'prod_review')
+                self.assertEqual(rules.read(bank/'representatives.json'), [])
+                candidate['detail']['is']['checks'].append(dict(name='UNITS', result='WARNING'))
+                self.assertEqual(reserve.admit(candidate, self.fail, bank, current_idea=True)['status'],
+                                 'research_review')
+                candidate['detail']['is']['checks'].pop()
+                result = evaluate(.6999)
+                self.assertEqual(result['status'], 'admitted')
+                entry, = rules.read(bank/'分类'/reserve.CURRENT_IDEA_FILE)
+                self.assertNotIn('fullCheck', entry)
+                self.assertEqual(entry['researchEvidence']['dataDiversity']['result'], 'PENDING')
+                self.assertFalse(entry['researchEvidence']['submissionVerified'])
+                self.assertEqual(entry['consultantProfile']['prod'], .6999)
+                self.assertEqual(entry['consultantProfile']['pyramids'], [])
+
     def test_real_admission_path(self):
         rules = reserve.policy()
         with TemporaryDirectory() as tmp:
@@ -118,7 +161,8 @@ class Consultant(TestCase):
             with patch.object(reserve, 'BANK', bank), patch.object(reserve, 'sync_submitted', return_value=[]), patch.object(reserve, 'curve', return_value=True):
                 def evaluate(**overrides):
                     receipt = dict(status=200, body={'is': {'checks': checks(**overrides)}})
-                    return reserve.admit(job(), lambda path: receipt, bank, current_idea=True)['status']
+                    return reserve.admit(dict(job(), reserveByAlpha=False), lambda path: receipt, bank,
+                                         current_idea=True)['status']
                 self.assertEqual(evaluate(PROD_CORRELATION='PENDING'), 'pending')
                 self.assertEqual(evaluate(SELF_CORRELATION='ERROR'), 'pending')
                 self.assertEqual(evaluate(PROD_CORRELATION='FAIL'), 'rejected')
