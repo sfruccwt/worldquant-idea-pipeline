@@ -1,0 +1,152 @@
+"""Exercise V4 observations using only local receipt shapes."""
+from copy import deepcopy
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase, main
+
+from brain_consultant import WINDOW, MANDATORY
+from brain_idea_observation import SC, PC, snapshot, check_report, observe, stages
+from brain_reserve_categories import CURRENT_IDEA_FILE
+
+
+START = '2026-12-18T02:00:00+00:00'
+DONE = '2026-12-18T02:01:20+00:00'
+END = '2026-12-18T02:04:00+00:00'
+
+
+def sample(name='v1', alpha='A', *, state='complete', result='admitted', code='rank(close)'):
+    settings = dict(WINDOW, region='USA', delay=1, simulationMode='FULL', instrumentType='EQUITY',
+                    testPeriod='P1Y')
+    labels = [dict(name=k, result='PASS') for k in sorted(MANDATORY | {'LOW_2Y_SHARPE'})]
+    labels.append(dict(name='MATCHES_PYRAMID', result='PASS', pyramids=[{'name': 'A'}], effective=1))
+    detail = dict(type='REGULAR', settings=settings, regular={'code':code}, id=alpha, grade=None,
+                  **{'is':{'checks':labels}})
+    check = dict(status=200, at='2026-12-18T02:01:30+00:00', body={'is':dict(checks=labels)})
+    row = dict(id=name, family='F', state=state, detail=detail, alpha=alpha,
+               admission={'status':result, 'alpha':alpha,'fullCheck':check})
+    if state!='duplicate':
+        row.update(dispatch={'status':201,'at':START}, simulation='sim'+name,
+                   progress={'body':{'status':'COMPLETE'},'at':DONE}, completedAt=DONE)
+    return row
+
+
+def report(jobs, *, baseline=(), current=(), submitted=(), slots=None):
+    return snapshot(jobs, {'submitted':[],'reserve':list(baseline)}, {},
+                    set(current),set(submitted),END,slots)
+
+
+class Observation(TestCase):
+    def test_unstarted(self):
+        summary = report([])
+        self.assertIsNone(summary['admittedPer100'])
+        self.assertEqual(summary['accepted']['count'], 0)
+        self.assertEqual(summary['checks']['elapsedSeconds'], {'n':0})
+
+    def test_accepted_including_failure_and_excluding_other_traffic(self):
+        first = sample()
+        jobs = [first, deepcopy(first),
+                dict(id='fail',state='failed',dispatch={'status':201},simulation='s'),
+                dict(id='reject',state='rejected',dispatch={'status':400}),
+                dict(id='throttle',state='throttled',dispatch={'status':429}),
+                dict(id='pending',state='running',dispatch={'status':201},simulation='p'),
+                dict(id='old',state='duplicate')]
+        summary = report(jobs,current=['A'])
+        self.assertEqual(summary['accepted']['count'],3)
+        self.assertEqual(summary['accepted']['outcomes'],{'failed':1,'running':1,'admitted':1})
+        self.assertEqual(summary['admitted'],1)
+        self.assertAlmostEqual(summary['admittedPer100'],100/3)
+        self.assertEqual(summary['newlyMeasured']['regular'], {'passed':1})
+
+    def test_roll_forward_and_deduplication(self):
+        alias = sample('alias','B',state='duplicate',code='rank( close )')
+        alias['detail']['settings']['testPeriod']='P1Y0M0D'
+        jobs=[sample(), alias, sample('id','A',state='duplicate',code='rank(open)'),
+              sample('prior','C',state='duplicate',code='rank(volume)'),
+              sample('old','D',state='duplicate',code='rank(vwap)'),
+              sample('used','E',state='platform_reused',code='rank(low)')]
+        s=report(jobs,baseline=['C'],current=['C','D'],submitted=['A'])
+        self.assertEqual([i['alpha'] for i in s['products']], ['A','D','E'])
+        self.assertEqual([i['location'] for i in s['products']],['submitted','current','outside'])
+        self.assertEqual(s['accepted']['count'],2)
+        self.assertEqual(s['admittedPer100'],150)
+        self.assertEqual(s['retainedPer100'],100)
+        self.assertEqual(s['freshAdmittedPer100'],50)
+        self.assertEqual(s['countable'],3)
+
+    def test_pending_is_not_a_terminal_rejection(self):
+        pending=sample(result='deferred')
+        pending['checkHistory']=[
+            dict(at='2026-12-18T02:01:23+00:00',status=200,elapsedSeconds=1.5,
+                 verdicts={SC:'ERROR',PC:'PENDING'}),
+            dict(at='2026-12-18T02:02:00+00:00',status=429,elapsedSeconds=.25,verdicts={})]
+        q=report([pending],slots=3)
+        self.assertEqual(q['checks']['requests'],2)
+        self.assertEqual(q['checks']['errorResponses'],1)
+        self.assertEqual(q['checks']['elapsedSeconds']['total'],1.75)
+        self.assertEqual(q['checks']['lastByVersion'][SC], {'MISSING':1})
+        self.assertEqual(q['checks']['openSeconds']['max'],160)
+        self.assertEqual(q['checks']['toFinalReceipt']['n'],0)
+        self.assertEqual(q['checks']['toFirstReceipt']['median'],3)
+        self.assertEqual(q['accepted']['outcomes'],{'deferred':1})
+        self.assertEqual(q['admitted'],0)
+        self.assertEqual(q['timing']['byConcurrencySeconds'][0],160)
+
+    def test_single_receipt_and_history_are_not_counted_twice(self):
+        job=sample()
+        check=check_report([job],END)
+        self.assertEqual(check['requests'],1)
+        self.assertEqual(check['elapsedSeconds'],{'n':0})
+        self.assertEqual(check['toFinalReceipt']['max'],10)
+        job['checkHistory']=[dict(at=job['admission']['fullCheck']['at'],status=200,
+                                  elapsedSeconds=2,verdicts={SC:'PASS',PC:'PASS'})]
+        history=check_report([job],END)
+        self.assertEqual(history['requests'],1)
+        self.assertEqual(history['elapsedSeconds']['total'],2)
+        self.assertEqual(history['responses'][PC],{'PASS':1})
+
+    def test_disjoint_rejections_and_overlapping_causes(self):
+        soft=sample(result='rejected')
+        soft['admission'].pop('fullCheck')
+        soft['detail']['is']['checks'].extend([dict(name=k,result='FAIL')
+            for k in ['LOW_SHARPE','LOW_FITNESS','REGULAR_SUBMISSION']])
+        local=sample(result='rejected')
+        local['admission']={'status':'rejected','pairs':[{'allowed':False}]}
+        full=sample(result='rejected')
+        full['admission']['failedChecks']=[dict(name=PC,result='FAIL')]
+        s=stages([soft,local,full])
+        self.assertEqual(s['outcomes'],dict(simulationRejected=1,correlationConflict=1,fullRejected=1))
+        self.assertEqual(s['failures'],{PC:1,'LOW_SHARPE':1,'LOW_FITNESS':1})
+
+    def test_never_infer_http_from_local_wait(self):
+        job=sample(result='pending')
+        job['admission'].pop('fullCheck')
+        checks=check_report([job],END)
+        self.assertEqual(checks['requests'],0)
+        self.assertEqual(checks['openSeconds']['min'],160)
+        self.assertNotIn('toFirstReceipt',checks['rows'][0])
+
+    def test_paused_snapshot_matches_current_files_without_creating_locks(self):
+        with TemporaryDirectory() as tmp:
+            directory=Path(tmp)
+            bank=directory/'bank'
+            (bank/'分类').mkdir(parents=True)
+            data={directory/'results-state.json':[sample()],
+                  directory/'baseline.json':dict(reserve=[],submitted=[]),
+                  directory/'checkpoint.json':dict(admitted={},phase='paused',at=END),
+                  bank/'分类'/CURRENT_IDEA_FILE:[dict(alpha='A')],
+                  bank/'submitted-current.json':dict(body=dict(results=[]))}
+            for file, body in data.items():
+                file.write_text(json.dumps(body), encoding='utf-8')
+            summary=observe(directory,bank,3)
+            self.assertEqual(summary['asOf'],END)
+            self.assertEqual(summary['retainedPer100'],100)
+            self.assertEqual(summary['receiptsOnly'],['A'])
+            self.assertEqual(summary['timing']['seconds'],240)
+            self.assertEqual(set(data),{p for p in directory.rglob('*') if p.is_file()})
+            for file,body in data.items():
+                self.assertEqual(json.loads(file.read_text(encoding='utf-8')),body)
+
+
+if __name__=='__main__':
+    main()
