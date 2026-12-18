@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from brain_idea_feedback import hypothesis_groups, window_changes
+from brain_idea_feedback import hypothesis_groups, matched_receipt, window_changes
 
 
 def daily_bp(path, alpha, book_size):
@@ -99,7 +99,7 @@ def paired(base, changed):
 
 
 def actual(job):
-    return job.get('detail') if job.get('state') == 'complete' else None
+    return matched_receipt(job) or None
 
 
 def observed_curve(detail, folders):
@@ -691,6 +691,8 @@ def includes_fields(code, prefixes):
 
 def field_usage(jobs, prefixes):
     """Count actual tests at each stage. A declined request never used a simulation slot."""
+    from brain_consultant import decision, scope
+    from brain_idea_observation import checks_from
     groups = {}
     for job in jobs:
         detail = actual(job) or {}
@@ -708,10 +710,23 @@ def field_usage(jobs, prefixes):
         row['registered'] += 1
         row['duplicates'] += job['state'] == 'duplicate'
         row['requestRejected'] += job['state'] == 'rejected'
-        row['accepted'] += bool(job.get('simulation'))
+        dispatch = job.get('dispatch')
+        row['accepted'] += (dispatch.get('status') == 201 if dispatch else bool(job.get('simulation')))
         row['failed'] += job['state'] == 'failed'
         row['completed'] += job['state'] == 'complete'
-        row['excellentOrSpectacular'] += detail.get('grade') in ('EXCELLENT', 'SPECTACULAR')
+        if detail.get('type') == 'REGULAR' and scope(detail.get('settings', {})):
+            observed = row.setdefault('consultant', dict(new=0, archived=0, simulationPassed=0,
+                                                        completeCheckPassed=0, pending=0, deferred=0))
+            observed['new' if job['state'] == 'complete' else 'archived'] += 1
+            checks = (detail.get('is') or {}).get('checks', [])
+            observed['simulationPassed'] += decision(checks, simulation=True) == 'passed'
+            receipt = (job.get('admission') or {}).get('fullCheck') or {}
+            observed['completeCheckPassed'] += (receipt.get('status') == 200
+                                                and decision(checks_from(receipt)) == 'passed')
+            if status in ('pending', 'deferred'):
+                observed[status] += 1
+        else:
+            row['excellentOrSpectacular'] += detail.get('grade') in ('EXCELLENT', 'SPECTACULAR')
         row['admissionRejected'] += status == 'rejected'
         row['admitted'] += status == 'admitted'
     return {'prefixes': prefixes, 'groups': list(groups.values())}

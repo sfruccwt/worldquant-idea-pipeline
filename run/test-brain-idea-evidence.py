@@ -111,6 +111,33 @@ class CrossIdeaTests(unittest.TestCase):
         self.assertEqual([(g['source'], g['fields'], g['excellentOrSpectacular']) for g in groups],
                          [('existingAlpha', 'remaining', 0), ('autonomous', 'remaining', 0)])
 
+    def test_consultant_acceptance_and_reuse_do_not_depend_on_grades(self):
+        import brain_consultant as v4
+        from brain_idea_feedback import hypothesis_groups, matched_receipt
+        labels = [dict(name=name, result='PASS') for name in v4.MANDATORY | {'LOW_2Y_SHARPE'}]
+        complete = version('signal', .05)
+        detail = complete['detail']
+        detail.update(type='REGULAR', grade=None, settings=dict(v4.WINDOW, region='USA',
+                      instrumentType='EQUITY', delay=1, simulationMode='FULL'))
+        detail['is']['checks'] = labels
+        complete.update(admission={'status':'admitted',
+                                   'fullCheck':dict(status=200, body={'is':{'checks':labels}})},
+                        dispatch={'status':201})
+        archived = dict(complete, id='local', state='duplicate', dispatch=None,
+                        admission={'status':'deferred'})
+        reused = dict(complete, id='reused', state='platform_reused', admission={'status':'pending'})
+        rows = [complete, archived, reused]
+        group = field_usage(rows, ['signal'])['groups'][0]
+        self.assertEqual(group['accepted'], 2)
+        self.assertEqual(group['consultant'], dict(new=1, archived=2, simulationPassed=3,
+                         completeCheckPassed=1, pending=1, deferred=1))
+        self.assertEqual(group['admitted'], 1)
+        self.assertFalse(matched_receipt(dict(reused, admission=None)))
+        self.assertFalse(matched_receipt(dict(reused, state='receipt_mismatch')))
+        versions = hypothesis_groups(rows, [complete])[0]['versions']
+        self.assertEqual([v.get('source') for v in versions], [None, 'archived', 'archived'])
+        self.assertTrue(all(v['alpha']==detail['id'] for v in versions))
+
     def test_direct_fields_exclude_local_names_functions_and_labels(self):
         codes = {'x': 'a=call_20; a-put_30', 'y': 'put_x=close; put_x*call_20',
                  'z': 'put_function(call_20)', 'w': 'call_20+group_rank(close,industry)',

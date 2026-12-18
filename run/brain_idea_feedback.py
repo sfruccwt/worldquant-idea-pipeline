@@ -365,6 +365,15 @@ def window_changes(base, changed):
     return result
 
 
+def matched_receipt(job):
+    if job.get('state') == 'complete':
+        return job.get('detail') or {}
+    if job.get('admission') and job.get('state') in ('duplicate', 'platform_reused'):
+        from brain_idea_observation import measured
+        return measured(job) or {}
+    return {}
+
+
 def hypothesis_groups(jobs, selected):
     """Show each recorded prediction alongside the versions that tested it in this family."""
     groups = {}
@@ -382,9 +391,10 @@ def hypothesis_groups(jobs, selected):
         decision = job.get('admission') or {}
         if decision:
             item['admission'] = {k: decision[k] for k in ('status', 'reason') if decision.get(k)}
-        if job.get('state') == 'complete' and job.get('detail'):
-            detail = job['detail']
+        if detail := matched_receipt(job):
             stats = detail['is']
+            if job['state'] != 'complete':
+                item['source'] = 'archived'
             item.update(alpha=detail['id'], neutralization=detail.get('settings', {}).get('neutralization'),
                         sharpe=stats.get('sharpe'), returns=stats.get('returns'), **sub_universe(stats))
         groups[key]['versions'].append(item)
@@ -398,8 +408,8 @@ def brief(entry):
     predictions = list(dict.fromkeys(j['prediction'] for j in rows if j.get('prediction')))
 
     def measured(job):
-        if job.get('state') == 'complete':
-            return job.get('detail') or {}
+        if detail := matched_receipt(job):
+            return detail
         history = job.get('returnedDetail') or {}
         if job.get('state') == 'duplicate' and history.get('id') == job.get('duplicateOf'):
             return history
@@ -424,7 +434,7 @@ def brief(entry):
             sub = sub_universe(metrics)
             if sub:
                 item['subMargin'] = sub['subMargin']
-            if job['state'] == 'duplicate':
+            if job['state'] in ('duplicate', 'platform_reused'):
                 item['source'] = 'archived'
             else:
                 source = job.get('enhancementTodoSource') or job.get('referenceState')
