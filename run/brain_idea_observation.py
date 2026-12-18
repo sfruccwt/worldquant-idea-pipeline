@@ -165,6 +165,34 @@ def check_throttles(jobs):
     return list(reversed(limits))
 
 
+def check_windows(jobs, until):
+    """Count versions old enough to observe the whole window, including those still waiting."""
+    windows = [dict(minutes=m, versions=0, attempted=0, http200=0, sc=0, pc=0, both=0,
+                    errors=0, throttled=0) for m in (5,15,30,60)]
+    for job in jobs:
+        start = job.get('completedAt')
+        history = check_history(job)
+        if not start or not (history or (job.get('admission') or {}).get('coexistenceChecked')):
+            continue
+        age = seconds(start, until)
+        dated = [(seconds(start, h['at']), h) for h in history if h.get('at')]
+        for row in windows:
+            limit = row['minutes'] * 60
+            if age < limit:
+                continue
+            seen = [h for t,h in dated if 0 <= t <= limit]
+            ok = [h for h in seen if h.get('status') == 200]
+            row['versions'] += 1
+            row['attempted'] += bool(seen)
+            row['http200'] += bool(ok)
+            for key, name in (('sc',SC),('pc',PC)):
+                row[key] += any((r.get('verdicts') or {}).get(name) in ('PASS','FAIL') for r in ok)
+            row['both'] += any(both_correlations(h) for h in ok)
+            row['errors'] += any('ERROR' in (r.get('verdicts') or {}).values() for r in ok)
+            row['throttled'] += any(r.get('status') == 429 for r in seen)
+    return windows
+
+
 def check_report(jobs, until):
     rows = [item for job in jobs if (item := check_observation(job, until))]
     attempts = [record for row in rows for record in row['verdicts']]
@@ -192,7 +220,7 @@ def check_report(jobs, until):
                            pastDue=distribution(x for x in elapsed if x >= 0),
                            untilDue=distribution(-x for x in elapsed if x < 0))
     return dict(requests=sum(r['attempts'] for r in rows), versions=sum(r['attempts']>0 for r in rows),
-                throttled=check_throttles(jobs),
+                throttled=check_throttles(jobs), windows=check_windows(jobs, until),
                 pendingOnlyWarnings=blocked,
                 waiting=queues, versionsWithValue=numbers,
                 withoutCorrelation200=sum(code == 200 and all(v[k] == 'MISSING' for k in (SC, PC))

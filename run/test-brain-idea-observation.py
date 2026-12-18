@@ -276,6 +276,24 @@ class Observation(TestCase):
         self.assertEqual(s['outcomes'],dict(simulationRejected=1,correlationConflict=1,fullRejected=1))
         self.assertEqual(s['failures'],{PC:1,'LOW_SHARPE':1,'LOW_FITNESS':1})
 
+    def test_fixed_windows_count_open_versions_and_exclude_early_successes_without_followup(self):
+        pending, blocked, done, recent, local = [sample(k) for k in ('pending','blocked','done','recent','local')]
+        for row in (pending, blocked, local):
+            row['admission'] = dict(status='pending', coexistenceChecked=row is not local)
+        recent['completedAt'] = '2026-12-18T02:14:00Z'
+        recent['admission']['fullCheck']['at'] = '2026-12-18T02:14:30Z'
+        pending['checkHistory'] = [
+            dict(at='2026-12-18T02:02:30Z', status=429),
+            dict(at='2026-12-18T02:03:30Z', status=429),
+            dict(at='2026-12-18T02:06:20Z', status=200, verdicts={SC:'PASS',PC:'ERROR'}),
+            dict(at='2026-12-18T02:07:00Z', status=200, verdicts={PC:'PASS',SC:'ERROR'})]
+        done['checkHistory'] = [dict(at=END,status=200,verdicts={SC:'PASS',PC:'PASS'})]
+        rows = check_report([pending,blocked,done,recent,local],'2026-12-18T02:16:20Z')['windows']
+        self.assertEqual(rows[0], dict(minutes=5, versions=3, attempted=2, http200=2, sc=2, pc=1,
+                                       both=1, errors=1, throttled=1))
+        self.assertEqual(rows[1], dict(rows[0],minutes=15,pc=2))
+        self.assertEqual([r['versions'] for r in rows[2:]],[0,0])
+
     def test_unclassified_warnings_preserve_pending_and_any_failure(self):
         job=sample(result='pending')
         rows=job['detail']['is']['checks']
