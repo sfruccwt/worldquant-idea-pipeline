@@ -333,6 +333,57 @@ def sign_comparisons(proposals):
     return suggestions
 
 
+def masked_event_hints(proposals):
+    """Preview a zero outside the event before testing a masked signal's sign."""
+    from brain_formula_preflight import tokens, operator_count, LIMIT
+
+    def arguments(items, start):
+        depth = 0
+        left = start + 2
+        args = []
+        for i in range(left, len(items)):
+            token = items[i][0]
+            if token in (',', ')') and not depth:
+                args.append(''.join(t[0] for t in items[left:i]))
+                if token==')':
+                    return args,items[i].end()
+                left = i+1
+            elif token=='(':
+                depth += 1
+            elif token==')':
+                depth -= 1
+        return [],None
+
+    hints = []
+    for row in proposals:
+        code = row.get('formula') or ''
+        items = tokens(code)
+        masked = {}
+        for i,t in enumerate(items[:-1]):
+            if t[0]!='if_else' or items[i+1][0]!='(':
+                continue
+            args,end = arguments(items,i)
+            if len(args)!=3:
+                continue
+            test,yes,no = args
+            if (i>=2 and items[i-1][0]=='=' and re.fullmatch(r'\w+', test)
+                    and no.lower()=='nan' and code[end:].lstrip().startswith(';')):
+                masked[items[i-2][0]] = test
+            if no!='0':
+                continue
+            m = re.fullmatch(r'and\((\w+),((\w+)\*[\w()+*/.-]+)(>=|<=)0\)',test)
+            if not m or masked.get(m[3])!=m[1]:
+                continue
+            opposite = '<' if m[4]=='>=' else '>'
+            replacement = f'if_else({m[1]},if_else({m[2]}{opposite}0,0,{yes}),0)'
+            candidate = code[:t.start()]+replacement+code[end:]
+            count = operator_count(candidate)
+            hints.append(dict(id=row['id'],signal=m[3],gate=m[1],before=code[t.start():end],
+                              after=replacement,operatorsAfter=count,withinLimit=count<=LIMIT,
+                              proposedFormula=candidate))
+    return hints
+
+
 def sub_universe(metrics):
     check = next((c for c in metrics.get('checks', []) if c.get('name') == 'LOW_SUB_UNIVERSE_SHARPE'), None)
     if check and check.get('value') is not None and check.get('limit') is not None:
@@ -499,6 +550,7 @@ def main():
             jobs = json.loads(state.read_text(encoding='utf-8-sig'))
             feedback = {'family': args.family, 'priorGuardWarnings': recurring_guards(jobs, proposals),
                         'signComparisonHints': sign_comparisons(proposals),
+                        'maskedEventHints': masked_event_hints(proposals),
                         'historyConcentrations': history_concentrations(jobs, proposals)}
         else:
             feedback = read_feedback(state, args.family)

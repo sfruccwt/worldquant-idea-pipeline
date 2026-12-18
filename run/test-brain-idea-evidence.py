@@ -16,7 +16,7 @@ from brain_idea_evidence import (compare_basket, compare_jobs, daily_bp, mean_sp
                                  opposing_weights, decompose_change, admission_basis,
                                  personal_pool, portfolio_increment, fitness_room)
 from brain_idea_feedback import (brief, feedback_entry, missing_guard_hint, read_feedback,
-                                 history_concentrations, recurring_guards, sign_comparisons)
+                                 history_concentrations, recurring_guards, sign_comparisons, masked_event_hints)
 from brain_simulation_usage import in_flight_time
 
 
@@ -53,6 +53,26 @@ class FitnessTests(unittest.TestCase):
         self.assertIn('missingDailyPnl',result)
         b['detail']['settings']['decay']=1
         self.assertNotIn('fitnessRatio',compare_jobs(a,b,[]))
+
+
+class MaskedEventTests(unittest.TestCase):
+    def test_zero_outside_event_is_only_a_preview(self):
+        code=('w = volume >= adv20; t = if_else(w, (vwap-close)/vwap, NaN); '
+              'e=if_else(and(w, t*(open-close)>=0),if_else(z>0,2*t,t),0); ts_mean(e,5)')
+        draft={'id':'draft','formula':code}
+        hint,=masked_event_hints([draft])
+        self.assertEqual(draft['formula'],code)
+        self.assertEqual(hint['after'],'if_else(w,if_else(t*(open-close)<0,0,if_else(z>0,2*t,t)),0)')
+        self.assertEqual(hint['operatorsAfter'],operator_count(code))
+        self.assertEqual(masked_event_hints([{'id':'nested','formula':hint['proposedFormula']}]),[])
+
+    def test_other_conditions_or_intentional_missing_outputs_are_not_changed(self):
+        code='t=if_else(event,close,NaN);if_else(and(event,t*open<=0),t,0)'
+        hint,=masked_event_hints([dict(id='a',formula=code)])
+        self.assertEqual(hint['after'],'if_else(event,if_else(t*open>0,0,t),0)')
+        for original,changed in [('and(event','and(another'),('NaN','0'),(',t,0)',',t,NaN)'),
+                                 ('t*open','other*open'),('and(','or('),('<=0','<0')]:
+            self.assertFalse(masked_event_hints([dict(id='b',formula=code.replace(original,changed))]))
 
 
 class PortfolioIncrementTests(unittest.TestCase):
