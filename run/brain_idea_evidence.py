@@ -960,8 +960,11 @@ def portfolio_increment(candidate, submitted, end_date):
     before = scaled.iloc[:, :-1].mean(axis=1)
     after = scaled.mean(axis=1)
     mean = (after.mean() - before.mean()) * (.5 / before.std() + .5 / after.std()) * sqrt(252)
+    months = pd.period_range(panel.index[0], panel.index[-1], freq='M')
+    missing = months.difference(panel.index.to_period('M').unique())
     result = dict(days=len(panel), baseSize=len(submitted), start=panel.index[0].date().isoformat(),
                   end=panel.index[-1].date().isoformat(), deltaSharpe=delta,
+                  missingMonths=[str(month) for month in missing],
                   meanContribution=float(mean), volatilityContribution=float(delta - mean),
                   recentFourYears=change(panel.loc[panel.index > end - pd.DateOffset(years=4)]))
     for label, freq in [('omitYear', 'Y'), ('omitQuarter', 'Q')]:
@@ -976,13 +979,44 @@ def portfolio_increment(candidate, submitted, end_date):
         vol = panel.loc[panel.index.year < year].std()
         if (vol > 0).all():
             y = panel.loc[panel.index.year == year] / vol
-            pieces.append(pd.DataFrame({'before': y.iloc[:, :-1].mean(axis=1), 'after': y.mean(axis=1)}))
+            pieces.append(pd.DataFrame({'before': y.iloc[:, :-1].mean(axis=1), 'candidate': y.iloc[:, -1]}))
     if pieces:
         prior = pd.concat(pieces)
-        if len(prior) >= 500 and (prior.std() > 0).all():
-            sharpe = prior.mean() / prior.std() * sqrt(252)
-            result['priorVolatility'] = dict(days=len(prior), deltaSharpe=float(sharpe['after'] - sharpe['before']),
-                                             sameDates=change(panel.loc[prior.index]))
+        if len(prior) >= 500:
+            effects = volatility_effects(panel.loc[prior.index], prior)
+            if effects:
+                result['priorVolatility'] = effects
+    return result
+
+
+def volatility_effects(panel, prior):
+    """Switch the submitted pool and the candidate to earlier risk estimates in both orders."""
+    size = panel.shape[1] - 1
+
+    def gain(pool, candidate):
+        combined = (size * pool + candidate) / (size + 1)
+        before, after = pool.std(), combined.std()
+        if min(before, after) <= 0:
+            return None
+        return float((combined.mean() / after - pool.mean() / before) * sqrt(252))
+
+    both = gain(prior['before'], prior['candidate'])
+    if both is None:
+        return {}
+    result = dict(days=len(prior), deltaSharpe=both, sameDates=None)
+    vol = panel.std()
+    if not (vol > 0).all():
+        return result
+    fixed = panel / vol
+    pool, candidate = fixed.iloc[:, :-1].mean(axis=1), fixed.iloc[:, -1]
+    same = gain(pool, candidate)
+    result['sameDates'] = same
+    pool_only = gain(prior['before'], candidate)
+    candidate_only = gain(pool, prior['candidate'])
+    if None not in (same, pool_only, candidate_only):
+        result.update(poolOnly=pool_only, candidateOnly=candidate_only,
+                      poolEffect=.5 * (pool_only - same + both - candidate_only),
+                      candidateEffect=.5 * (candidate_only - same + both - pool_only))
     return result
 
 

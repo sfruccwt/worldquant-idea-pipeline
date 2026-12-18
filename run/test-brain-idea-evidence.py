@@ -99,6 +99,44 @@ class PortfolioIncrementTests(unittest.TestCase):
         self.assertAlmostEqual(result['omitYear']['deltaSharpe']['2019'], result['recentFourYears'])
         self.assertEqual(len(result['omitQuarter']['deltaSharpe']), 20)
 
+    def test_whole_month_without_common_returns_and_separate_risk_weight_effects(self):
+        missing = self.days[(self.days.year == 2020) & (self.days.month == 3)]
+        candidate = self.candidate.drop(missing)
+        candidate.loc['2021'] *= 4.
+        ref = self.pool.copy()
+        ref.loc['2022'] *= 2.
+        r = portfolio_increment(candidate, [ref, self.pool], '2023-12-31')
+        self.assertEqual(r['missingMonths'], ['2020-03'])
+        prior = r['priorVolatility']
+        panel = pd.concat([ref, self.pool, candidate], axis=1).dropna()
+        fixed = panel.loc['2020':]
+        fixed = fixed / fixed.std()
+        historical = pd.concat([panel.loc[str(year)] / panel.loc[:str(year-1)].std()
+                                for year in range(2020, 2024)])
+        self.assertEqual(prior['days'], len(fixed))
+        self.assertTrue(historical.index.equals(fixed.index))
+
+        def sharpe(x):
+            return x.mean() / x.std() * np.sqrt(252)
+
+        for key, pool, extra in [('sameDates',fixed,fixed), ('deltaSharpe',historical,historical),
+                                 ('poolOnly',historical,fixed), ('candidateOnly',fixed,historical)]:
+            mixed = pd.concat([pool.iloc[:, :2], extra.iloc[:, 2]], axis=1)
+            self.assertAlmostEqual(prior[key], sharpe(mixed.mean(axis=1)) - sharpe(pool.iloc[:, :2].mean(axis=1)))
+        self.assertAlmostEqual(prior['poolEffect'] + prior['candidateEffect'],
+                               prior['deltaSharpe'] - prior['sameDates'])
+        self.assertAlmostEqual(prior['poolEffect'] - prior['candidateEffect'],
+                               prior['poolOnly'] - prior['candidateOnly'])
+
+    def test_flat_candidate_on_later_dates_has_no_fixed_risk_comparison(self):
+        candidate = self.candidate.copy()
+        candidate.loc['2020':] = 0.
+        r = portfolio_increment(candidate, [self.pool], '2023-12-31')
+        self.assertEqual(r['missingMonths'], [])
+        self.assertAlmostEqual(r['priorVolatility']['deltaSharpe'],0)
+        self.assertIsNone(r['priorVolatility']['sameDates'])
+        self.assertNotIn('candidateEffect', r['priorVolatility'])
+
     def test_scale_invariance_and_short_windows(self):
         result = portfolio_increment(self.pool*2, [self.pool], '2020-12-31')
         self.assertAlmostEqual(result['deltaSharpe'], 0)
