@@ -54,6 +54,56 @@ class SubmittedReferenceTests(unittest.TestCase):
                 read.assert_called_once_with()
 
 
+class SimulationHistoryTests(unittest.TestCase):
+    def detail(self, name, day, status='UNSUBMITTED'):
+        return {'id': name, 'author': 'owner', 'status': status, 'type': 'REGULAR',
+                'dateCreated': f'2026-12-{day:02d}T12:00:00-05:00',
+                'settings': campaign.research.BASE_SETTINGS | campaign.research.FULL_WINDOW,
+                'regular': {'code': 'rank(close)'}, 'is': {'sharpe': 1.23}}
+
+    def test_ignore_submitted_only_history_and_resume_from_consultant_records(self):
+        old = self.detail('old', 1)
+        old['settings']['startDate'] = '2019-01-01'
+        candidate, active = self.detail('tested', 10), self.detail('live', 15, 'ACTIVE')
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            daily = output / 'brain-daily-submission'
+            for day in ('2026-12-01', '2026-12-15'):
+                (daily / day).mkdir(parents=True)
+            campaign.research.write(daily / '2026-12-01/account-latest.json', [old])
+            campaign.research.write(daily / '2026-12-15/account-latest.json', [active])
+            with (patch.object(campaign, 'HERE', output), patch.object(campaign, 'OUT', output),
+                  patch.object(campaign.research, 'account') as recent):
+                recent.return_value = {'tested': candidate, 'live': active, 'old': old}
+                first = campaign.simulation_history('owner')
+                recent.assert_called_once_with(full=False, cutoff=old['dateCreated'])
+                self.assertEqual(first, {'tested': candidate, 'live': active})
+                recent.return_value = {'more': self.detail('more', 17)}
+                second = campaign.simulation_history('owner')
+                recent.assert_called_with(full=False, cutoff=active['dateCreated'])
+                self.assertEqual(second, {**first, **recent.return_value})
+                with self.assertRaisesRegex(RuntimeError, 'account differs'):
+                    campaign.simulation_history('other')
+                self.assertEqual(recent.call_count, 2)
+
+    def test_cold_history_and_cutoff_ties(self):
+        first = self.detail('A', 15)
+        later = self.detail('B', 15)
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(campaign, 'HERE', Path(tmp)), patch.object(campaign, 'OUT', Path(tmp)),
+              patch.object(campaign.research, 'account') as recent):
+            recent.return_value = {'A': first}
+            campaign.simulation_history('owner')
+            recent.assert_called_once_with(full=True, cutoff=None)
+            recent.return_value = {'B': later}
+            self.assertEqual(campaign.simulation_history('owner'), {'A': first, 'B': later})
+            recent.assert_called_with(full=False, cutoff=first['dateCreated'])
+            recent.return_value = {'C': {**first, 'author': 'other'}}
+            with self.assertRaisesRegex(RuntimeError, 'account differs'):
+                campaign.simulation_history('owner')
+            self.assertEqual(campaign.load('consultant-history.json', {})['rows'], [first, later])
+
+
 class RegistrationTests(unittest.TestCase):
     def test_preview_uses_registered_parent_settings_after_review(self):
         from brain_idea_variants import prepare
@@ -445,6 +495,43 @@ class AutomaticAdmissionTests(unittest.TestCase):
             self.assertEqual(first['checkAttempts'],1)
             self.assertEqual(admit.call_count,3)
 
+    def test_empty_check_retry_uses_only_alternate_due_turns(self):
+        oldest, later, earlier = [self.measured(k) for k in ('first', 'later', 'earlier')]
+        oldest.update(admission=dict(status='pending', coexistenceChecked=True), checkDue=1.)
+        for row, start in ((later, '00:05:00'), (earlier, '00:01:00')):
+            response = dict(status=200, body='', headers={'retry-after':'1.0'})
+            row.update(admission=dict(status='deferred', coexistenceChecked=True, fullCheck=response),
+                       checkDue=1300., checkHistory=[campaign.check_attempt(response, '1970-01-01T'+start+'Z')])
+        jobs = [oldest, later, earlier]
+        self.assertIs(campaign.next_correlation_check(jobs, 1300), oldest)
+        finished = dict(admission=dict(status='rejected'), checkHistory=[dict(status=200)])
+        jobs.append(finished)
+        self.assertIs(campaign.next_correlation_check(jobs, 1299), oldest)
+        self.assertIs(campaign.next_correlation_check(jobs, 1300), earlier)
+        self.assertIs(campaign.next_correlation_check(jobs, 1860), later)
+        self.assertIs(campaign.next_correlation_check(jobs, 2100), oldest)
+        with (patch.object(campaign.time, 'time', return_value=1300),
+              patch.object(campaign.reserve, 'admit', return_value=dict(
+                  status='pending', coexistenceChecked=True, fullCheck=dict(status=429))) as admit):
+            self.assertFalse(campaign.evaluate_admission(earlier, None, allow_platform_check=False, jobs=jobs))
+            admit.assert_not_called()
+            self.assertTrue(campaign.evaluate_admission(earlier, None, jobs=jobs))
+            self.assertIs(campaign.next_correlation_check(jobs, 1350), oldest)
+            self.assertEqual(admit.call_count, 1)
+
+    def test_only_exact_empty_checks_with_retry_header_may_move_up(self):
+        oldest, other = self.measured('oldest'), self.measured('other')
+        oldest.update(admission=dict(status='pending', coexistenceChecked=True), checkDue=1.)
+        other.update(admission=dict(status='pending', coexistenceChecked=True), checkDue=100.)
+        for status, body, delay in ((200, '', None), (200, '', '0'), (200, None, '1'),
+                                    (200, ' ', '1'), (200, {}, '1'), (429, '', '1'), (200, '', '1')):
+            response = dict(status=status, body=body, headers={'retry-after':delay})
+            other['admission']['fullCheck'] = response
+            other['checkHistory'] = [campaign.check_attempt(response, '1970-01-01T00:00:00Z')]
+            self.assertIs(campaign.next_correlation_check([oldest,other], 899), oldest)
+            expected = other if (status, body, delay)==(200, '', '1') else oldest
+            self.assertIs(campaign.next_correlation_check([oldest,other], 900), expected)
+
     def test_wait_expires_while_loading_daily_pnl_and_oldest_check_gets_the_same_round(self):
         first, second, before, after = [self.measured(k) for k in ('first', 'second', 'before', 'after')]
         jobs = [second, first, before, after]
@@ -469,6 +556,29 @@ class AutomaticAdmissionTests(unittest.TestCase):
         self.assertEqual(visited, [('before', False), ('first', True), ('after', False)])
         self.assertNotIn('checkHistory', after)
         self.assertNotIn('checkHistory', second)
+
+    def test_free_slot_returns_to_dispatch_between_reviews_and_preserves_due_check(self):
+        waiting, first, second = jobs = [self.measured(k) for k in ('old', 'first', 'second')]
+        waiting.update(admission=dict(status='pending', coexistenceChecked=True), checkDue=30.)
+        with patch.object(campaign.time, 'time', return_value=29.) as clock:
+            turns = campaign.admission_turns(jobs, lambda now: now >= 30., refill=True)
+            self.assertIs(next(turns), first)
+            first.update(admission=dict(status='pending', coexistenceChecked=True), checkDue=64.)
+            clock.return_value = 34.
+            self.assertIs(next(turns), waiting)
+            waiting['checkDue'] = 64.
+            self.assertEqual(list(turns), [])
+            self.assertEqual(list(campaign.admission_turns(jobs, lambda now: now >= 64.)), [second])
+
+    def test_refill_respects_global_throttle_opening_and_batch(self):
+        planned = dict(id='one', family='current', state='planned')
+        throttle = dict(id='two', family='other', state='throttled', dispatchDue=120.)
+        later = dict(id='three', family='current', state='planned', dispatchDue=150.)
+        jobs = [planned, throttle, later]
+        self.assertEqual(campaign.dispatch_queue(jobs, {'one'}, 'current', 119.), [])
+        self.assertEqual(campaign.dispatch_queue(jobs, None, 'current', 120.), [planned])
+        self.assertEqual(campaign.dispatch_queue(jobs, {'three'}, 'current', 150.), [later])
+        self.assertEqual(campaign.dispatch_queue(jobs, None, None, 150.), jobs)
 
     def test_end_of_local_round_checks_due_time_again_and_honors_longer_wait(self):
         waiting, fresh = [self.measured(k) for k in ('waiting', 'fresh')]

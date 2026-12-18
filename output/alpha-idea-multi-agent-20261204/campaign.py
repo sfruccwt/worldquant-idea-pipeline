@@ -140,16 +140,34 @@ def timed_check(path):
 
 
 def next_correlation_check(jobs, now):
-    """Give a free check to the earliest due version that cleared local coexistence."""
-    ready = (row for row in jobs if (row.get('admission') or {}).get('coexistenceChecked')
-             and row['admission']['status'] in ('pending', 'deferred') and row.get('checkDue', 0) <= now)
-    return min(ready, key=lambda row: row.get('checkDue', 0), default=None)
+    """Reserve at least every other check for the oldest due version."""
+    ready = [row for row in jobs if (row.get('admission') or {}).get('coexistenceChecked')
+             and row['admission']['status'] in ('pending', 'deferred') and row.get('checkDue', 0) <= now]
+    oldest = min(ready, key=lambda row: row.get('checkDue', 0), default=None)
+    if len(ready) < 2 or sum(len(row.get('checkHistory') or []) for row in jobs) % 2 == 0:
+        return oldest
+
+    # Only a recent empty response that actually asked for another poll qualifies.
+    waiting = []
+    for row in ready:
+        receipt = row['admission'].get('fullCheck') or {}
+        history = row.get('checkHistory') or []
+        if (receipt.get('status') != 200 or receipt.get('body') != '' or dispatch.retry(receipt) <= 0
+                or not history or history[-1].get('status') != 200 or history[-1].get('verdicts')):
+            continue
+        at = datetime.fromisoformat(history[-1]['at']).timestamp()
+        if 900 <= now - at < 1800:
+            waiting.append((at, row))
+    return min(waiting, key=lambda pair: pair[0])[1] if waiting else oldest
 
 
-def admission_turns(jobs, check_available):
+def admission_turns(jobs, check_available, *, refill=False):
     """Revisit the oldest eligible check between local reviews and after the last one."""
     local = [job for job in due_admissions(jobs, time.time())
              if not (job.get('admission') or {}).get('coexistenceChecked')]
+    if refill:
+        # One local review makes progress even if another simulation finishes every turn.
+        local = local[:1]
     for job in [*local, None]:
         now = time.time()
         if check_available(now):
@@ -391,6 +409,52 @@ def register(jobs, history, batches, active_idea=None, *, account_details=None, 
     return waiting
 
 
+def dispatch_queue(jobs, scoped, active_idea, now):
+    """Select work for the current opening only after all dispatch backoffs expire."""
+    if any(job['state'] == 'throttled' and job.get('dispatchDue', 0) > now for job in jobs):
+        return []
+    return [job for job in jobs if job['state'] in {'planned', 'throttled'}
+            and (scoped is None or job['id'] in scoped)
+            and (active_idea is None or job['family'] == active_idea)
+            and now >= job.get('dispatchDue', 0)]
+
+
+def simulation_history(account):
+    """Refresh tested requests from a complete simulation history, never an ACTIVE-only page."""
+    cache = load('consultant-history.json', {})
+    past = []
+    cutoff = None
+    if cache and cache['account'] != account:
+        raise RuntimeError('BRAIN account differs from the simulation history')
+    if cache and cache['window'] == research.FULL_WINDOW:
+        past, cutoff = cache['rows'], cache['cutoff']
+    else:
+        # Daily submission snapshots can now contain just the submitted portfolio.
+        for path in sorted((OUT / 'brain-daily-submission').glob('*/account-latest.json'), reverse=True):
+            rows = research.read(path)
+            if any(row.get('status') == 'UNSUBMITTED' for row in rows):
+                past = rows
+                cutoff = max(row['dateCreated'] for row in past)
+                break
+    if any(row['author'] != account for row in past):
+        raise RuntimeError('BRAIN account differs from the simulation history')
+    recent = research.account(full=cutoff is None, cutoff=cutoff)
+    if any(row['author'] != account for row in recent.values()):
+        raise RuntimeError('BRAIN account differs from the simulation history')
+    details = {}
+    for row in [*past, *recent.values()]:
+        if (row.get('is') and row.get('type') == 'REGULAR' and v4.scope(row.get('settings', {}))
+                and research.actual_key(row) is not None):
+            details[row['id']] = row
+    if details:
+        record = {'account': account, 'window': research.FULL_WINDOW,
+                  'cutoff': max(row['dateCreated'] for row in details.values()),
+                  'rows': list(details.values())}
+        if record != cache:
+            save('consultant-history.json', record)
+    return details
+
+
 def run(batch=None):
     account = research.get('/users/self')['body']['id']
     reserve.refresh_submitted(research.get)
@@ -410,11 +474,7 @@ def run(batch=None):
     scoped = {proposal['id'] for proposal in research.read(batch)} if batch else None
     if scoped is not None and any(job['id'] not in scoped and job['state'] in ACTIVE for job in jobs):
         raise RuntimeError('Resolve existing simulations outside the selected batch before restarting')
-    past = research.read(max((OUT / 'brain-daily-submission').glob('*/account-latest.json')))
-    if {row['author'] for row in past} != {account}:
-        raise RuntimeError('BRAIN account differs from the simulation history')
-    latest = research.account(full=False, cutoff=max(row['dateCreated'] for row in past))
-    account_details = {row['id']: row for row in [*past, *latest.values()] if row.get('is')}
+    account_details = simulation_history(account)
     history = {research.actual_key(row): row['id'] for row in account_details.values()}
     waiting_parents = load('checkpoint.json', {}).get('waitingParents', [])
     next_check = resume_check_time(jobs)
@@ -475,7 +535,10 @@ def run(batch=None):
                     job['reconcileDue'] = time.time() + 90
                 if job['state'] in {'running', 'awaiting_detail'}:
                     dispatch.receive(job, jobs)
-        for job in admission_turns(jobs, lambda now: now >= next_check):
+        refill = (can_open and not enough and not dispatch.stopped()
+                  and sum(job['state'] in ACTIVE for job in jobs) < slots
+                  and bool(dispatch_queue(jobs, scoped, active_idea, time.time())))
+        for job in admission_turns(jobs, lambda now: now >= next_check, refill=refill):
             if login_check_at is not None or time.time() >= pause_at:
                 break
             if evaluate_admission(job, get, allow_platform_check=time.time() >= next_check, jobs=jobs):
@@ -513,13 +576,7 @@ def run(batch=None):
             handoff_current_round(view)
         if can_open and not enough and not draining and not dispatch.stopped():
             free = max(0, slots - len(view['inflight']))
-            backoff = max((job.get('dispatchDue', 0) for job in jobs if job['state'] == 'throttled'), default=0)
-            if time.time() < backoff:
-                free = 0
-            ready = [job for job in jobs if job['state'] in {'planned', 'throttled'}
-                     and (scoped is None or job['id'] in scoped)
-                     and (active_idea is None or job['family'] == active_idea)
-                     and time.time() >= job.get('dispatchDue', 0)]
+            ready = dispatch_queue(jobs, scoped, active_idea, time.time())
             priority = set(allocation.get('priority', []))
             ready.sort(key=lambda job: job['id'] not in priority)
             for job in ready[:free]:
