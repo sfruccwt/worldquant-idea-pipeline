@@ -2,7 +2,7 @@
 import argparse
 from bisect import bisect_right
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import re
@@ -253,7 +253,28 @@ def accepted_jobs(jobs):
             yield job
 
 
-def capacity_breakdown(jobs, timing):
+def curve_arrivals(jobs, directory, bank, until):
+    """Measure the interval from completed simulation details to the saved daily PnL response."""
+    rows = []
+    for job in accepted_jobs(jobs):
+        detail = measured(job)
+        start = job.get('completedAt')
+        if not start or not detail or job['state'] != 'complete':
+            continue
+        if decision(detail['is'].get('checks', []), simulation=True) == 'rejected':
+            continue
+        alpha = detail['id']
+        for root in (directory, bank):
+            receipt = read(root / 'daily-pnl' / f'{alpha}.json', {})
+            at = receipt.get('at')
+            if (receipt.get('status') == 200 and receipt.get('path') == f'/alphas/{alpha}/recordsets/daily-pnl'
+                    and at and seconds(start, at) >= 0 and seconds(at, until) >= 0):
+                rows.append(dict(version=job['id'], start=start, at=at, seconds=seconds(start, at)))
+                break
+    return rows
+
+
+def capacity_breakdown(jobs, timing, arrivals=()):
     """Partition nominal slot seconds using the worker's own registration and request times."""
     stamp = datetime.fromisoformat
     parts = timing.get('segments', [timing])
@@ -293,11 +314,20 @@ def capacity_breakdown(jobs, timing):
         if terminal and (detail or j['state'] == 'awaiting_detail'):
             add(terminal, detail, 'detail')
 
+    for r in arrivals:
+        add(r['start'], r['at'], 'toDailyPnl')
+    for j in jobs:
+        for h in check_history(j):
+            if h.get('at') and h.get('elapsedSeconds') is not None:
+                start = stamp(h['at']) - timedelta(seconds=h['elapsedSeconds'])
+                add(start.isoformat(), h['at'], 'fullCheck')
+
     starts = [stamp(part['start']) for part in parts]
     counts = Counter()
     times = sorted(set(change) | set(starts) | {cutoff})
     for part in parts:
         part['slotSeconds'] = Counter()
+        part['registeredOverlap'] = Counter()
     for left, right in zip(times, times[1:]):
         counts.update(change[left])
         if left < starts[0]:
@@ -311,6 +341,9 @@ def capacity_breakdown(jobs, timing):
         for key in ('active', 'sending', 'detail'):
             totals[key] += width * counts[key]
         totals['registeredWaiting'] += width * offered
+        for key in ('toDailyPnl', 'fullCheck', 'sending', 'detail'):
+            if counts[key]:
+                current['registeredOverlap'][key] += width * offered
         totals['insufficientQueue'] += width * (room - offered)
         totals['overAllocation'] += width * max(0, engaged - current['slots'])
 
@@ -506,7 +539,7 @@ def stages(jobs):
                 outcomes=dict(labels), failures=dict(causes), potentialCategories=dict(towers))
 
 
-def snapshot(jobs, baseline, checkpoint, current, submitted, until, slots=None):
+def snapshot(jobs, baseline, checkpoint, current, submitted, until, slots=None, *, arrivals=()):
     accepted = list(accepted_jobs(jobs))
     fresh = [j for j in accepted if j['state']=='complete']
     archived = [j for j in jobs if j['state'] in ('duplicate', 'platform_reused') and measured(j)]
@@ -537,7 +570,7 @@ def snapshot(jobs, baseline, checkpoint, current, submitted, until, slots=None):
         except ValueError as error:
             report['timingUnavailable'] = str(error)
         else:
-            capacity_breakdown(jobs, clock)
+            capacity_breakdown(jobs, clock, arrivals)
             report['timing'] = clock
             report['admittedPerHour'] = 3600*len(entries)/clock['seconds']
     report['polls'] = poll_report(accepted,until,report.get('timing',{}).get('segments',[]))
@@ -557,8 +590,10 @@ def observe(directory, bank, slots=None, *, jobs=None):
         raise ValueError('Need both the current Idea list and submitted snapshot')
     until = (checkpoint['at'] if checkpoint.get('phase') in ('completed','paused')
              else datetime.now(timezone.utc).isoformat())
+    arrivals = curve_arrivals(jobs, directory, bank, until)
     summary = snapshot(jobs,baseline,checkpoint,{r['alpha'] for r in current},
-                       {r['id'] for r in submitted['body']['results']},until,slots)
+                       {r['id'] for r in submitted['body']['results']},until,slots,arrivals=arrivals)
+    summary['dailyPnl'] = dict(toReceipt=distribution(r['seconds'] for r in arrivals),rows=arrivals)
     summary['dispatches'] = dispatch_report(directory,until,summary.get('timing',{}).get('segments',[]))
     return summary
 

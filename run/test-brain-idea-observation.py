@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase, main
 
 from brain_consultant import WINDOW, MANDATORY
-from brain_idea_observation import SC, PC, snapshot, check_report, observe, stages, dispatch_report
+from brain_idea_observation import SC, PC, snapshot, check_report, observe, stages, dispatch_report, curve_arrivals
 from brain_reserve_categories import CURRENT_IDEA_FILE
 
 
@@ -78,6 +78,33 @@ class Observation(TestCase):
         fixed = report([first],slots=1)['timing']['slotSeconds']
         self.assertEqual(fixed['active'],80)
         self.assertEqual(fixed['insufficientQueue'],160)
+
+    def test_queue_overlap_with_daily_pnl_and_checks_respects_real_slots(self):
+        job = sample()
+        job.update(registeredAt=START, requestStartedAt=START)
+        job['admission']['fullCheck']['elapsedSeconds'] = 2
+        jobs = [job, dict(id='b',state='planned',registeredAt=DONE),
+                dict(id='c',state='planned',registeredAt=DONE)]
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            bank = directory/'bank'
+            (bank/'daily-pnl').mkdir(parents=True)
+            file = bank/'daily-pnl'/'A.json'
+            receipt = dict(at='2026-12-18T02:01:40Z', status=200, path='/alphas/A/recordsets/daily-pnl')
+            for bad in [dict(at=START),dict(status=429),dict(path='/alphas/B/recordsets/daily-pnl')]:
+                file.write_text(json.dumps({**receipt,**bad}), encoding='utf-8')
+                self.assertFalse(curve_arrivals(jobs,directory,bank,END))
+            file.write_text(json.dumps(receipt), encoding='utf-8')
+            self.assertFalse(curve_arrivals(jobs,directory,bank,DONE))
+            arrivals = curve_arrivals(jobs,directory,bank,END)
+        self.assertEqual(arrivals[0]['seconds'],20)
+        plan = [dict(asOf=START,slots=1),dict(asOf='2026-12-18T02:01:25Z',slots=2)]
+        data = snapshot(jobs,dict(submitted=[],reserve=[]),{},set(),set(),END,plan,arrivals=arrivals)
+        old,new = data['timing']['segments']
+        self.assertEqual(old['registeredOverlap']['toDailyPnl'],5)
+        self.assertEqual(new['registeredOverlap']['toDailyPnl'],30)
+        self.assertEqual(new['registeredOverlap']['fullCheck'],4)
+        self.assertEqual(new['slotSeconds']['registeredWaiting'],310)
 
     def test_accepted_including_failure_and_excluding_other_traffic(self):
         first = sample()
