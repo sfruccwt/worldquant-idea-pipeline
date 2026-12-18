@@ -193,6 +193,35 @@ def check_windows(jobs, until):
     return windows
 
 
+def correlation_paths(rows):
+    """Record per-version evidence across retries while keeping paired verdicts on one receipt."""
+    paths = {}
+    for key in (SC, PC):
+        group = dict(judged=[], unavailableOnLatest=[], errorAfterJudgment=[],
+                     judgedAfterError=[], changedJudgment=[])
+        for row in rows:
+            series = [r[key] for r in row['verdicts']]
+            judged = [i for i, value in enumerate(series) if value in ('PASS', 'FAIL')]
+            if not judged:
+                continue
+            version = row['version']
+            group['judged'].append(version)
+            if judged[-1] != len(series) - 1:
+                group['unavailableOnLatest'].append(version)
+            if 'ERROR' in series[judged[0]+1:]:
+                group['errorAfterJudgment'].append(version)
+            if 'ERROR' in series[:judged[-1]]:
+                group['judgedAfterError'].append(version)
+            if len({series[i] for i in judged}) > 1:
+                group['changedJudgment'].append(version)
+        paths[key] = group
+    separate = set(paths[SC]['judged']) & set(paths[PC]['judged'])
+    paths['differentReceiptsOnly'] = [row['version'] for row in rows if row['version'] in separate
+                                      and not any(all(v[k] in ('PASS', 'FAIL') for k in (SC, PC))
+                                                  for v in row['verdicts'])]
+    return paths
+
+
 def check_report(jobs, until):
     rows = [item for job in jobs if (item := check_observation(job, until))]
     attempts = [record for row in rows for record in row['verdicts']]
@@ -227,7 +256,7 @@ def check_report(jobs, until):
                                           for r in rows for code, v in zip(r['httpStatus'], r['verdicts'])),
                 received=len(attempts),transportErrors=dict(Counter(k for r in rows for k in r['transportErrors'])),
                 unavailableSeconds=distribution(s for r in rows for s in r['unavailableSeconds']),
-                responses=summary(attempts), lastByVersion=summary(latest),
+                responses=summary(attempts), lastByVersion=summary(latest), paths=correlation_paths(rows),
                 errorResponses=sum('ERROR' in v.values() for v in attempts),
                 status=dict(Counter(str(code) for item in rows for code in item['httpStatus'])),
                 elapsedSeconds=distribution(s for r in rows for s in r['httpSeconds']),

@@ -197,6 +197,31 @@ class Observation(TestCase):
         self.assertEqual(report['toFinalReceipt']['n'], 1)
         self.assertEqual(report['toFinalReceipt']['min'], 160)
 
+    def test_retries_distinguish_errors_lost_evidence_and_changed_verdicts(self):
+        first, second, third = [sample(k, k, result='pending') for k in ('a', 'b', 'c')]
+        first['checkHistory'] = [
+            dict(at=DONE, status=200, verdicts={SC:'PASS',PC:'ERROR'}),
+            dict(at=END, status=200, verdicts={SC:'ERROR',PC:'PASS'})]
+        second['checkHistory'] = [
+            dict(at=DONE, status=200, verdicts={SC:'ERROR'}),
+            dict(at=DONE, status=200, verdicts={SC:'PASS'}),
+            dict(at=DONE, status=200, verdicts={SC:'FAIL',PC:'PASS'}),
+            dict(at=END, status=429, verdicts={})]
+        third['checkHistory'] = [
+            dict(at=DONE, status=200, verdicts={SC:'PASS'}),
+            dict(at=END, status=200, verdicts={})]
+        report = check_report([first,second,third], END)
+        paths = report['paths']
+        self.assertEqual(paths[SC], dict(judged=['a','b','c'], unavailableOnLatest=['a','b','c'],
+                                        errorAfterJudgment=['a'], judgedAfterError=['b'],
+                                        changedJudgment=['b']))
+        self.assertEqual(paths[PC], dict(judged=['a','b'], unavailableOnLatest=['b'],
+                                        errorAfterJudgment=[], judgedAfterError=['a'],
+                                        changedJudgment=[]))
+        self.assertEqual(paths['differentReceiptsOnly'], ['a'])
+        self.assertEqual(report['toBothCorrelations']['n'], 1)
+        self.assertEqual(report['waiting']['correlations']['versions'], ['a','c'])
+
     def test_numeric_history_uses_only_observed_values_including_zero(self):
         job = sample(result='pending')
         job['checkHistory'] = [dict(status=200,at=DONE,verdicts={SC:'PASS'},values={SC:0.0}),
