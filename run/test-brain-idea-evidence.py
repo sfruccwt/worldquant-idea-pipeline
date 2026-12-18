@@ -11,6 +11,7 @@ import pandas as pd
 
 from brain_formula_preflight import operator_count
 from brain_idea_evidence import (compare_basket, compare_jobs, daily_bp, mean_spread, origins,
+                                 pending_coexistence, simultaneous_bound,
                                  paired, prior_exposure, prior_book, compare_inventory, concurrent_conflicts,
                                  field_usage, split_by_fields, swap_effect, admission_sensitivity,
                                  opposing_weights, decompose_change, admission_basis,
@@ -25,6 +26,50 @@ def version(name, returns, parent=None):
     return dict(id=name, family='idea', state='complete', parent=parent, prediction=name,
                 detail={'id': name.upper(), 'settings': {'decay': 4}, 'regular': {'code': name},
                         'is': {'returns': returns, 'sharpe': 1, 'bookSize': 20000}})
+
+
+class PendingCoexistenceTests(unittest.TestCase):
+    def job(self,name,sharpe):
+        row = version(name,.1)
+        row['admission'] = dict(status='pending',coexistenceChecked=True)
+        row['detail']['is'].update(startDate='2014-01-01',sharpe=sharpe)
+        row['detail']['settings'].update(instrumentType='EQUITY', region='USA',universe='TOP3000',
+                                       delay=1,startDate='2014-01-01',endDate='2023-12-31',simulationMode='FULL')
+        return row
+
+    def test_bound_requires_all_pairs_and_can_skip_the_first_version(self):
+        self.assertEqual(simultaneous_bound([],[]),[])
+        self.assertEqual(simultaneous_bound(list('abcd'),[('a','b'),('a','d')]),list('bcd'))
+        self.assertEqual(simultaneous_bound(list('abc'),[('a','b'),('b','c'),('a','c')]),['a'])
+
+    @patch('brain_idea_evidence.observed_curve')
+    def test_two_windows_and_one_order_for_the_sharpe_exception(self,read):
+        a,b,c = self.job('a',2),self.job('b',2),self.job('c',2.2)
+        b['admission']['status']='deferred'
+        raw = pd.Series(np.tile([1.,-1.],900),index=pd.date_range('2017-01-01',periods=1800,freq='B'))
+        changed = raw.where(raw.index.year>=2020,-raw)
+        read.side_effect = lambda d,_: changed if d['id']=='B' else raw
+        report = pending_coexistence([c,b,a],[])
+        self.assertEqual(report['full']['upperBound'],3)
+        self.assertEqual(report['recent']['conflicts'],1)
+        self.assertEqual(report['both']['optimisticExample'],['b','c'])
+        c['detail']['settings']['universe']='OTHER'
+        self.assertEqual(pending_coexistence([a,b,c],[])['both']['upperBound'],1)
+
+    @patch('brain_idea_evidence.observed_curve')
+    def test_local_waiting_and_reuse_are_not_extra_candidates(self,read):
+        a,b,c,d,e = [self.job(k,2) for k in 'abcde']
+        e['detail']['id']='A'
+        d['admission']['coexistenceChecked']=False
+        c['admission']['status']='rejected'
+        read.side_effect=lambda detail,_: None if detail['id']=='B' else pd.Series([1.,2.])
+        result=pending_coexistence([a,b,c,d,e],[])
+        self.assertEqual((result['waiting'],result['distinct'],result['pairs']),(3,2,1))
+        self.assertEqual(result['missingDaily'],['b'])
+        self.assertEqual(result['both']['unknown'],1)
+        self.assertEqual(result['both']['upperBound'],2)
+        read.side_effect=lambda *_: pd.Series(np.arange(499.),index=pd.date_range('2020-01-01',periods=499))
+        self.assertEqual(pending_coexistence([a,b],[])['full']['unknown'],1)
 
 
 class FitnessTests(unittest.TestCase):

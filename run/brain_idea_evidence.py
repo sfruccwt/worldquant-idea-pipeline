@@ -112,6 +112,80 @@ def observed_curve(detail, folders):
     return values.loc[params.get('startDate'):params.get('endDate')]
 
 
+def simultaneous_bound(names, conflicts):
+    """Largest set with no known pair conflict, using the input order to break ties."""
+    blocked = {key:set() for key in names}
+    for a,b in conflicts:
+        blocked[a].add(b)
+        blocked[b].add(a)
+    best = []
+
+    def expand(chosen, available):
+        if len(chosen) > len(best):
+            best[:] = chosen
+        for i,key in enumerate(available):
+            if len(chosen)+len(available)-i <= len(best):
+                break
+            expand(chosen+[key],[k for k in available[i+1:] if k not in blocked[key]])
+
+    expand([],names)
+    return best
+
+
+def pending_coexistence(jobs, folders):
+    """Bound simultaneous additions from pending checks. Unmeasured pairs remain possible."""
+    from importlib import import_module
+    from itertools import combinations
+    rules = import_module('brain-factor-library')
+    unique = {}
+    waiting = 0
+    for job in jobs:
+        info = job.get('admission') or {}
+        if info.get('status') in ('pending','deferred') and info.get('coexistenceChecked'):
+            detail = actual(job)
+            if detail:
+                waiting += 1
+                unique.setdefault(detail['id'],(job['id'],detail))
+    details = dict(unique.values())
+    curves = {k:observed_curve(d,folders) for k,d in details.items()}
+    names = sorted(details,key=lambda k:details[k]['is'].get('sharpe') or 0)
+    conflicts = {'full':set(),'recent':set()}
+    unknown = {'full':set(),'recent':set()}
+    for a,b in combinations(names,2):
+        x,y = details[a],details[b]
+        if curves[a] is None or curves[b] is None:
+            for pairs in unknown.values():
+                pairs.add((a,b))
+            continue
+        data = pd.concat([curves[a],curves[b]],axis=1,join='inner').dropna()
+        ends = {d['settings'].get('endDate') for d in (x,y)}
+        same = rules.comparable_sharpe(x,y)
+        for window in conflicts:
+            subset = data
+            if window=='recent':
+                if len(ends)!=1 or None in ends:
+                    unknown[window].add((a,b))
+                    continue
+                end = pd.Timestamp(next(iter(ends)))
+                subset = data.loc[end-pd.DateOffset(years=4)+pd.Timedelta(days=1):end]
+            if len(subset)<500 or min(subset.std())<=0:
+                unknown[window].add((a,b))
+                continue
+            r = float(subset.iloc[:,0].corr(subset.iloc[:,1]))
+            # For comparable positive Sharpes only the stronger version can follow a high correlation.
+            if not rules.correlation_allowed(r,y['is'].get('sharpe'),x['is'].get('sharpe'),same):
+                conflicts[window].add((a,b))
+    conflicts['both'] = conflicts['full'] | conflicts['recent']
+    unknown['both'] = (unknown['full'] | unknown['recent']) - conflicts['both']
+    report = dict(waiting=waiting,distinct=len(names),pairs=len(names)*(len(names)-1)//2,
+                  missingDaily=[k for k,v in curves.items() if v is None])
+    for window,blocked in conflicts.items():
+        example = simultaneous_bound(names,blocked)
+        report[window] = dict(conflicts=len(blocked),unknown=len(unknown[window]),
+                              upperBound=len(example),optimisticExample=example)
+    return report
+
+
 def repeated_daily(jobs, curves):
     """Compare all observed dates and bp values. Keep each version's separate admission result."""
     groups = []
@@ -1054,6 +1128,8 @@ def main():
     parser = argparse.ArgumentParser(description='Trace admitted versions or compare measured portfolios offline')
     parser.add_argument('--state', type=Path, required=True)
     diagnostics = parser.add_mutually_exclusive_group()
+    diagnostics.add_argument('--pending-coexistence',action='store_true',
+                             help='Bound simultaneous additions conditional on the pending pair comparisons')
     diagnostics.add_argument('--sensitivity', nargs='*', metavar='VERSION',
                              help='Omit one day or quarter for admissions or named versions with recorded pairs')
     diagnostics.add_argument('--increment', nargs='*', metavar='VERSION',
@@ -1066,7 +1142,7 @@ def main():
     parser.add_argument('--field-prefixes', nargs='+', help='Count field use by source, or split a reference portfolio')
     parser.add_argument('--pnl-dir', type=Path, action='append', default=[])
     args = parser.parse_args()
-    if (args.sensitivity is not None or args.increment is not None) and any(
+    if (args.pending_coexistence or args.sensitivity is not None or args.increment is not None) and any(
             (args.targets, args.controls, args.reference_of, args.field_prefixes)):
         parser.error('Use admission diagnostics with --state and optional --pnl-dir only')
     if args.field_prefixes and (args.targets or args.controls) and not args.reference_of:
@@ -1075,7 +1151,10 @@ def main():
         parser.error('--subtract requires --targets and --controls')
     try:
         folders = [args.state.parent / 'daily-pnl', *args.pnl_dir]
-        if args.increment is not None:
+        if args.pending_coexistence:
+            jobs = json.loads(args.state.read_text(encoding='utf-8-sig'))
+            report = pending_coexistence(jobs,folders)
+        elif args.increment is not None:
             jobs = json.loads(args.state.read_text(encoding='utf-8-sig'))
             report = personal_pool(jobs, args.increment, args.state.resolve().parents[1], folders)
         elif args.sensitivity is not None:
