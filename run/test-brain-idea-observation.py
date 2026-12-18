@@ -136,7 +136,14 @@ class Observation(TestCase):
         first = sample()
         first.update(registeredAt=START, requestStartedAt=START)
         slots = [dict(asOf=START,slots=1),dict(asOf='2026-12-18T02:01:00Z',slots=0)]
-        old,drain = report([first],slots=slots)['timing']['segments']
+        timing = report([first],slots=slots)['timing']
+        old,drain = timing['segments']
+        self.assertEqual(timing['occupiedSeconds'],80)
+        self.assertEqual(timing['allocatedOccupiedSeconds'],60)
+        self.assertEqual(timing['excessInFlightSeconds'],20)
+        self.assertEqual(timing['utilization'],1)
+        self.assertEqual(drain['allocatedOccupiedSeconds'],0)
+        self.assertIsNone(drain['utilization'])
         self.assertEqual(drain['slotSeconds']['overAllocation'],20)
         self.assertEqual(drain['slotSeconds']['active'],20)
         self.assertEqual(drain['slotSeconds']['registeredWaiting'],0)
@@ -144,6 +151,21 @@ class Observation(TestCase):
         fixed = report([first],slots=1)['timing']['slotSeconds']
         self.assertEqual(fixed['active'],80)
         self.assertEqual(fixed['insufficientQueue'],160)
+
+    def test_lower_allocation_limits_utilization_only_while_actual_concurrency_exceeds_it(self):
+        a,b = sample('a'),sample('b')
+        b['progress']['at'] = END
+        plan = [dict(asOf=START,slots=2),dict(asOf='2026-12-18T02:01:00Z',slots=1)]
+        t = report([a,b],slots=plan)['timing']
+        old,new = t['segments']
+        self.assertEqual(new['occupiedSeconds'],200)
+        self.assertEqual(new['allocatedOccupiedSeconds'],180)
+        self.assertEqual(new['excessInFlightSeconds'],20)
+        self.assertEqual(new['utilization'],1)
+        self.assertEqual(t['occupiedSeconds'],320)
+        self.assertEqual(t['allocatedOccupiedSeconds'],300)
+        self.assertEqual(t['excessInFlightSeconds'],20)
+        self.assertEqual(t['utilization'],1)
 
     def test_queue_overlap_with_daily_pnl_and_checks_respects_real_slots(self):
         job = sample()

@@ -686,6 +686,8 @@ def allocation_time(jobs, changes, until):
         prior = cumulative
         elapsed = (right-left).total_seconds()
         occupied = sum(n*t for n,t in times.items())
+        # Running simulations can outlive a reduction in allocated slots.
+        assigned = sum(min(n, slots)*t for n,t in times.items())
         capacity += slots*elapsed
         busy += occupied
         cohort.sort(key=lambda j: stamp(j['dispatch']['at']))
@@ -704,7 +706,8 @@ def allocation_time(jobs, changes, until):
                 fill = (admitted[slots-1]-admitted[0]).total_seconds()
         segments.append(dict(start=left.isoformat(),end=right.isoformat(),slots=slots,
             seconds=elapsed,capacitySeconds=slots*elapsed,occupiedSeconds=occupied,
-            utilization=occupied/(slots*elapsed) if slots*elapsed else None,
+            allocatedOccupiedSeconds=assigned,excessInFlightSeconds=occupied-assigned,
+            utilization=assigned/(slots*elapsed) if slots*elapsed else None,
             accepted=len(cohort),byConcurrencySeconds=dict(sorted(times.items())),
             waitForAcceptance=distribution(seconds(j['registeredAt'],j['dispatch']['at'])
                                            for j in cohort if j.get('registeredAt')),
@@ -723,8 +726,10 @@ def allocation_time(jobs, changes, until):
             if duration > 0:
                 part['gapSeconds'][kind] += duration
     allocated = [s for s in segments if s['slots']]
+    assigned = sum(s['allocatedOccupiedSeconds'] for s in allocated)
     total.update(segments=segments,capacitySeconds=capacity,occupiedSeconds=busy,
-                 utilization=busy/capacity if capacity else None,
+                 allocatedOccupiedSeconds=assigned,excessInFlightSeconds=busy-assigned,
+                 utilization=assigned/capacity if capacity else None,
                  unallocatedSeconds=sum(s['seconds'] for s in segments if not s['slots']),
                  allocatedSeconds=sum(s['seconds'] for s in allocated),
                  allocatedEmptySeconds=sum(s['byConcurrencySeconds'].get(0,0) for s in allocated),
