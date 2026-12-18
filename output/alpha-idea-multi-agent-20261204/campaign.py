@@ -162,11 +162,13 @@ def evaluate_admission(job, get, *, allow_platform_check=True, jobs=()):
     body = receipt.get('body')
     rows = ((body.get('is') or {}).get('checks') or []) if isinstance(body, dict) else []
     if receipt:
+        correlations = [x for x in rows if x['name'] in ('PROD_CORRELATION', 'SELF_CORRELATION')]
         job.setdefault('checkHistory', []).append({
             'at': research.now(), 'status': receipt.get('status'), 'elapsedSeconds': receipt.get('elapsedSeconds'),
             'retryAfter': dispatch.retry(receipt),
             **({'transportError': receipt['transportError']} if 'transportError' in receipt else {}),
-            'verdicts': {x['name']: x['result'] for x in rows if x['name'] in ('PROD_CORRELATION', 'SELF_CORRELATION')}})
+            'verdicts': {x['name']: x['result'] for x in correlations},
+            'values': {x['name']: x['value'] for x in correlations if x.get('value') is not None}})
     job['consultantProfile'] = outcome.get('consultantProfile') or v4.profile(
         detail['is'], rows or detail['is'].get('checks', []), {})
     delay = 30

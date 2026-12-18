@@ -493,6 +493,20 @@ class AutomaticAdmissionTests(unittest.TestCase):
         self.assertEqual(campaign.resume_check_time([row, other]), 1230)
         self.assertEqual(campaign.resume_check_time([{'checkDue': 5000}]), 0)
 
+    def test_partial_correlation_value_remains_after_empty_retry(self):
+        row = self.measured('partial')
+        checks = [dict(name='SELF_CORRELATION',result='PASS',value=0.6563),
+                  dict(name='PROD_CORRELATION',result='ERROR',limit=0.7)]
+        replies = [dict(status=200,body={'is':{'checks':checks}}),dict(status=200,body=None)]
+        with patch.object(campaign.reserve, 'admit', side_effect=[
+                dict(status='pending',coexistenceChecked=True,fullCheck=response) for response in replies]):
+            for _ in replies:
+                row['checkDue'] = 0
+                self.assertTrue(campaign.evaluate_admission(row, None))
+        self.assertEqual(row['checkHistory'][0]['values'], {'SELF_CORRELATION':0.6563})
+        self.assertEqual(row['checkHistory'][1]['values'], {})
+        self.assertEqual(row['admission']['status'], 'pending')
+
     def test_unavailable_check_remains_pending_with_a_timed_attempt(self):
         for error, category in [('Browser response unavailable for /check', 'responseTimeout'),
                                 ('Failed to fetch', 'fetchFailed')]:

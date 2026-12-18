@@ -134,6 +134,22 @@ class Observation(TestCase):
         self.assertEqual(report['toFinalReceipt']['n'], 1)
         self.assertEqual(report['toFinalReceipt']['min'], 160)
 
+    def test_numeric_history_uses_only_observed_values_including_zero(self):
+        job = sample(result='pending')
+        job['checkHistory'] = [dict(status=200,at=DONE,verdicts={SC:'PASS'},values={SC:0.0}),
+                               dict(status=200,at=END,verdicts={SC:'PASS',PC:'ERROR'})]
+        job['admission']['fullCheck'] = dict(status=200, at=END, body={'is':{'checks':[
+            dict(name=SC,result='PASS',value=0.62),dict(name=PC,result='ERROR',limit=0.7)]}})
+        original = deepcopy(job)
+        summary = check_report([job], END)
+        self.assertEqual(job, original)
+        self.assertEqual(summary['versionsWithValue'], {SC:1,PC:0})
+        self.assertEqual(summary['rows'][0]['numericHistory'],
+                         [dict(at=DONE,attempt=1,values={SC:0.0}),
+                          dict(at=END,attempt=2,values={SC:0.62})])
+        job['admission']['fullCheck'] = dict(status=200, at=END, body=None)
+        self.assertEqual(len(check_report([job], END)['rows'][0]['numericHistory']),1)
+
     def test_disjoint_rejections_and_overlapping_causes(self):
         soft=sample(result='rejected')
         soft['admission'].pop('fullCheck')

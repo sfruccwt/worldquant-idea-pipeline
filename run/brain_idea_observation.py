@@ -69,6 +69,10 @@ def check_observation(job, until):
                             elapsedSeconds=final.get('elapsedSeconds'),
                             verdicts={c['name']: c['result'] for c in checks_from(final)
                                       if c['name'] in (SC, PC)}))
+    if history and final and 'values' not in history[-1]:
+        latest = {r['name']:r['value'] for r in checks_from(final)
+                  if r['name'] in (SC, PC) and r.get('value') is not None}
+        history[-1] = {**history[-1], 'values':latest}
     status = admission.get('status')
     if not history and status not in ('pending', 'deferred'):
         return None
@@ -90,6 +94,8 @@ def check_observation(job, until):
             waiting = 'correlations'
     result = dict(version=job['id'], state=status, attempts=len(history),
                   waiting=waiting,
+                  numericHistory=[dict(at=r.get('at'), attempt=i, values=r['values'])
+                                  for i,r in enumerate(history,1) if r.get('status') == 200 and r.get('values')],
                   httpSeconds=[r.get('elapsedSeconds') for r in responses],
                   httpStatus=[r.get('status') for r in responses],
                   transportErrors=[r.get('transportError','unknown') for r in missing],
@@ -122,6 +128,8 @@ def check_report(jobs, until):
                 blocked[job['id']] = names
     def summary(records):
         return {k: dict(Counter(v[k] for v in records)) for k in (SC, PC)}
+    numbers = {k:sum(any(k in r['values'] for r in row['numericHistory']) for row in rows)
+               for k in (SC, PC)}
     waiting = defaultdict(list)
     for row in rows:
         if row['waiting']:
@@ -131,7 +139,7 @@ def check_report(jobs, until):
               for key, group in waiting.items()}
     return dict(requests=sum(r['attempts'] for r in rows), versions=sum(r['attempts']>0 for r in rows),
                 pendingOnlyWarnings=blocked,
-                waiting=queues,
+                waiting=queues, versionsWithValue=numbers,
                 withoutCorrelation200=sum(code == 200 and all(v[k] == 'MISSING' for k in (SC, PC))
                                           for r in rows for code, v in zip(r['httpStatus'], r['verdicts'])),
                 received=len(attempts),transportErrors=dict(Counter(k for r in rows for k in r['transportErrors'])),
