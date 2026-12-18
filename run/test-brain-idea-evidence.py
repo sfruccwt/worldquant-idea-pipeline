@@ -18,7 +18,7 @@ from brain_idea_evidence import (compare_basket, compare_jobs, daily_bp, mean_sp
                                  personal_pool, portfolio_increment, basket_increments, fitness_room, admission_stress)
 from brain_idea_feedback import (brief, feedback_entry, missing_guard_hint, read_feedback,
                                  history_concentrations, recurring_guards, sign_comparisons, masked_event_hints,
-                                 linked_sign_controls, opposite_group_hints)
+                                 linked_sign_controls, opposite_group_hints, event_rank_hints)
 from brain_simulation_usage import in_flight_time
 
 
@@ -239,6 +239,30 @@ class MaskedEventTests(unittest.TestCase):
         for original,changed in [('and(event','and(another'),('NaN','0'),(',t,0)',',t,NaN)'),
                                  ('t*open','other*open'),('and(','or('),('<=0','<0')]:
             self.assertFalse(masked_event_hints([dict(id='b',formula=code.replace(original,changed))]))
+
+    def test_event_rank_keeps_non_events_out_of_the_rank_population(self):
+        from brain_formula_preflight import operator_count
+        code=('a = rank(if_else(e != 0, abs(e), NaN)); '
+              'v=if_else(and(e*x>0,and(w==0,a<0.5)),e,0);ts_decay_linear(v,6)')
+        draft=dict(id='v',formula=code)
+        hint,=event_rank_hints([draft])
+        self.assertEqual(draft['formula'],code)
+        self.assertEqual(hint['after'],'ar=rank(if_else(e != 0, abs(e), NaN)); a=if_else(e==0,0,ar)')
+        self.assertEqual(hint['operatorsAfter'],operator_count(code)+2)
+        self.assertTrue(hint['withinLimit'])
+        self.assertFalse(event_rank_hints([dict(draft, formula=hint['proposedFormula'])]))
+        heavy=code.replace('a<0.5','a>=.5')+'+close'*(64-operator_count(code))
+        self.assertEqual(operator_count(heavy),64)
+        self.assertFalse(event_rank_hints([dict(draft,formula=heavy)])[0]['withinLimit'])
+
+    def test_event_rank_does_not_change_other_uses_or_intentional_missingness(self):
+        code='a=rank(if_else(e!=0,abs(e),NaN));if_else(and(x>0,a>=0.5),e,0)'
+        self.assertEqual(len(event_rank_hints([dict(id='a',formula=code)])),1)
+        for old,new in [('e!=0','g!=0'),('NaN','0'),('NaN))','NaN)+1)'),('a=','ar=x;a='),
+                        ('and(','or('),(',e,0)',',x,0)'),(',e,0)',',e,NaN)'),('x>0','a>0'),
+                        ('a>=0.5','b>=0.5'),('a>=0.5','x*a>=0.5')]:
+            version=code.replace(old,new)
+            self.assertFalse(event_rank_hints([dict(id='v',formula=version)]), version)
 
 
 class PortfolioIncrementTests(unittest.TestCase):

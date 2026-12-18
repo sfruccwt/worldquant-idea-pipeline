@@ -439,6 +439,53 @@ def opposite_group_hints(proposals):
     return hints
 
 
+def event_rank_hints(proposals):
+    """Keep the rank population fixed and preview zero on days without an event."""
+    from brain_formula_preflight import tokens, operator_count, LIMIT
+
+    def threshold(test, name):
+        if test.startswith('and('):
+            args, end = call_arguments(tokens(test), 0)
+            return end == len(test) and any(threshold(arg, name) for arg in args)
+        return bool(re.fullmatch(re.escape(name) + r'(?:<|>=)0?\.5', test))
+
+    hints = []
+    for row in proposals:
+        code = row.get('formula') or ''
+        items = tokens(code)
+        names = [t[0] for t in items]
+        for i, token in enumerate(items):
+            if (i < 2 or names[i-1:i+4] != ['=', 'rank', '(', 'if_else', '(']
+                    or items[i-2].lastgroup != 'name'):
+                continue
+            rank, end = call_arguments(items, i)
+            gate, gate_end = call_arguments(items, i+2)
+            if (len(rank) != 1 or len(gate) != 3 or gate[2].lower() != 'nan'
+                    or code[gate_end:end].strip() != ')' or not code[end:].lstrip().startswith(';')):
+                continue
+            match = re.fullmatch(r'([A-Za-z_]\w*)!=0', gate[0])
+            name = names[i-2]
+            raw = name + 'r'
+            if not match or names.count(name) != 2 or raw in names:
+                continue
+            event = match[1]
+            for j in range(i+3, len(items)):
+                if names[j] != 'if_else' or items[j].start() <= end:
+                    continue
+                args, _ = call_arguments(items, j)
+                if len(args) != 3 or args[1:] != [event, '0'] or not threshold(args[0], name):
+                    continue
+                start = items[i-2].start()
+                after = f'{raw}={code[token.start():end]}; {name}=if_else({event}==0,0,{raw})'
+                candidate = code[:start] + after + code[end:]
+                count = operator_count(candidate)
+                hints.append(dict(id=row['id'], signal=event, rank=name, before=code[start:end],
+                                  after=after, operatorsAfter=count, withinLimit=count <= LIMIT,
+                                  proposedFormula=candidate))
+                break
+    return hints
+
+
 def masked_event_hints(proposals):
     """Preview a zero outside the event before testing a masked signal's sign."""
     from brain_formula_preflight import tokens, operator_count, LIMIT
@@ -641,6 +688,7 @@ def main():
                         'signComparisonHints': sign_comparisons(proposals),
                         'linkedSignControls': linked_sign_controls(proposals),
                         'maskedEventHints': masked_event_hints(proposals),
+                        'eventRankHints': event_rank_hints(proposals),
                         'oppositeGroupHints': opposite_group_hints(proposals),
                         'historyConcentrations': history_concentrations(jobs, proposals)}
         else:
