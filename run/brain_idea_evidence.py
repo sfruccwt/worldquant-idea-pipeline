@@ -943,18 +943,15 @@ def admission_stress(jobs, names, output, folders):
 
 def portfolio_increment(candidate, submitted, end_date):
     """Study sign changes on one fixed roster, re-estimating risk on each retained sample."""
-    from brain_consultant import portfolio_change
+    from brain_consultant import portfolio_panel_change
     if not submitted:
         raise ValueError('Need submitted references')
     panel = pd.concat([*submitted, candidate], axis=1, join='inner').dropna().sort_index()
     end = pd.Timestamp(end_date)
-    panel = panel.loc[:end]
+    panel = panel.loc[:end].copy()
 
     def change(part):
-        if len(part) < 500:
-            return None
-        columns = [part.iloc[:, i] for i in range(part.shape[1] - 1)]
-        return portfolio_change(part.iloc[:, -1], columns).get('deltaSharpe')
+        return portfolio_panel_change(part).get('deltaSharpe')
 
     delta = change(panel)
     if delta is None:

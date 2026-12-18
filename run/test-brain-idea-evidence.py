@@ -107,6 +107,22 @@ class PortfolioIncrementTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '500'):
             portfolio_increment(self.pool, [self.pool], '2019-12-31')
 
+    def test_unaligned_histories_are_joined_before_reestimating_each_quarter(self):
+        from brain_consultant import portfolio_change
+        second = self.pool.shift(4).dropna()
+        third = self.candidate.iloc[:-12].drop(self.days[30])
+        candidate = self.candidate.add(self.pool.shift(2)).dropna()
+        refs = [self.pool, second, third]
+        result = portfolio_increment(candidate, refs, '2023-12-31')
+        base = portfolio_change(candidate, refs)
+        self.assertEqual(result['days'], base['commonDays'])
+        self.assertAlmostEqual(result['deltaSharpe'], base['deltaSharpe'])
+        for quarter, delta in result['omitQuarter']['deltaSharpe'].items():
+            def retain(series):
+                return series[series.index.to_period('Q') != pd.Period(quarter)]
+            expected = portfolio_change(retain(candidate), [retain(s) for s in refs])
+            self.assertAlmostEqual(delta, expected['deltaSharpe'], places=10)
+
     def test_submitted_only_and_recorded_delta_check(self):
         job = version('a', .1)
         job['detail']['settings']['endDate'] = '2023-12-31'
