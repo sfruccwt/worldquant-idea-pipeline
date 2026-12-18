@@ -452,6 +452,32 @@ class Observation(TestCase):
         self.assertEqual(stages([job])['requiredSimulation'],{'rejected':1})
         self.assertFalse(stages([job])['pendingOnlyWarnings'])
 
+    def test_unknown_warnings_in_last_detailed_response_still_visible_after_throttle(self):
+        job = sample('waiting', result='deferred')
+        detail = job['admission']['fullCheck']
+        rows = detail['body']['is']['checks']
+        status = {SC:'PASS', PC:'ERROR'}
+        for item in rows:
+            if item['name'] in status:
+                item['result'] = status[item['name']]
+        rows += [dict(name=name, result='WARNING') for name in ('HT_TURNOVER','HT_AFTER_COST_SHARPE','UNITS')]
+        job['admission']['fullCheck'] = dict(at=END, status=429, body={'detail':'THROTTLED'})
+        job['checkHistory'] = [dict(at=DONE, status=200, verdicts=status, response=detail),
+                               dict(at=END, status=429, verdicts={})]
+        original = deepcopy(job)
+        result = check_report([job], END)
+        self.assertEqual(result['warningsIfCorrelationsPass'], {'waiting': dict(
+            at=DONE, attempt=1, correlations=status, warnings=['HT_AFTER_COST_SHARPE','UNITS'])})
+        self.assertEqual(result['pendingOnlyWarnings'], {})
+        self.assertEqual(result['openEvidence'], {'http429': {'selfOnly':['waiting']}})
+        self.assertEqual(job, original)
+        # A more recent verdict with no archived detail cannot inherit earlier warnings.
+        job['checkHistory'].insert(1, dict(at=DONE, status=200, verdicts=status))
+        self.assertEqual(check_report([job], END)['warningsIfCorrelationsPass'], {})
+        job['checkHistory'].pop(1)
+        next(r for r in rows if r['name']=='DATA_DIVERSITY')['result'] = 'PENDING'
+        self.assertEqual(check_report([job], END)['warningsIfCorrelationsPass'], {})
+
     def test_never_infer_http_from_local_wait(self):
         job=sample(result='pending')
         job['admission'].pop('fullCheck')

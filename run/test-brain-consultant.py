@@ -47,6 +47,23 @@ class Consultant(TestCase):
                 self.assertFalse(v4.checks_pass(checks(**{name: result})))
         self.assertEqual(v4.decision(checks(PROD_CORRELATION='FAIL', SELF_CORRELATION='ERROR')), 'rejected')
 
+    def test_consultant_warning_evidence_does_not_override_required_checks(self):
+        known = dict.fromkeys(('HT_TURNOVER', 'HT_HIGH_TURNOVER_RETURNS_RATIO', 'POOL_ORTHOGONAL',
+                               'MATCHES_THEMES', 'OSMOSIS_ALLOCATION', 'CLUSTER_TEST'), 'WARNING')
+        self.assertTrue(v4.checks_pass(checks(**known)))
+        for name in ('HT_LIQUID_TOP200_SHARPE', 'HT_AFTER_COST_SHARPE', 'HT_INVESTABLE_MAX_TRADE_SHARPE',
+                     'HT_INVESTABLE_MAX_POSITION_SHARPE', 'HT_INVESTABLE_MAX_TRADE_TURNOVER',
+                     'HT_ORTHOGONAL_RAM_NEUTRALIZATION', 'UNITS'):
+            with self.subTest(name=name):
+                rows = checks(**known, **{name:'WARNING'})
+                self.assertEqual(v4.decision(rows), 'pending')
+                self.assertFalse(v4.checks_pass(rows))
+                failed = checks(**known, PROD_CORRELATION='FAIL', **{name:'WARNING'})
+                self.assertEqual(v4.decision(failed), 'rejected')
+        for name in known:
+            self.assertEqual(v4.decision(checks(**{name:'ERROR'})), 'pending')
+            self.assertEqual(v4.decision(checks(**{name:'FAIL'})), 'rejected')
+
     def test_no_quota_consumed_for_admission(self):
         rows = checks(REGULAR_SUBMISSION='FAIL')
         self.assertEqual(v4.decision(rows), 'passed')

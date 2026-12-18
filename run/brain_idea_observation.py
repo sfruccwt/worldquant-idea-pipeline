@@ -111,6 +111,33 @@ def check_progress(history, final):
     return latest, 'unresolved' if seen else 'noCorrelation'
 
 
+def unresolved_warning_evidence(job):
+    """Report a second blocker in the last detailed check without changing its decision."""
+    admission = job.get('admission') or {}
+    if admission.get('status') not in ('pending', 'deferred'):
+        return None
+    history = check_history(job)
+    for i in range(len(history)-1, -1, -1):
+        h = history[i]
+        if h.get('status') != 200:
+            continue
+        receipt = h.get('response') or (admission.get('fullCheck') if i == len(history)-1 else None)
+        rows = checks_from(receipt or {})
+        if not rows:
+            if h.get('verdicts'):
+                return None
+            continue
+        correlations = {r['name']: r.get('result') for r in rows if r['name'] in (SC, PC)}
+        if (set(correlations) != {SC, PC} or not set(correlations.values()) <= {'PASS','ERROR','PENDING'}
+                or all(v == 'PASS' for v in correlations.values())):
+            return None
+        hypothetical = [dict(r, result='PASS') if r['name'] in (SC, PC) else r for r in rows]
+        names, only = warning_review(hypothetical, simulation=False)
+        if only:
+            return dict(at=h.get('at'), attempt=i+1, correlations=correlations, warnings=names)
+        return None
+
+
 def check_observation(job, until):
     """The same HTTP response can report both correlations. Count its elapsed time once."""
     admission = job.get('admission') or {}
@@ -398,6 +425,8 @@ def check_report(jobs, until):
                 flow=[check_flow(jobs, until, m) for m in (15,30,60)],
                 contention=check_contention(jobs, until),
                 pendingOnlyWarnings=blocked,
+                warningsIfCorrelationsPass={j['id']: evidence for j in jobs
+                                            if (evidence := unresolved_warning_evidence(j))},
                 waiting=queues, openEvidence=open_evidence, versionsWithValue=numbers,
                 withoutCorrelation200=sum(code == 200 and all(v[k] == 'MISSING' for k in (SC, PC))
                                           for r in rows for code, v in zip(r['httpStatus'], r['verdicts'])),
