@@ -276,6 +276,17 @@ class Observation(TestCase):
         self.assertEqual(s['outcomes'],dict(simulationRejected=1,correlationConflict=1,fullRejected=1))
         self.assertEqual(s['failures'],{PC:1,'LOW_SHARPE':1,'LOW_FITNESS':1})
 
+    def test_empty_exposures_are_kept_in_the_simulation_denominator(self):
+        absent, empty, held = [sample(k, result='rejected') for k in ('absent','empty','held')]
+        for row in (absent,empty,held):
+            row['admission'].pop('fullCheck')
+            row['detail']['is']['checks'].append(dict(name='LOW_TURNOVER',result='FAIL'))
+        empty['detail']['is'].update(longCount=0,shortCount=0,turnover=0)
+        held['detail']['is'].update(longCount=1,shortCount=0,turnover=0)
+        metrics = stages([absent,empty,held])
+        self.assertEqual(metrics['noPositions'],['empty'])
+        self.assertEqual(metrics['outcomes'],dict(simulationRejected=3))
+
     def test_fixed_windows_count_open_versions_and_exclude_early_successes_without_followup(self):
         pending, blocked, done, recent, local = [sample(k) for k in ('pending','blocked','done','recent','local')]
         for row in (pending, blocked, local):

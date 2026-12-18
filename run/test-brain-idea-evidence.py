@@ -16,7 +16,8 @@ from brain_idea_evidence import (compare_basket, compare_jobs, daily_bp, mean_sp
                                  opposing_weights, decompose_change, admission_basis,
                                  personal_pool, portfolio_increment, fitness_room, admission_stress)
 from brain_idea_feedback import (brief, feedback_entry, missing_guard_hint, read_feedback,
-                                 history_concentrations, recurring_guards, sign_comparisons, masked_event_hints)
+                                 history_concentrations, recurring_guards, sign_comparisons, masked_event_hints,
+                                 opposite_group_hints)
 from brain_simulation_usage import in_flight_time
 
 
@@ -56,6 +57,24 @@ class FitnessTests(unittest.TestCase):
 
 
 class MaskedEventTests(unittest.TestCase):
+    def test_opposite_peer_filter_keeps_recipient_in_the_input_series(self):
+        code = ('c=group_rank(cap,industry); x=returns; '
+                'm=if_else(c < 0.5,group_mean(if_else(c>=0.5,x,NaN),1,industry),'
+                'group_mean(if_else(c<0.5,x,NaN),1,industry)); x-m')
+        row = dict(id='cross',formula=code)
+        hint, = opposite_group_hints([row])
+        self.assertEqual(row['formula'],code)
+        self.assertEqual(hint['after'],'if_else(c<0.5,group_mean(x,if_else(c>=0.5,1,0),industry),'
+                                      'group_mean(x,if_else(c<0.5,1,0),industry))')
+        self.assertEqual(hint['operatorsAfter'], operator_count(code))
+        self.assertTrue(hint['proposedFormula'].endswith('; x-m'))
+        self.assertFalse(opposite_group_hints([dict(row,formula=hint['proposedFormula'])]))
+        for part,replace in [('c>=0.5','c>0.5'), ('c>=0.5','c<0.5'), ('c>=0.5','c>=0.7'),
+                             (',x,NaN',',y,NaN'), ('NaN','0'), ('1,industry','1,sector'),
+                             ('1,industry','cap,industry'), ('c < 0.5','a < 0.5')]:
+            new = code.replace(part,replace,1)
+            self.assertFalse(opposite_group_hints([dict(row,formula=new)]),new)
+
     def test_zero_outside_event_is_only_a_preview(self):
         code=('w = volume >= adv20; t = if_else(w, (vwap-close)/vwap, NaN); '
               'e=if_else(and(w, t*(open-close)>=0),if_else(z>0,2*t,t),0); ts_mean(e,5)')

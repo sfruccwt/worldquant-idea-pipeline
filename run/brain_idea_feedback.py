@@ -333,26 +333,62 @@ def sign_comparisons(proposals):
     return suggestions
 
 
+def call_arguments(items, start):
+    depth = 0
+    left = start + 2
+    args = []
+    for i in range(left, len(items)):
+        token = items[i][0]
+        if token in (',', ')') and not depth:
+            args.append(''.join(t[0] for t in items[left:i]))
+            if token==')':
+                return args,items[i].end()
+            left = i+1
+        elif token=='(':
+            depth += 1
+        elif token==')':
+            depth -= 1
+    return [],None
+
+
+def opposite_group_hints(proposals):
+    """Preview binary peer weights when both branches mask out the receiving stock."""
+    from brain_formula_preflight import LIMIT, NUMBER, operator_count, tokens
+
+    peer = re.compile(r'group_mean\(if_else\(([^,]+),(\w+),[Nn]a[Nn]\),1,(\w+)\)')
+    opposite = {'<':'>=', '<=':'>', '>':'<=', '>=':'<'}
+    hints = []
+    for row in proposals:
+        code = row.get('formula') or ''
+        if 'group_mean' not in code:
+            continue
+        items = tokens(code)
+        for i, token in enumerate(items[:-1]):
+            if token[0] != 'if_else' or items[i+1][0] != '(':
+                continue
+            args,end = call_arguments(items,i)
+            if len(args)!=3:
+                continue
+            gate = re.fullmatch(r'(\w+)(<=|>=|<|>)('+NUMBER+')',args[0])
+            left,right = peer.fullmatch(args[1]),peer.fullmatch(args[2])
+            if not gate or not left or not right or left.groups()[1:] != right.groups()[1:]:
+                continue
+            if left[1] != gate[1]+opposite[gate[2]]+gate[3] or right[1] != args[0]:
+                continue
+            def weighted(m):
+                return f'group_mean({m[2]},if_else({m[1]},1,0),{m[3]})'
+            replacement = f'if_else({args[0]},{weighted(left)},{weighted(right)})'
+            candidate = code[:token.start()] + replacement + code[end:]
+            count = operator_count(candidate)
+            hints.append(dict(id=row['id'], signal=left[2], group=left[3], gate=args[0],
+                              before=code[token.start():end], after=replacement,
+                              operatorsAfter=count, withinLimit=count<=LIMIT, proposedFormula=candidate))
+    return hints
+
+
 def masked_event_hints(proposals):
     """Preview a zero outside the event before testing a masked signal's sign."""
     from brain_formula_preflight import tokens, operator_count, LIMIT
-
-    def arguments(items, start):
-        depth = 0
-        left = start + 2
-        args = []
-        for i in range(left, len(items)):
-            token = items[i][0]
-            if token in (',', ')') and not depth:
-                args.append(''.join(t[0] for t in items[left:i]))
-                if token==')':
-                    return args,items[i].end()
-                left = i+1
-            elif token=='(':
-                depth += 1
-            elif token==')':
-                depth -= 1
-        return [],None
 
     hints = []
     for row in proposals:
@@ -362,7 +398,7 @@ def masked_event_hints(proposals):
         for i,t in enumerate(items[:-1]):
             if t[0]!='if_else' or items[i+1][0]!='(':
                 continue
-            args,end = arguments(items,i)
+            args,end = call_arguments(items,i)
             if len(args)!=3:
                 continue
             test,yes,no = args
@@ -551,6 +587,7 @@ def main():
             feedback = {'family': args.family, 'priorGuardWarnings': recurring_guards(jobs, proposals),
                         'signComparisonHints': sign_comparisons(proposals),
                         'maskedEventHints': masked_event_hints(proposals),
+                        'oppositeGroupHints': opposite_group_hints(proposals),
                         'historyConcentrations': history_concentrations(jobs, proposals)}
         else:
             feedback = read_feedback(state, args.family)

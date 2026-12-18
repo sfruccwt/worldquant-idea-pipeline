@@ -545,11 +545,14 @@ def stages(jobs):
     towers = Counter()
     warnings = Counter()
     unresolved = []
+    empty = []
     for job in jobs:
         labels[outcome(job)] += 1
         detail = measured(job)
         if not detail:
             continue
+        if all(detail['is'].get(key) == 0 for key in ('longCount','shortCount','turnover')):
+            empty.append(job['id'])
         checks = detail['is'].get('checks', [])
         required[decision([r for r in checks if r['name'] in BASIC | TIME_TEST],simulation=True)] += 1
         names,only = warning_review(checks,simulation=True)
@@ -562,7 +565,7 @@ def stages(jobs):
         failed.update(c['name'] for c in (job.get('admission') or {}).get('failedChecks', []))
         causes.update(sorted(failed - {'REGULAR_SUBMISSION'}))
     return dict(count=len(jobs), measured=sum(regular.values()), regular=dict(regular),
-                requiredSimulation=dict(required),
+                requiredSimulation=dict(required), noPositions=empty,
                 unclassifiedWarnings=dict(warnings),pendingOnlyWarnings=unresolved,
                 outcomes=dict(labels), failures=dict(causes), potentialCategories=dict(towers))
 
