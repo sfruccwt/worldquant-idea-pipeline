@@ -214,9 +214,29 @@ class Observation(TestCase):
             dict(at=END,status=200,elapsedSeconds=1,verdicts={})]
         info = check_report([queue,retry,local,delayed,other],END)['contention']
         self.assertEqual(info['last15Minutes'],dict(attempts=4,versions=2,first=1,fifthOrLater=1))
+        self.assertEqual((info['recentIntervals'],info['medianIntervalSeconds']), (4,60))
         self.assertEqual(info['overdue'],[
-            dict(version=k,nextAttempt=n,pastDue=160,attempts=2,versions=1,first=0,fifthOrLater=1)
+            dict(version=k,nextAttempt=n,pastDue=160,attempts=2,versions=1,first=0,fifthOrLater=1,
+                 position=n,spacingSeconds=n*30,estimatedSeconds=n*60)
             for n,k in enumerate('ab',1)])
+
+    def test_queue_positions_preserve_due_ties_and_defer_to_cross_version_retry(self):
+        jobs = [sample(k,k) for k in ('z','a','b')]
+        for row in jobs:
+            row['admission'] = dict(status='pending',coexistenceChecked=True)
+            row['checkDue'] = datetime.fromisoformat(DONE).timestamp()
+        jobs[-1]['checkDue'] -= 1
+        jobs[0]['admission']['status'] = 'deferred'
+        limited = sample('recent','limited')
+        limited['checkHistory'] = [dict(at='2026-12-18T02:03:40Z', status=429, retryAfter='100.0')]
+        limited['admission'].pop('fullCheck')
+        report = check_report(jobs+[limited],END)['contention']
+        self.assertIsNone(report['medianIntervalSeconds'])
+        self.assertEqual([(r['version'],r['spacingSeconds'],r['estimatedSeconds']) for r in report['overdue']],
+                         [('b',80,None),('z',110,None),('a',140,None)])
+        limited['checkHistory'].insert(0,dict(at='2026-12-18T02:03:00Z',status=200))
+        report = check_report(jobs+[limited],END)['contention']
+        self.assertEqual([r['estimatedSeconds'] for r in report['overdue']], [80,120,160])
 
     def test_retries_distinguish_errors_lost_evidence_and_changed_verdicts(self):
         first, second, third = [sample(k, k, result='pending') for k in ('a', 'b', 'c')]

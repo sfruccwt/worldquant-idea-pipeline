@@ -194,17 +194,24 @@ def check_windows(jobs, until):
 
 
 def check_contention(jobs, until):
-    """Measure observed opportunities while an eligible version has waited past its due time."""
+    """Count intervening requests and project the next turn of each already due version."""
     end = datetime.fromisoformat(until).timestamp()
     events = []
+    recent = []
+    next_allowed = end
     waiting = []
     for job in jobs:
         history = check_history(job)
         for n, h in enumerate(history, 1):
-            if not h.get('at') or h.get('elapsedSeconds') is None:
+            if not h.get('at'):
                 continue
             finished = datetime.fromisoformat(h['at']).timestamp()
-            if finished <= end:
+            if finished > end:
+                continue
+            next_allowed = max(next_allowed, finished + max(30, float(h.get('retryAfter') or 0)))
+            if finished >= end-900:
+                recent.append(finished)
+            if h.get('elapsedSeconds') is not None:
                 events.append((finished - h['elapsedSeconds'], job['id'], n))
         admission = job.get('admission') or {}
         due = job.get('checkDue')
@@ -216,9 +223,21 @@ def check_contention(jobs, until):
         turns = [(version, n) for t, version, n in events if t >= start and version != exclude]
         return dict(attempts=len(turns), versions=len({v for v, n in turns}),
                     first=sum(n == 1 for v,n in turns), fifthOrLater=sum(n >= 5 for v,n in turns))
-    rows = [dict(version=k, nextAttempt=n, pastDue=end-due, **opportunities(due, k))
-            for due, k, n in sorted(waiting)]
-    return dict(last15Minutes=opportunities(end-900), overdue=rows)
+    recent.sort()
+    gaps = [b-a for a,b in zip(recent, recent[1:])]
+    cadence = median(gaps) if gaps else None
+    rows = []
+    # The worker uses a stable sort. New arrivals and retries follow all versions due now.
+    for ahead,(due,k,n) in enumerate(sorted(waiting, key=lambda entry:entry[0])):
+        estimate = None
+        if cadence is not None:
+            step = max(30, cadence)
+            estimate = max(next_allowed, recent[-1]+step) - end + ahead*step
+        rows.append(dict(version=k, nextAttempt=n, pastDue=end-due, **opportunities(due,k),
+                         position=ahead+1, spacingSeconds=next_allowed-end+ahead*30,
+                         estimatedSeconds=estimate))
+    return dict(last15Minutes=opportunities(end-900), overdue=rows,
+                recentIntervals=len(gaps), medianIntervalSeconds=cadence)
 
 
 def correlation_paths(rows):
