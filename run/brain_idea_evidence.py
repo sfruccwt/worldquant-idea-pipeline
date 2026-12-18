@@ -152,6 +152,7 @@ def pending_coexistence(jobs, folders, *, reference=None, output=None):
     names = sorted(details,key=lambda k:details[k]['is'].get('sharpe') or 0)
     conflicts = {'full':set(),'recent':set()}
     unknown = {'full':set(),'recent':set()}
+    required_order = set()
     # Pairwise deletion preserves each pair's own dates, including when a third curve starts late.
     found = {k:v for k,v in curves.items() if v is not None}
     panel = pd.concat(found,axis=1,sort=True) if found else pd.DataFrame()
@@ -181,6 +182,8 @@ def pending_coexistence(jobs, folders, *, reference=None, output=None):
             # For comparable positive Sharpes only the stronger version can follow a high correlation.
             if not rules.correlation_allowed(r,y['is'].get('sharpe'),x['is'].get('sharpe'),same):
                 conflicts[window].add((a,b))
+            elif reference and not rules.correlation_allowed(r,x['is'].get('sharpe'),y['is'].get('sharpe'),same):
+                required_order.add((a,b))
     conflicts['both'] = conflicts['full'] | conflicts['recent']
     unknown['both'] = (unknown['full'] | unknown['recent']) - conflicts['both']
     report = dict(waiting=waiting,distinct=len(names),pairs=len(names)*(len(names)-1)//2,
@@ -224,6 +227,8 @@ def pending_coexistence(jobs, folders, *, reference=None, output=None):
 
         measurable = [k for k in names if k in found]
         choices = basket_increments([pool[k] for k in roster], found, baskets(measurable), end)
+        for row in choices:
+            row['requiredOrder'] = [pair for pair in combinations(row['versions'],2) if pair in required_order]
         report['basketChanges'] = dict(reference=reference, endDate=end, baseSize=len(pool),
                                        excludedUnknownPairs=len(unknown['both']), rows=choices)
     return report
@@ -1126,7 +1131,17 @@ def basket_increments(submitted, candidates, baskets, end_date):
             old,new = original[valid],updated[valid]
             a,b = old.std(ddof=1),new.std(ddof=1)
             if min(a,b) > 0:
-                row[metric] = float((new.mean()/b - old.mean()/a) * sqrt(252))
+                combined = new.mean()/b
+                row[metric] = float((combined - old.mean()/a) * sqrt(252))
+                if metric == 'priorVolatility' and len(ids) > 1:
+                    # A separately evaluated subset may include dates missing from this basket.
+                    marginal = {}
+                    for name,i in zip(row['versions'],ids):
+                        others = [column for column in ids if column != i]
+                        subset = old + additions[:, others].sum(axis=1)[valid]
+                        risk = subset.std(ddof=1)
+                        marginal[name] = float((combined - subset.mean()/risk) * sqrt(252)) if risk > 0 else None
+                    row['priorMarginal'] = marginal
 
     def scale(values, history):
         risk = history.std()

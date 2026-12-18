@@ -124,6 +124,11 @@ class PendingCoexistenceTests(unittest.TestCase):
         self.assertEqual(result['excludedUnknownPairs'], 7)
         self.assertIsNone(baskets['e',]['priorVolatility'])
         self.assertAlmostEqual(baskets['a','c']['deltaSharpe'], baskets['b','c']['deltaSharpe'])
+        self.assertEqual(baskets['a','c']['requiredOrder'], [])
+        jobs[1]['detail']['is']['sharpe'] = 2.25
+        directed = pending_coexistence(jobs, [], reference='f', output=Path('out'))
+        triple = next(r for r in directed['basketChanges']['rows'] if len(r['versions']) == 3)
+        self.assertEqual(triple['requiredOrder'], [('a','b')])
         self.assertGreater(report['both']['upperBound'], 2)
         with self.assertRaises(ValueError):
             pending_coexistence(jobs, [], reference='missing', output=Path('out'))
@@ -268,6 +273,19 @@ class PortfolioIncrementTests(unittest.TestCase):
                 expected = (new.mean()/new.std() - old.mean()/old.std()) * np.sqrt(252)
                 self.assertAlmostEqual(row[metric], expected, places=11)
                 self.assertEqual(row[count], len(part))
+                if len(row['versions']) > 1 and metric == 'priorVolatility':
+                    for j,name in enumerate(row['versions']):
+                        remaining = part.iloc[:, list(range(len(base))) + [len(base)+1-j]].mean(axis=1)
+                        contribution = (new.mean()/new.std() - remaining.mean()/remaining.std()) * np.sqrt(252)
+                        self.assertAlmostEqual(row['priorMarginal'][name], contribution, places=11)
+        self.assertNotAlmostEqual(observed[1]['priorMarginal']['b'],
+                                  observed[1]['priorVolatility']-observed[0]['priorVolatility'], places=7)
+
+    def test_subset_with_no_remaining_risk_has_no_measurable_marginal(self):
+        candidates = dict(hedge=-self.pool, alternative=self.candidate)
+        [row] = basket_increments([self.pool], candidates, [['alternative', 'hedge']], '2023-12-31')
+        self.assertIsNone(row['priorMarginal']['alternative'])
+        self.assertIsNotNone(row['priorMarginal']['hedge'])
 
     def test_joint_additions_skip_zero_prior_risk_only_in_the_affected_basket(self):
         changed = self.candidate.copy()
