@@ -351,6 +351,55 @@ def call_arguments(items, start):
     return [],None
 
 
+def raw_bucket_previews(jobs, proposals):
+    """Group drafts sharing an unverified group_rank bucket on a direct matrix field."""
+    from brain_formula_preflight import tokens, field_types
+
+    def buckets(row):
+        request = row.get('request') or {}
+        code = request.get('regular') or row.get('formula') or ''
+        if 'bucket' not in code or 'group_rank' not in code:
+            return
+        items = tokens(code)
+        for i,t in enumerate(items):
+            if t[0] != 'group_rank':
+                continue
+            args,_ = call_arguments(items,i)
+            if len(args) < 2 or not args[1].startswith('bucket('):
+                continue
+            parts,end = call_arguments(tokens(args[1]),0)
+            if len(parts) < 2 or end != len(args[1]) or field_types().get(parts[0]) != 'MATRIX':
+                continue
+            settings = request.get('settings') or row.get('settings') or {}
+            yield (args[1],settings.get('unitHandling','VERIFY')), parts[0]
+
+    groups = {}
+    for row in proposals:
+        for key,field in buckets(row):
+            item = groups.setdefault(key,dict(field=field, groupArgument=key[0], unitHandling=key[1],
+                                              proposals=[], measured=[], groupTypeErrors=[]))
+            if row['id'] not in item['proposals']:
+                item['proposals'].append(row['id'])
+    if not groups:
+        return []
+    for job in jobs:
+        for key,_ in buckets(job):
+            if key not in groups:
+                continue
+            item = groups[key]
+            body = (job.get('progress') or {}).get('body') or {}
+            if job.get('state') == 'complete' and job.get('detail'):
+                target = item['measured']
+            elif (job.get('state') == 'failed' and isinstance(body,dict) and
+                  'Incompatible unit for input of "group_rank" at index 1' in (body.get('message') or '')):
+                target = item['groupTypeErrors']
+            else:
+                continue
+            if job['id'] not in target:
+                target.append(job['id'])
+    return [g for g in groups.values() if not g['measured'] or g['groupTypeErrors']]
+
+
 def linked_sign_controls(proposals):
     """Find paired filters where changing the selected sign also flips another sign against the signal."""
     from brain_formula_preflight import tokens
@@ -787,6 +836,7 @@ def main():
                         'maskedEventHints': masked_event_hints(proposals),
                         'eventRankHints': event_rank_hints(proposals),
                         'holdPeriodControls': hold_period_controls(proposals),
+                        'rawBucketPreviews': raw_bucket_previews(jobs, proposals),
                         'oppositeGroupHints': opposite_group_hints(proposals),
                         'historyConcentrations': history_concentrations(jobs, proposals)}
         else:

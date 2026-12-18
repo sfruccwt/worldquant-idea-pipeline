@@ -18,7 +18,8 @@ from brain_idea_evidence import (compare_basket, compare_jobs, daily_bp, mean_sp
                                  personal_pool, portfolio_increment, basket_increments, fitness_room, admission_stress)
 from brain_idea_feedback import (brief, feedback_entry, missing_guard_hint, read_feedback,
                                  history_concentrations, recurring_guards, sign_comparisons, masked_event_hints,
-                                 linked_sign_controls, opposite_group_hints, event_rank_hints, hold_period_controls)
+                                 linked_sign_controls, opposite_group_hints, event_rank_hints,
+                                 hold_period_controls, raw_bucket_previews)
 from brain_simulation_usage import in_flight_time
 
 
@@ -318,6 +319,37 @@ class MaskedEventTests(unittest.TestCase):
         self.assertIn('if_else(on,1,0)',hint['eventWindow']['proposedFormula'])
         self.assertNotIn('boundedHold',hint)
         self.assertFalse(hold_period_controls([dict(id='v',formula=source.replace(',a,0)',',a,v)'))]))
+
+
+@patch('brain_formula_preflight.field_types',return_value={'close':'MATRIX','cap':'MATRIX'})
+class BucketPreviewTests(unittest.TestCase):
+    code = 'group_rank(adv20, bucket(close, buckets="5,10,20"))'
+
+    def test_one_group_per_unmeasured_field_and_breakpoint_set(self, fields):
+        drafts = [dict(id='a',formula=self.code),dict(id='b',formula=self.code.replace(' ','')+'+close'),
+                  dict(id='c',formula=self.code.replace('close','cap')),
+                  dict(id='d',formula=self.code.replace('5,10','1,2'))]
+        before = deepcopy(drafts)
+        groups = raw_bucket_previews([],drafts)
+        self.assertEqual([g['proposals'] for g in groups],[['a','b'],['c'],['d']])
+        self.assertEqual(drafts,before)
+        for input in ('rank(close)','volume/adv20','a+b','normalized'):
+            self.assertFalse(raw_bucket_previews([], [dict(id='e',formula=self.code.replace('close',input))]))
+
+    def test_measured_history_and_compiler_conflicts_are_separate(self, fields):
+        draft = dict(id='a',formula=self.code)
+        success = dict(id='b',state='complete',detail={'id':'A'},request={'regular':self.code})
+        failed = dict(id='c',formula=self.code,state='failed',progress={'body':{
+            'message':'Incompatible unit for input of "group_rank" at index 1, expected "Unit[Group:1]"'}})
+        self.assertFalse(raw_bucket_previews([success],[draft]))
+        group, = raw_bucket_previews([failed,success],[draft])
+        self.assertEqual(group['measured'],['b'])
+        self.assertEqual(group['groupTypeErrors'],['c'])
+        other = dict(failed, settings={'unitHandling':'OFF'})
+        self.assertFalse(raw_bucket_previews([other,success],[draft]))
+        unrelated = dict(failed, progress={'body':{'message':'Incompatible unit for input of "min" at index 1'}})
+        group, = raw_bucket_previews([unrelated],[draft])
+        self.assertEqual(group['groupTypeErrors'],[])
 
 
 class PortfolioIncrementTests(unittest.TestCase):
