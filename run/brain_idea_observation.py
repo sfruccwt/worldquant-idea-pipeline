@@ -111,8 +111,8 @@ def check_progress(history, final):
     return latest, 'unresolved' if seen else 'noCorrelation'
 
 
-def unresolved_warning_evidence(job):
-    """Report a second blocker in the last detailed check without changing its decision."""
+def last_pending_detail(job):
+    """Use a single saved check. Empty and throttled responses contain no new verdicts."""
     admission = job.get('admission') or {}
     if admission.get('status') not in ('pending', 'deferred'):
         return None
@@ -123,19 +123,37 @@ def unresolved_warning_evidence(job):
             continue
         receipt = h.get('response') or (admission.get('fullCheck') if i == len(history)-1 else None)
         rows = checks_from(receipt or {})
-        if not rows:
-            if h.get('verdicts'):
-                return None
+        if rows:
+            return i+1, h.get('at'), rows
+        if h.get('verdicts'):
+            return None
+
+
+def check_blockers(jobs):
+    """Distinguish unresolved correlations from warnings that would still prevent approval."""
+    warnings, correlations_only, both = {}, {}, {}
+    for job in jobs:
+        detail = last_pending_detail(job)
+        if not detail:
+            continue
+        attempt, at, rows = detail
+        names, only = warning_review(rows, simulation=False)
+        if only:
+            warnings[job['id']] = names
             continue
         correlations = {r['name']: r.get('result') for r in rows if r['name'] in (SC, PC)}
         if (set(correlations) != {SC, PC} or not set(correlations.values()) <= {'PASS','ERROR','PENDING'}
                 or all(v == 'PASS' for v in correlations.values())):
-            return None
-        hypothetical = [dict(r, result='PASS') if r['name'] in (SC, PC) else r for r in rows]
-        names, only = warning_review(hypothetical, simulation=False)
-        if only:
-            return dict(at=h.get('at'), attempt=i+1, correlations=correlations, warnings=names)
-        return None
+            continue
+        hypothetical = [dict(r, result='PASS') if r['name'] in (SC, PC)
+                        and r.get('result') in ('ERROR','PENDING') else r for r in rows]
+        evidence = dict(at=at, attempt=attempt, correlations=correlations)
+        if decision(hypothetical) == 'passed':
+            correlations_only[job['id']] = evidence
+        elif warning_review(hypothetical, simulation=False)[1]:
+            both[job['id']] = dict(evidence, warnings=names)
+    return dict(pendingOnlyWarnings=warnings, pendingOnlyCorrelations=correlations_only,
+                warningsIfCorrelationsPass=both)
 
 
 def check_observation(job, until):
@@ -474,13 +492,6 @@ def check_report(jobs, until):
     rows = [item for job in jobs if (item := check_observation(job, until))]
     attempts = [record for row in rows for record in row['verdicts']]
     latest = [row['verdicts'][-1] for row in rows if row['verdicts']]
-    blocked = {}
-    for job in jobs:
-        receipt = (job.get('admission') or {}).get('fullCheck') or {}
-        if receipt.get('status')==200:
-            names,only = warning_review(checks_from(receipt),simulation=False)
-            if only:
-                blocked[job['id']] = names
     def summary(records):
         return {k: dict(Counter(v[k] for v in records)) for k in (SC, PC)}
     numbers = {k:sum(any(k in r['values'] for r in row['numericHistory']) for row in rows)
@@ -505,9 +516,7 @@ def check_report(jobs, until):
                 emptyRechecks=empty_rechecks(jobs), afterThreeEmpty=after_three_empty(jobs),
                 flow=[check_flow(jobs, until, m) for m in (15,30,60)],
                 contention=check_contention(jobs, until),
-                pendingOnlyWarnings=blocked,
-                warningsIfCorrelationsPass={j['id']: evidence for j in jobs
-                                            if (evidence := unresolved_warning_evidence(j))},
+                **check_blockers(jobs),
                 waiting=queues, openEvidence=open_evidence, versionsWithValue=numbers,
                 withoutCorrelation200=sum(code == 200 and all(v[k] == 'MISSING' for k in (SC, PC))
                                           for r in rows for code, v in zip(r['httpStatus'], r['verdicts'])),

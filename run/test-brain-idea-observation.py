@@ -583,6 +583,50 @@ class Observation(TestCase):
         next(r for r in rows if r['name']=='DATA_DIVERSITY')['result'] = 'PENDING'
         self.assertEqual(check_report([job], END)['warningsIfCorrelationsPass'], {})
 
+    def test_known_labels_leave_only_correlations_unresolved_without_clearing_admission(self):
+        job = sample('waiting', result='pending')
+        detail = job['admission']['fullCheck']
+        rows = detail['body']['is']['checks']
+        states = {SC:'ERROR', PC:'PENDING'}
+        for row in rows:
+            if row['name'] in states:
+                row['result'] = states[row['name']]
+        rows += [dict(name=k, result='WARNING') for k in
+                 ('CLUSTER_TEST','HT_TURNOVER','MATCHES_THEMES','OSMOSIS_ALLOCATION','POOL_ORTHOGONAL')]
+        job['checkHistory'] = [dict(at=DONE, status=200, verdicts=states, response=detail),
+                               dict(at=END, status=200, verdicts={}, response=dict(status=200, body=''))]
+        job['admission']['fullCheck'] = job['checkHistory'][-1]['response']
+        saved = deepcopy(job)
+        result = report([job])
+        checks = result['checks']
+        self.assertEqual(checks['pendingOnlyCorrelations'], {'waiting': dict(
+            at=DONE, attempt=1, correlations=states)})
+        self.assertFalse(checks['warningsIfCorrelationsPass'])
+        self.assertFalse(checks['pendingOnlyWarnings'])
+        self.assertEqual(checks['openEvidence'], {'emptyString': {'unresolved':['waiting']}})
+        self.assertEqual(result['admitted'], 0)
+        self.assertEqual(job, saved)
+        # Neither an explicit failure nor an absent field can be treated as an unresolved result.
+        next(r for r in rows if r['name']==PC)['result'] = 'FAIL'
+        self.assertFalse(check_report([job], END)['pendingOnlyCorrelations'])
+        rows.remove(next(r for r in rows if r['name']==PC))
+        self.assertFalse(check_report([job], END)['pendingOnlyCorrelations'])
+
+    def test_only_warnings_survive_throttle_but_do_not_cross_a_new_detailed_response(self):
+        job = sample('waiting', result='deferred')
+        detail = job['admission']['fullCheck']
+        detail['body']['is']['checks'].append(dict(name='UNITS', result='WARNING'))
+        latest = dict(status=429, body={'detail':'THROTTLED'})
+        job['admission']['fullCheck'] = latest
+        job['checkHistory'] = [dict(at=DONE, status=200, response=detail, verdicts={SC:'PASS',PC:'PASS'}),
+                               dict(at=END, status=429, response=latest, verdicts={})]
+        checks = check_report([job], END)
+        self.assertEqual(checks['pendingOnlyWarnings'], {'waiting':['UNITS']})
+        self.assertFalse(checks['pendingOnlyCorrelations'])
+        self.assertFalse(checks['warningsIfCorrelationsPass'])
+        job['checkHistory'].insert(1, dict(at=DONE, status=200, verdicts={SC:'ERROR',PC:'PENDING'}))
+        self.assertFalse(check_report([job], END)['pendingOnlyWarnings'])
+
     def test_never_infer_http_from_local_wait(self):
         job=sample(result='pending')
         job['admission'].pop('fullCheck')
