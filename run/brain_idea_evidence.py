@@ -1020,6 +1020,20 @@ def admission_stress(jobs, names, output, folders):
     return [admission_sensitivity(j, curves) for j in selected]
 
 
+def addition_risk(pool, candidate, size):
+    """Sharpe needed to keep the old portfolio Sharpe at this candidate's actual weight."""
+    prior, extra = pool.std(), candidate.std()
+    total = (size * pool + candidate).std()
+    if min(prior, extra, total) <= 0:
+        return None
+    baseline = pool.mean() / prior * sqrt(252)
+    # With the new variance fixed, solve for the candidate mean that offsets its risk.
+    required = baseline * (total - size * prior) / extra
+    return dict(poolSharpe=float(baseline), candidateSharpe=float(candidate.mean() / extra * sqrt(252)),
+                correlationWithPool=float(candidate.corr(pool)), breakEvenSharpe=float(required),
+                candidateRiskOverTotal=float(extra / total))
+
+
 def portfolio_increment(candidate, submitted, end_date):
     """Study sign changes on one fixed roster, re-estimating risk on each retained sample."""
     from brain_consultant import portfolio_panel_change
@@ -1043,6 +1057,7 @@ def portfolio_increment(candidate, submitted, end_date):
     missing = months.difference(panel.index.to_period('M').unique())
     result = dict(days=len(panel), baseSize=len(submitted), start=panel.index[0].date().isoformat(),
                   end=panel.index[-1].date().isoformat(), deltaSharpe=delta,
+                  additionRisk=addition_risk(before, scaled.iloc[:, -1], len(submitted)),
                   missingMonths=[str(month) for month in missing],
                   meanContribution=float(mean), volatilityContribution=float(delta - mean),
                   recentFourYears=change(panel.loc[panel.index > end - pd.DateOffset(years=4)]))
@@ -1082,7 +1097,8 @@ def volatility_effects(panel, prior):
     both = gain(prior['before'], prior['candidate'])
     if both is None:
         return {}
-    result = dict(days=len(prior), deltaSharpe=both, sameDates=None)
+    result = dict(days=len(prior), deltaSharpe=both, sameDates=None,
+                  additionRisk=addition_risk(prior['before'], prior['candidate'], size))
     vol = panel.std()
     if not (vol > 0).all():
         return result

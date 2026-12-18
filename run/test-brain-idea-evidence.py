@@ -201,6 +201,24 @@ class PortfolioIncrementTests(unittest.TestCase):
         self.assertAlmostEqual(result['omitYear']['deltaSharpe']['2019'], result['recentFourYears'])
         self.assertEqual(len(result['omitQuarter']['deltaSharpe']), 20)
 
+    def test_break_even_sharpe_keeps_the_actual_weight_and_uses_the_whole_pool(self):
+        other = self.pool.shift(6).fillna(0.)
+        refs = [self.pool,other]
+        changed = self.candidate - .4*self.pool
+        info = portfolio_increment(changed, refs, '2023-12-31')
+        for result in (info,info['priorVolatility']):
+            risk = result['additionRisk']
+            self.assertAlmostEqual(result['deltaSharpe'],risk['candidateRiskOverTotal'] *
+                                   (risk['candidateSharpe']-risk['breakEvenSharpe']))
+        pool = sum(x/x.std() for x in refs)/len(refs)
+        risk = info['additionRisk']
+        self.assertAlmostEqual(risk['correlationWithPool'],changed.corr(pool))
+        self.assertLess(risk['correlationWithPool'],0)
+        self.assertGreater(risk['breakEvenSharpe'],0)
+        needed = (changed-changed.mean())/changed.std()+risk['breakEvenSharpe']/np.sqrt(252)
+        combined = (2*pool+needed)/3
+        self.assertAlmostEqual(combined.mean()/combined.std()*np.sqrt(252),risk['poolSharpe'])
+
     def test_whole_month_without_common_returns_and_separate_risk_weight_effects(self):
         missing = self.days[(self.days.year == 2020) & (self.days.month == 3)]
         candidate = self.candidate.drop(missing)
@@ -236,6 +254,7 @@ class PortfolioIncrementTests(unittest.TestCase):
         r = portfolio_increment(candidate, [self.pool], '2023-12-31')
         self.assertEqual(r['missingMonths'], [])
         self.assertAlmostEqual(r['priorVolatility']['deltaSharpe'],0)
+        self.assertIsNone(r['priorVolatility']['additionRisk'])
         self.assertIsNone(r['priorVolatility']['sameDates'])
         self.assertNotIn('candidateEffect', r['priorVolatility'])
 
