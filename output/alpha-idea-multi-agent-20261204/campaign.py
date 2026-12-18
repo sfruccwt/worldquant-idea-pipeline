@@ -203,6 +203,7 @@ def evaluate_admission(job, get, *, allow_platform_check=True, jobs=()):
             history[-1] = {**saved, **last}
     detail = measured_result(job)
     job.update(alpha=detail['id'], detail=detail, reserveByAlpha=True)
+    group = checks.check_group(job, jobs) if allow_platform_check else None
     job['admission'] = reserve.admit({**job, 'state': 'complete'}, get, HERE,
                                     current_idea=True, allow_platform_check=allow_platform_check)
     outcome = job['admission']
@@ -212,8 +213,8 @@ def evaluate_admission(job, get, *, allow_platform_check=True, jobs=()):
     if receipt:
         attempt = check_attempt(receipt, research.now())
         # Refreshing submitted references and comparing curves can cross a recheck boundary.
-        attempt['representative'] = (not checks.warning_names(job)
-                                     and v4.decision(detail['is'].get('checks', []), simulation=True) == 'passed')
+        attempt['checkGroup'] = group
+        attempt['representative'] = bool(group and group == job['alpha'])
         attempt['selectedAt'] = datetime.fromtimestamp(now, timezone.utc).isoformat()
         job.setdefault('checkHistory', []).append(attempt)
     job['consultantProfile'] = outcome.get('consultantProfile') or v4.profile(

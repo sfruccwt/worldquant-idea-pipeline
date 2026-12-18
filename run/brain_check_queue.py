@@ -84,6 +84,7 @@ def health(jobs, now):
     """A rolling five-minute start limit and a separate stop on new simulations."""
     events = history_events(jobs)
     limit, starts, errors = 3, [], {}
+    unavailable = []
     for window, bucket in groupby(events, key=lambda e: int(e[0] // 300)):
         limited = False
         for t, alpha, h, fresh in bucket:
@@ -93,23 +94,48 @@ def health(jobs, now):
             if fresh and t > now - 300:
                 starts.append(t)
             verdict = h.get('verdicts') or {}
+            if blank(h) or h.get('status') == 429:
+                # A single stale retry before a long stop is not a continuing incident.
+                if unavailable and len(unavailable) < 3 and t - unavailable[-1] >= 1800:
+                    unavailable.clear()
+                unavailable.append(t)
+                continue
+            body = (h.get('response') or {}).get('body')
+            rows = (body.get('is') or {}).get('checks') if isinstance(body, dict) else None
+            if h.get('status') != 200 or not (verdict or rows):
+                continue
+            unavailable.clear()
             if verdict.get(PC) in ('PASS', 'FAIL'):
                 errors.clear()
-            elif verdict and h.get('representative'):
+            elif verdict and (h.get('representative') or h.get('checkGroup')):
                 errors.setdefault(alpha, t)
         if not limited and window < int(now // 300):
             limit = min(3, limit + 1)
-    since = min(errors.values(), default=None)
-    blocked = len(errors) >= 3 and now - since >= 1800
-    return dict(newLimit=limit, recentStarts=len(starts), unresolvedRepresentatives=len(errors),
-                unresolvedSince=since,
-                pauseSimulations=blocked)
+    # Rebuild membership with the same leaders as choose(), including after a leader exits.
+    unresolved = {}
+    if errors:
+        for member, leader in group_members(ordinary_candidates(jobs)):
+            key = member.get('alpha') or member['id']
+            if key in errors:
+                group = leader.get('alpha') or leader['id']
+                unresolved[group] = min(unresolved.get(group, errors[key]), errors[key])
+    since = min(unresolved.values(), default=None)
+    reasons = []
+    if len(unresolved) >= 3 and now - since >= 1800:
+        reasons.append('correlation_pending')
+    if len(unavailable) >= 3 and now - unavailable[0] >= 900:
+        reasons.append('check_unavailable')
+    return dict(newLimit=limit, recentStarts=len(starts), unresolvedRepresentatives=len(unresolved),
+                unresolvedSince=since, unavailableSince=unavailable[0] if unavailable else None,
+                unavailableCount=len(unavailable), pauseReasons=reasons,
+                nextProbeAt=events[-1][0] + 300 if 'check_unavailable' in reasons else 0,
+                pauseSimulations=bool(reasons))
 
 
 def diagnostic(jobs, state, now):
     # One pair per incident. A delayed read of an empty response is sufficient for diagnosis.
     since = state['unresolvedSince']
-    if since is None:
+    if since is None or 'check_unavailable' in state['pauseReasons']:
         return None
     for row in jobs:
         samples = [s for s in row.get('correlationProbes', []) if s['since'] == since]
@@ -123,7 +149,7 @@ def diagnostic(jobs, state, now):
                 return row, kind
         return None
     for row in jobs:
-        if row.get('alpha') and any(h.get('representative') and
+        if row.get('alpha') and any((h.get('representative') or h.get('checkGroup')) and
                 'ERROR' in h.get('verdicts', {}).values() and seconds(h['at']) >= since
                 for h in row.get('checkHistory', [])):
             return row, 'self'
@@ -147,25 +173,52 @@ def similarity(a, b):
     return policy().tools.evidence.pair(a, b)['r']
 
 
-def representatives(rows):
+def group_members(rows):
     """Compare each new candidate directly to the earlier representatives."""
     selected = []
     for row in sorted(rows, key=score):
         alpha = row.get('alpha')
+        leader = None
         if alpha and metrics(row).get('sharpe') is not None:
-            if any(other.get('alpha') and (similarity(alpha, other['alpha']) or 0) >= .90
-                   for other in selected):
-                continue
-        selected.append(row)
-    return selected
+            leader = next((other for other in selected if other.get('alpha') and
+                           (alpha == other['alpha'] or (similarity(alpha, other['alpha']) or 0) >= .90)), None)
+        if leader is None:
+            leader = row
+            selected.append(row)
+        yield row, leader
+
+
+def representatives(rows):
+    return [row for row, leader in group_members(rows) if row is leader]
+
+
+def queued(row):
+    admission = row.get('admission') or {}
+    return admission.get('coexistenceChecked') and admission['status'] in ('pending', 'deferred')
+
+
+def passed_simulation(row):
+    return rules.decision(metrics(row).get('checks', []), simulation=True) == 'passed'
+
+
+def ordinary_candidates(jobs):
+    return [row for row in jobs if queued(row) and not warning_names(row) and passed_simulation(row)]
+
+
+def check_group(job, jobs):
+    if not jobs:
+        return job.get('alpha') if not warning_names(job) and passed_simulation(job) else None
+    return next((leader.get('alpha') or leader['id']
+                 for row, leader in group_members(ordinary_candidates(jobs)) if row is job), None)
 
 
 def choose(jobs, now):
-    ready = [r for r in jobs if (r.get('admission') or {}).get('coexistenceChecked')
-             and r['admission']['status'] in ('pending', 'deferred')]
+    ready = [r for r in jobs if queued(r)]
     if not ready:
         return None
     state = health(jobs, now)
+    if now < state['nextProbeAt']:
+        return None
     available = state['recentStarts'] < state['newLimit']
     groups, normal, incomplete = {}, [], []
     for row in ready:
@@ -174,7 +227,7 @@ def choose(jobs, now):
             continue
         if names:
             groups.setdefault(names, []).append(row)
-        elif rules.decision(metrics(row).get('checks', []), simulation=True) == 'passed':
+        elif passed_simulation(row):
             normal.append(row)
         else:
             incomplete.append(row)
@@ -194,13 +247,23 @@ def choose(jobs, now):
             return (1, row.get('checkDue', 0))
         return (2, row.get('checkDue', 0))
 
-    due_normal = [r for r in normal if due(r)]
-    candidates = [r for r in due_normal if last_success(r) and blank(last_success(r))]
-    if not candidates and due_normal:
-        candidates = [r for r in representatives(normal) if due(r)]
-    if not candidates:
-        candidates = [r for r in samples if due(r)]
-    if not candidates:
-        candidates = [r for r in incomplete if due(r)]
-        return min(candidates, key=lambda r: (not blank(last_success(r) or {}), r.get('checkDue', 0)), default=None)
-    return min(candidates, key=priority)
+    # A 429 must not inherit priority from an older empty 200 response.
+    throttled = []
+
+    def pick(rows, key=priority):
+        eligible = []
+        for row in rows:
+            if not due(row):
+                continue
+            history = row.get('checkHistory')
+            if history and history[-1].get('status') == 429:
+                throttled.append(row)
+            else:
+                eligible.append(row)
+        return min(eligible, key=key, default=None)
+
+    return (pick(r for r in normal if blank(last_success(r) or {}))
+            or pick(representatives(normal))
+            or pick(samples)
+            or pick(incomplete, lambda r: (not blank(last_success(r) or {}), r.get('checkDue', 0)))
+            or min(throttled, key=lambda r: seconds(r['checkHistory'][-1]['at']), default=None))

@@ -98,6 +98,68 @@ class Checks(unittest.TestCase):
         jobs[0]['checkHistory'].append(event(1820,PROD_CORRELATION='FAIL'))
         self.assertFalse(queue.health(jobs,1820)['pauseSimulations'])
 
+    def test_unavailable_pauses_only_new_simulations_and_probes_slowly(self):
+        a = row('a', event(10), event(40, 429), event(85))
+        self.assertFalse(queue.health([a], 909)['pauseSimulations'])
+        self.assertFalse(queue.health([row('b', event(10), event(40))], 910)['pauseSimulations'])
+        self.assertEqual(queue.health([a], 910)['pauseReasons'], ['check_unavailable'])
+        with patch.object(campaign, 'load', return_value={'slots': 8}), \
+                patch.object(campaign.time, 'time', return_value=910), \
+                patch.object(campaign.dispatch, 'send') as send:
+            campaign.fill_slots([a, dict(id='n', family='trial', state='planned')], None, 'trial', 8, 9999)
+            send.assert_not_called()
+        self.assertIs(queue.choose([a], 910), a)
+        a['checkHistory'].append(event(910))
+        self.assertIsNone(queue.choose([a], 1209))
+        self.assertIs(queue.choose([a], 1210), a)
+        a['checkHistory'].append(event(1210, PROD_CORRELATION='PENDING'))
+        info = queue.health([a], 1210)
+        self.assertFalse(info['pauseSimulations'])
+        self.assertEqual(info['unresolvedRepresentatives'], 1)
+
+    def test_incidents_recover_independently(self):
+        jobs = [row(k, event(i, PROD_CORRELATION='PENDING')) for i, k in enumerate('abc', 10)]
+        jobs[0]['checkHistory'].extend([event(100), event(160), event(240, 429)])
+        with patch.object(queue, 'similarity', return_value=.2):
+            self.assertEqual(set(queue.health(jobs, 1810)['pauseReasons']),
+                             {'check_unavailable', 'correlation_pending'})
+            jobs[0]['checkHistory'].append(event(1811, SELF_CORRELATION='ERROR'))
+            self.assertEqual(queue.health(jobs, 1811)['pauseReasons'], ['correlation_pending'])
+            jobs[1]['checkHistory'].append(event(1900, PROD_CORRELATION='PASS'))
+            self.assertFalse(queue.health(jobs, 1900)['pauseSimulations'])
+
+    def test_old_empty_rechecks_share_one_group_even_after_leader_change(self):
+        a = row('a', event(10, PROD_CORRELATION='PENDING'), sharpe=3)
+        b = row('b', event(15), sharpe=2)
+        c = row('c', event(17, PROD_CORRELATION='PENDING'), sharpe=1)
+        jobs = [a, b, c]
+        receipt = {'status': 200, 'body': {'is': {'checks': [
+            dict(name='PROD_CORRELATION', result='PENDING')]}}}
+        outcome = dict(status='pending', coexistenceChecked=True, fullCheck=receipt)
+        with patch.object(queue, 'similarity', side_effect=lambda x,y: .95 if x == 'b' else .1), \
+                patch.object(campaign.time, 'time', return_value=400), \
+                patch.object(campaign.research, 'now', return_value=event(400)['at']), \
+                patch.object(campaign.reserve, 'admit', return_value=outcome):
+            self.assertTrue(campaign.evaluate_admission(b, None, jobs=jobs))
+            self.assertEqual(b['checkHistory'][-1]['checkGroup'], 'a')
+            self.assertFalse(b['checkHistory'][-1]['representative'])
+            self.assertEqual(queue.health(jobs, 2000)['unresolvedRepresentatives'], 2)
+            self.assertFalse(queue.health(jobs, 2000)['pauseSimulations'])
+            a['admission']['status'] = 'rejected'
+            self.assertEqual(queue.health(jobs, 2000)['unresolvedRepresentatives'], 2)
+
+    def test_throttled_empty_does_not_monopolize_retries(self):
+        a = row('a', event(10), event(2000, 429), due=2060)
+        b = row('b', event(25))
+        c = row('c')
+        with patch.object(queue, 'similarity', return_value=.1):
+            self.assertIs(queue.choose([a,b,c], 2300), b)
+            b['checkHistory'].append(event(2300, 429))
+            self.assertIs(queue.choose([a,b,c], 2600), c)
+            c['checkHistory'].append(event(2600, 429))
+            self.assertIs(queue.choose([a,b,c], 2900), a)
+            self.assertEqual(queue.delay([dict(event(2900, 429), retryAfter=700)]), 700)
+
     def test_diagnostics_do_not_count_as_verdicts(self):
         a = row('a',event(1,SELF_CORRELATION='ERROR'))
         info = queue.health([a],30)
