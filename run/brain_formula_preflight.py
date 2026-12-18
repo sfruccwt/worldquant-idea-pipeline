@@ -62,7 +62,13 @@ def input_names(code):
                      and (i+1 == len(parts) or parts[i+1][0] != '('))
 
 
-def field_batch(ready, jobs, active, measured):
+def lookup_retry(receipt):
+    import time
+    retry = (receipt.get('headers') or {}).get('retry-after')
+    return time.time() + max(60, float(retry or 0))
+
+
+def field_batch(ready, jobs, active, measured, lookup=None):
     """Use one simulation for each shared unconfirmed input while independent requests proceed."""
     verified = set(measured)
     running, errors = set(), {}
@@ -77,7 +83,7 @@ def field_batch(ready, jobs, active, measured):
         elif row['state'] == 'complete' or row['state'] in active:
             target = verified if row['state'] == 'complete' else running
             target.update((universe, name) for name in input_names(req.get('regular', '')))
-    batch, rejected = [], []
+    batch, changed, catalog = [], [], {}
     for job in ready:
         req = job['request']
         universe = req['settings']['universe']
@@ -87,13 +93,37 @@ def field_batch(ready, jobs, active, measured):
             source, message = conflict
             job.update(state='invalid_formula', disposition=message, fieldErrorSource=source,
                        formulaPreflight=dict(errors=[issue(req['regular'], 'unknown_field', message)]))
-            rejected.append(job)
+            changed.append(job)
             continue
         unseen = inputs - verified
-        if not unseen.intersection(running):
+        if unseen.intersection(running):
+            continue
+        scoped = all(req['settings'].get(k) == v for k, v in FIELD_SCOPE.items())
+        missing = sorted(name for _, name in unseen if name not in field_types()) if scoped and lookup else []
+        for name in missing:
+            if name not in catalog:
+                catalog[name] = lookup('/data-fields/' + name)
+            receipt = catalog[name]
+            body = receipt.get('body')
+            if receipt.get('status') == 200 and isinstance(body, dict) and body.get('id') == name:
+                continue
+            job['fieldLookup'] = receipt
+            if receipt.get('status') == 404:
+                message = f'字段 {name} 未在本地目录中精确匹配，平台单字段查询返回 404'
+                job.update(state='invalid_formula', disposition=message,
+                           formulaPreflight=dict(errors=[issue(req['regular'], 'unknown_field', message)]))
+            else:
+                job['fieldAttempts'] = job.get('fieldAttempts', 0) + 1
+                if job['fieldAttempts'] >= 3:
+                    job.update(state='field_review', disposition=f'字段 {name} 连续三次未获明确回执，保留待核')
+                else:
+                    job['dispatchDue'] = lookup_retry(receipt)
+            changed.append(job)
+            break
+        else:
             batch.append(job)
             running.update(unseen)
-    return batch, rejected
+    return batch, changed
 
 
 def signed_literal(items, i):
@@ -338,7 +368,10 @@ def inspect_request(request):
     except UnparsedExpression:
         # An unfamiliar expression form does not establish a type or unused-variable error.
         pass
-    return {"operatorCount": count, "errors": errors}
+    result = {"operatorCount": count, "errors": errors}
+    if scoped and (missing := input_names(code) - fields.keys()):
+        result['unlistedFields'] = sorted(missing)
+    return result
 
 
 def describe(errors):

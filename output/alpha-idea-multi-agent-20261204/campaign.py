@@ -111,6 +111,7 @@ def progress(jobs, baseline, slots, active_idea=None):
             'activeIdea': active_idea, 'pipeline': 'V4.2',
             'prodLanes': PROD_LANES,
             'prodActive': [r['id'] for r in jobs if prod.occupies(r)],
+            'fieldReviews': [r['id'] for r in jobs if r['state'] == 'field_review'],
             'prodReviews': [r['id'] for r in jobs if (r.get('admission') or {}).get('status')
                             in ('research_review', 'prod_review', 'prod_timeout')],
             'checkQueue': checks.health(jobs, time.time()),
@@ -474,8 +475,8 @@ def fill_slots(jobs, scoped, active_idea, slots, drain_at, measured=None):
     priority = set(allocation.get('priority', []))
     ready.sort(key=lambda job: job['id'] not in priority)
     if ready and measured is not None:
-        ready, rejected = field_batch(ready, jobs, ACTIVE, measured)
-        if rejected:
+        ready, changed = field_batch(ready, jobs, ACTIVE, measured, timed_check)
+        if changed:
             dispatch.save(jobs)
     for job in ready[:free]:
         if time.time() >= drain_at or dispatch.stopped():

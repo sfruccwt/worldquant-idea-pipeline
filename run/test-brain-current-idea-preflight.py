@@ -598,6 +598,37 @@ class AutomaticAdmissionTests(unittest.TestCase):
             campaign.fill_slots(jobs, None, 'test', 8, float('inf'))
             self.assertEqual(sent, ['last', 'first'])
 
+    def test_unknown_field_exact_lookup_before_any_simulation(self):
+        def draft(key, code):
+            return dict(id=key, state='planned', request=request(code))
+        bad = [draft(str(i), 'x=rank(missing_group); x') for i in range(8)]
+        ok = draft('ok', 'rank(close)')
+        new = draft('new', 'rank(new_field)')
+        slow = draft('slow', 'rank(other_field)')
+        seen = []
+        def lookup(path):
+            seen.append(path)
+            return {'/data-fields/missing_group': dict(status=404),
+                    '/data-fields/other_field': dict(status=429, headers={'retry-after':'600'}),
+                    '/data-fields/new_field': dict(status=200, body={'id':'new_field'})}[path]
+        ready = bad + [ok, new, slow]
+        batch, changed = campaign.field_batch(ready, ready, campaign.ACTIVE, set(), lookup)
+        self.assertEqual(batch, [ok,new])
+        self.assertEqual(seen.count('/data-fields/missing_group'), 1)
+        self.assertTrue(all(campaign.local_formula_error(r) for r in bad))
+        self.assertEqual(slow['state'], 'planned')
+        self.assertIn('dispatchDue', slow)
+        self.assertEqual(len(changed), 9)
+        self.assertEqual(campaign.inspect_request(bad[0]['request'])['unlistedFields'], ['missing_group'])
+        for _ in range(2):
+            campaign.field_batch([slow], [slow], campaign.ACTIVE, set(), lookup)
+        self.assertEqual(slow['state'], 'field_review')
+        self.assertFalse(campaign.local_formula_error(slow))
+        historic = draft('historic', 'rank(verified_field)')
+        batch, changed = campaign.field_batch([historic], [], campaign.ACTIVE,
+                                              {('TOP3000','verified_field')}, self.fail)
+        self.assertEqual(batch, [historic])
+
     def test_unverified_input_gets_one_live_probe_then_follows_compiler(self):
         def draft(name, code):
             return dict(id=name, state='planned', request=request(code))
