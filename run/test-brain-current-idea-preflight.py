@@ -105,6 +105,16 @@ class SimulationHistoryTests(unittest.TestCase):
 
 
 class RegistrationTests(unittest.TestCase):
+    def test_kth_element_needs_its_own_named_k(self):
+        for code in ('kth_element(close,14)', 'kth_element(close,14,2)',
+                     'add(kth_element(close,14,k=1),kth_element(open,14,2),filter=true)'):
+            with self.subTest(code=code):
+                errors = campaign.inspect_request(request(code))['errors']
+                self.assertEqual([e['category'] for e in errors], ['missing_argument'])
+                self.assertEqual(errors[0]['start'], code.rindex('kth_element'))
+        code = 'x0=if_else(volume>0,close,NaN); ts_delay(kth_element(x0,14,k=2),1)'
+        self.assertEqual(campaign.inspect_request(request(code))['errors'], [])
+
     def test_preview_uses_registered_parent_settings_after_review(self):
         from brain_idea_variants import prepare
         jobs = [dict(id='A', family='test', state='running', request=request('ts_mean(close,20)'))]

@@ -122,6 +122,9 @@ class Types:
 
     def call(self, name, token, args, kwargs):
         # Named argument labels do not count as variable reads.
+        if name == "kth_element" and "k" not in kwargs:
+            self.report(token, "kth_element requires a named k argument, e.g. kth_element(x, 14, k=2)",
+                        "missing_argument")
         if name in VECTOR_OPS:
             arg = args[0] if args else kwargs.get("x")
             if arg and arg.kind in {"VALUE", "GROUP"}:
