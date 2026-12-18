@@ -879,8 +879,11 @@ def admission_sensitivity(job, curves):
         if p['group'] == 'reserve' and rules.correlation_allowed(1., b, a, same):
             continue
         eligible.append(k)
+    blocked = [k for k in eligible if measured[k]>=.70]
     result = {'version': job['id'], 'alpha': alpha, 'pairs': len(pairs),
-              'exempt': len(pairs) - len(eligible), 'aboveLimitByException': int((measured >= .70).sum())}
+              'admission': job['admission']['status'], 'blockedBy': blocked,
+              'exempt': len(pairs) - len(eligible),
+              'aboveLimitByException': int((measured >= .70).sum()) - len(blocked)}
     if not eligible:
         return result
     panel = panel[eligible]
@@ -892,6 +895,19 @@ def admission_sensitivity(job, curves):
         r = removal_correlations(pnl, panel, groups)
         conflicts = r >= .70
         unknown = ~np.isfinite(r).all(axis=1)
+        if blocked:
+            # A ten-year candidate can have a four-year submitted comparison.
+            # Dates outside every binding window cannot remove the original conflict.
+            support = panel[blocked].notna().any(axis=1).to_numpy()
+            if groups is not None:
+                support = np.logical_or.reduceat(support, groups)
+            clear = support & ~unknown & ~conflicts.any(axis=1)
+            result[key] = {'periods': int(support.sum()),
+                           'stillBlocked': int((support & ~unknown & conflicts.any(axis=1)).sum()),
+                           'cleared': [dict(period=str(dates[i]),against=eligible[r[i].argmax()],
+                                            r=float(r[i].max())) for i in np.flatnonzero(clear)],
+                           'insufficient': [str(dates[i]) for i in np.flatnonzero(support & unknown)]}
+            continue
         changes = []
         for i in np.flatnonzero(conflicts.any(axis=1)):
             j = np.nanargmax(r[i])
@@ -903,13 +919,20 @@ def admission_sensitivity(job, curves):
     return result
 
 
-def admission_stress(jobs, names, output, folders):
-    admitted = {j['id']: j for j in jobs if actual(j) and (j.get('admission') or {}).get('status') == 'admitted'}
+def comparison_targets(jobs, names):
+    """Default to admissions. A named rejection must carry its own comparison evidence."""
+    index = {j['id']: j for j in jobs if (j.get('admission') or {}).get('status') in ('admitted','rejected')
+             and actual(j)}
     selected = []
-    for name in names or admitted:
-        if name not in admitted or not admitted[name]['admission'].get('pairs'):
-            raise ValueError(f'{name}: expected an admitted version with recorded comparisons')
-        selected.append(admitted[name])
+    for name in names or [k for k,j in index.items() if j['admission']['status']=='admitted']:
+        if name not in index or not index[name]['admission'].get('pairs'):
+            raise ValueError(f'{name}: expected an admission or rejection with recorded comparisons')
+        selected.append(index[name])
+    return selected
+
+
+def admission_stress(jobs, names, output, folders):
+    selected = comparison_targets(jobs,names)
     if not selected:
         return []
     roster = {p['against'] for j in selected for p in j['admission']['pairs']}
@@ -967,19 +990,15 @@ def portfolio_increment(candidate, submitted, end_date):
 
 
 def personal_pool(jobs, names, output, folders):
-    """Reconstruct each admission's own submitted roster, excluding unsubmitted reserves."""
-    admitted = {j['id']: j for j in jobs if actual(j) and (j.get('admission') or {}).get('status') == 'admitted'}
-    selected = []
+    """Reconstruct the recorded submitted roster, excluding unsubmitted reserves."""
+    selected = comparison_targets(jobs,names)
     rosters = {}
-    for name in names or admitted:
-        job = admitted.get(name)
-        if not job:
-            raise ValueError(f'{name}: expected an admitted version')
+    for job in selected:
+        name = job['id']
         roster = [p['against'] for p in job['admission'].get('pairs', []) if p['group'] == 'submitted']
         if not roster or len(set(roster)) != len(roster) or actual(job)['id'] in roster:
             raise ValueError(f'{name}: incomplete or repeated submitted references')
         rosters[name] = roster
-        selected.append(job)
     if not selected:
         return []
     details = {actual(j)['id']: actual(j) for j in selected}
@@ -995,7 +1014,7 @@ def personal_pool(jobs, names, output, folders):
                 result['days'] != saved.get('commonDays') or result['baseSize'] != saved.get('baseSize')
                 or abs(result['deltaSharpe'] - saved['deltaSharpe']) > 1.e-8):
             raise ValueError(f'{name}: cannot reproduce the recorded portfolio increment')
-        report.append(dict(version=name, alpha=detail['id'], **result))
+        report.append(dict(version=name, alpha=detail['id'], admission=job['admission']['status'], **result))
     return report
 
 
@@ -1005,9 +1024,9 @@ def main():
     parser.add_argument('--state', type=Path, required=True)
     diagnostics = parser.add_mutually_exclusive_group()
     diagnostics.add_argument('--sensitivity', nargs='*', metavar='VERSION',
-                             help='Omit one day or quarter for each admission, optionally by ID')
+                             help='Omit one day or quarter for admissions or named versions with recorded pairs')
     diagnostics.add_argument('--increment', nargs='*', metavar='VERSION',
-                             help='Recompute portfolio increments on the recorded submitted rosters')
+                             help='Recompute portfolio increments for admissions or named versions with recorded pairs')
     parser.add_argument('--targets', nargs='+', metavar='VERSION')
     parser.add_argument('--subtract', metavar='VERSION', help='Subtract this version before fitting controls')
     reference = parser.add_mutually_exclusive_group()

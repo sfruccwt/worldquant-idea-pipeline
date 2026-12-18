@@ -14,7 +14,7 @@ from brain_idea_evidence import (compare_basket, compare_jobs, daily_bp, mean_sp
                                  paired, prior_exposure, prior_book, compare_inventory, concurrent_conflicts,
                                  field_usage, split_by_fields, swap_effect, admission_sensitivity,
                                  opposing_weights, decompose_change, admission_basis,
-                                 personal_pool, portfolio_increment, fitness_room)
+                                 personal_pool, portfolio_increment, fitness_room, admission_stress)
 from brain_idea_feedback import (brief, feedback_entry, missing_guard_hint, read_feedback,
                                  history_concentrations, recurring_guards, sign_comparisons, masked_event_hints)
 from brain_simulation_usage import in_flight_time
@@ -124,6 +124,36 @@ class PortfolioIncrementTests(unittest.TestCase):
 
 
 class AdmissionSensitivityTests(unittest.TestCase):
+    def test_named_rejection_keeps_only_the_binding_dates_and_rechecks_other_names(self):
+        dates=pd.bdate_range('2019-01-02',periods=1000)
+        x=pd.Series([-1.,1.]*500,index=dates)
+        y=pd.Series([1.,1.,-1.,-1.]*150,index=dates[-600:])
+        x.iloc[-2]=y.iloc[-2]=45.
+        job=version('a',.10)
+        p=dict(against='B',group='submitted',start=y.index[0].date().isoformat(),
+               end=y.index[-1].date().isoformat(),days=600,r=x.corr(y),comparable=False,
+               candidateSharpe=1.9,counterpartSharpe=2.,allowed=False)
+        self.assertGreater(p['r'],.70)
+        job['admission']=dict(status='rejected',pairs=[p])
+        self.assertFalse(admission_stress([job],[],Path('.'),[]))
+        with patch('brain_idea_evidence.inventory_curves',return_value=dict(A=x,B=y)):
+            result,=admission_stress([job],['a'],Path('.'),[])
+        self.assertEqual(result['admission'],'rejected')
+        self.assertEqual(result['blockedBy'],['B'])
+        self.assertEqual(result['aboveLimitByException'],0)
+        self.assertEqual(result['omitDay']['periods'],600)
+        self.assertEqual(result['omitDay']['stillBlocked'],599)
+        day,=result['omitDay']['cleared']
+        self.assertEqual(day['period'],str(y.index[-2].date()))
+        self.assertAlmostEqual(day['r'],x.corr(y.drop(y.index[-2])))
+        self.assertEqual(result['omitQuarter']['periods'],len(y.index.to_period('Q').unique()))
+        job['admission']['pairs'].append(dict(p,against='C',r=1.))
+        blocked=admission_sensitivity(job,dict(A=x,B=y,C=x))
+        self.assertEqual(blocked['omitDay']['cleared'],[])
+        job['admission'].pop('pairs')
+        with self.assertRaisesRegex(ValueError,'recorded comparisons'):
+            personal_pool([job],['a'],Path('.'),[])
+
     def test_exception_direction_and_common_calendar(self):
         dates = pd.bdate_range('2020-01-02', periods=800)
         x = pd.Series([-1., 1.] * 400, index=dates)
