@@ -564,6 +564,35 @@ class AutomaticAdmissionTests(unittest.TestCase):
         self.assertEqual(row['checkHistory'][1]['values'], {})
         self.assertEqual(row['admission']['status'], 'pending')
 
+    def test_last_structured_receipt_survives_throttled_and_empty_retries(self):
+        row = self.measured('old')
+        checks = [dict(name='SELF_CORRELATION', result='PASS', value=.4989),
+                  dict(name='PROD_CORRELATION', result='ERROR'),
+                  dict(name='HT_AFTER_COST_SHARPE', result='WARNING')]
+        first = dict(status=200, elapsedSeconds=.7, body={'is': {'checks': checks}})
+        row['admission'] = dict(status='pending', coexistenceChecked=True, fullCheck=first)
+        row['checkHistory'] = [dict(at='2026-12-18T10:20:30Z', status=200, elapsedSeconds=.7,
+                                    verdicts={'SELF_CORRELATION': 'PASS', 'PROD_CORRELATION': 'ERROR'})]
+        row['checkAttempts'] = 1
+        throttle = dict(status=429, headers={'retry-after': None}, body={'detail': 'THROTTLED'})
+        empty = dict(status=200, headers={'retry-after': '1.0'}, body='')
+        replies = [dict(status='pending', coexistenceChecked=True, fullCheck=x) for x in (throttle, empty)]
+        with patch.object(campaign.reserve, 'admit', side_effect=replies):
+            for _ in replies:
+                row['checkDue'] = 0
+                campaign.evaluate_admission(row, None)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'results-state.json'
+            campaign.research.write(path, [row])
+            saved, = campaign.research.read(path)
+        history = saved['checkHistory']
+        self.assertEqual([h['response'] for h in history], [first, throttle, empty])
+        self.assertEqual(history[0]['values'], {'SELF_CORRELATION': .4989})
+        self.assertEqual([h['retryAfter'] for h in history], [0, 0, 1])
+        self.assertEqual([h['verdicts'] for h in history[1:]], [{}, {}])
+        self.assertEqual(saved['checkAttempts'], 3)
+        self.assertEqual(saved['admission'], replies[-1])
+
     def test_unavailable_check_remains_pending_with_a_timed_attempt(self):
         for error, category in [('Browser response unavailable for /check', 'responseTimeout'),
                                 ('Failed to fetch', 'fetchFailed')]:

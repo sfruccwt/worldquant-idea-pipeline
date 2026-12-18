@@ -160,6 +160,18 @@ def admission_turns(jobs, check_available):
             yield job
 
 
+def check_attempt(receipt, at):
+    """Keep the actual response, including empty bodies and failed attempts."""
+    body = receipt.get('body')
+    rows = ((body.get('is') or {}).get('checks') or []) if isinstance(body, dict) else []
+    correlations = [r for r in rows if r['name'] in ('SELF_CORRELATION', 'PROD_CORRELATION')]
+    return {'at': at, 'status': receipt.get('status'), 'elapsedSeconds': receipt.get('elapsedSeconds'),
+            'retryAfter': dispatch.retry(receipt), 'response': receipt,
+            **({'transportError': receipt['transportError']} if 'transportError' in receipt else {}),
+            'verdicts': {r['name']: r['result'] for r in correlations},
+            'values': {r['name']: r['value'] for r in correlations if r.get('value') is not None}}
+
+
 def evaluate_admission(job, get, *, allow_platform_check=True, jobs=()):
     """Classify consultant simulations and keep slow checks outside the opening queue."""
     previous = job.get('admission') or {}
@@ -174,6 +186,12 @@ def evaluate_admission(job, get, *, allow_platform_check=True, jobs=()):
         allow_platform_check = turn is None or turn is job
     if not allow_platform_check and previous.get('coexistenceChecked'):
         return False
+    history = job.get('checkHistory')
+    if history and previous.get('fullCheck') and 'response' not in history[-1]:
+        last = history[-1]
+        saved = check_attempt(previous['fullCheck'], last['at'])
+        if all(last.get(k) == saved[k] for k in ('status', 'elapsedSeconds', 'verdicts')):
+            history[-1] = {**saved, **last}
     detail = measured_result(job)
     job.update(alpha=detail['id'], detail=detail, reserveByAlpha=True)
     job['admission'] = reserve.admit({**job, 'state': 'complete'}, get, HERE,
@@ -183,13 +201,7 @@ def evaluate_admission(job, get, *, allow_platform_check=True, jobs=()):
     body = receipt.get('body')
     rows = ((body.get('is') or {}).get('checks') or []) if isinstance(body, dict) else []
     if receipt:
-        correlations = [x for x in rows if x['name'] in ('PROD_CORRELATION', 'SELF_CORRELATION')]
-        job.setdefault('checkHistory', []).append({
-            'at': research.now(), 'status': receipt.get('status'), 'elapsedSeconds': receipt.get('elapsedSeconds'),
-            'retryAfter': dispatch.retry(receipt),
-            **({'transportError': receipt['transportError']} if 'transportError' in receipt else {}),
-            'verdicts': {x['name']: x['result'] for x in correlations},
-            'values': {x['name']: x['value'] for x in correlations if x.get('value') is not None}})
+        job.setdefault('checkHistory', []).append(check_attempt(receipt, research.now()))
     job['consultantProfile'] = outcome.get('consultantProfile') or v4.profile(
         detail['is'], rows or detail['is'].get('checks', []), {})
     delay = 30
