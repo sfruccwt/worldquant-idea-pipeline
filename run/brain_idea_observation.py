@@ -388,12 +388,13 @@ def check_flow(jobs, until, minutes):
 
 
 def check_contention(jobs, until):
-    """Count intervening requests and project the next turn of each already due version."""
+    """Compare due-order estimates with the odd turns reserved for the oldest due version."""
     end = datetime.fromisoformat(until).timestamp()
     events = []
     recent = []
     next_allowed = end
     waiting = []
+    recorded = 0
     for job in jobs:
         history = check_history(job)
         for n, h in enumerate(history, 1):
@@ -402,6 +403,9 @@ def check_contention(jobs, until):
             finished = datetime.fromisoformat(h['at']).timestamp()
             if finished > end:
                 continue
+            # Only persisted attempts advance the worker's parity counter.
+            if job.get('checkHistory'):
+                recorded += 1
             next_allowed = max(next_allowed, finished + max(30, float(h.get('retryAfter') or 0)))
             if finished >= end-900:
                 recent.append(finished)
@@ -421,16 +425,19 @@ def check_contention(jobs, until):
     gaps = [b-a for a,b in zip(recent, recent[1:])]
     cadence = median(gaps) if gaps else None
     rows = []
-    # The worker uses a stable sort. New arrivals and retries follow all versions due now.
+    # Future arrivals and retries come after all versions already due. Each odd
+    # request removes at least one such version from this pass through the queue.
+    first_odd = recorded + 1 + recorded % 2
     for ahead,(due,k,n) in enumerate(sorted(waiting, key=lambda entry:entry[0])):
         estimate = None
         if cadence is not None:
             step = max(30, cadence)
             estimate = max(next_allowed, recent[-1]+step) - end + ahead*step
         rows.append(dict(version=k, nextAttempt=n, pastDue=end-due, **opportunities(due,k),
-                         position=ahead+1, spacingSeconds=next_allowed-end+ahead*30,
+                         position=ahead+1, oldestByRequest=first_odd+2*ahead,
+                         spacingSeconds=next_allowed-end+ahead*30,
                          estimatedSeconds=estimate))
-    return dict(last15Minutes=opportunities(end-900), overdue=rows,
+    return dict(last15Minutes=opportunities(end-900), overdue=rows, recordedRequests=recorded,
                 recentIntervals=len(gaps), medianIntervalSeconds=cadence)
 
 
