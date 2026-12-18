@@ -1,5 +1,7 @@
 # Idea-driven Alpha Research Pipeline for WorldQuant BRAIN
 
+- [V4 顾问版美股 Idea](Idea管线v4顾问验收.md) · 顾问验收、计塔与提交优先级。
+
 基于经济想法的 Alpha 因子挖掘管线，使用 [WorldQuant BRAIN](https://platform.worldquantbrain.com/) 进行模拟回测和研究迭代。
 
 ## Motivation

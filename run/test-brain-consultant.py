@@ -1,0 +1,94 @@
+"""Offline V4 acceptance against synthetic BRAIN responses."""
+from datetime import datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase, main
+from unittest.mock import patch
+
+import pandas as pd
+import brain_consultant as v4
+import brain_parallel_reserve as reserve
+from brain_idea_opening import admission_pending
+
+
+def checks(**overrides):
+    rows = [dict(name=k, result=overrides.pop(k, 'PASS')) for k in sorted(v4.MANDATORY | {'IS_LADDER_SHARPE'})]
+    next(x for x in rows if x['name'] == 'REGULAR_SUBMISSION').update(value=0, limit=4)
+    rows.extend(dict(name=k, result=v) for k, v in overrides.items())
+    return rows
+
+
+def tower(n):
+    return dict(name='MATCHES_PYRAMID', result='PASS', pyramids=[dict(name=k) for k in 'ABC'[:n]])
+
+
+def job():
+    return dict(state='complete', alpha='new', reserveByAlpha=True, family='idea',
+                detail=dict(id='new', type='REGULAR', grade=None,
+                            settings=dict(v4.WINDOW, instrumentType='EQUITY', region='USA',
+                                          delay=1, simulationMode='FULL'),
+                            **{'is': dict(sharpe=1.8, fitness=1.1, checks=checks(PROD_CORRELATION='PENDING'))}))
+
+
+class Consultant(TestCase):
+    def test_legacy_does_not_reenter(self):
+        row = job()
+        self.assertTrue(admission_pending(row))
+        row['detail'].update(grade='SPECTACULAR')
+        row['detail']['settings']['startDate'] = '2019-01-01'
+        self.assertFalse(admission_pending(row))
+
+    def test_incomplete_and_labels(self):
+        self.assertTrue(v4.checks_pass(checks(POOL_ORTHOGONAL='WARNING')))
+        self.assertFalse(v4.checks_pass(checks(UNRECOGNIZED='WARNING')))
+        for name in v4.MANDATORY | {'IS_LADDER_SHARPE'}:
+            self.assertFalse(v4.checks_pass([x for x in checks() if x['name'] != name]))
+            for result in ('ERROR', 'PENDING', 'FAIL'):
+                self.assertFalse(v4.checks_pass(checks(**{name: result})))
+        self.assertEqual(v4.decision(checks(PROD_CORRELATION='FAIL', SELF_CORRELATION='ERROR')), 'rejected')
+
+    def test_no_quota_consumed_for_admission(self):
+        rows = checks(REGULAR_SUBMISSION='FAIL')
+        self.assertEqual(v4.decision(rows), 'passed')
+        self.assertFalse(v4.checks_pass(rows))
+        rows = checks()
+        next(x for x in rows if x['name'] == 'REGULAR_SUBMISSION')['value'] = 4
+        self.assertFalse(v4.checks_pass(rows))
+
+    def test_tower_limit_and_quarter(self):
+        self.assertEqual(v4.pyramids([tower(3)]), [])
+        self.assertEqual(v4.pyramids([tower(2)]), ['A', 'B'])
+        days = ['2026-09-30', '2026-10-01', '2026-12-03']
+        active = [{'dateSubmitted': day+'T09:00:00-05:00', 'is': {'checks': [tower(1)]}} for day in days]
+        counts = v4.coverage(active, datetime(2026,12,18,tzinfo=v4.ET))
+        self.assertEqual(dict(counts), {'A': 2})
+        metrics = dict(sharpe=2, fitness=1.5)
+        one = v4.profile(metrics, [tower(1)], counts)
+        three = v4.profile(metrics, [tower(3)], counts)
+        self.assertLess(v4.priority(one, metrics), v4.priority(three, metrics))
+
+    def test_historical_increment(self):
+        s = pd.Series([1, -0.9, 0.7]*200)
+        self.assertEqual(v4.portfolio_change(s[:150], [s]), {})
+        self.assertAlmostEqual(v4.portfolio_change(s, [s])['deltaSharpe'], 0)
+
+    def test_real_admission_path(self):
+        rules = reserve.policy()
+        with TemporaryDirectory() as tmp:
+            bank = Path(tmp)/'output'/'bank'
+            bank.mkdir(parents=True)
+            rules.write(bank/'representatives.json', [])
+            with patch.object(reserve, 'BANK', bank), patch.object(reserve, 'sync_submitted', return_value=[]), patch.object(reserve, 'curve', return_value=True):
+                def evaluate(**overrides):
+                    receipt = dict(status=200, body={'is': {'checks': checks(**overrides)}})
+                    return reserve.admit(job(), lambda path: receipt, bank, current_idea=True)['status']
+                self.assertEqual(evaluate(PROD_CORRELATION='PENDING'), 'pending')
+                self.assertEqual(evaluate(SELF_CORRELATION='ERROR'), 'pending')
+                self.assertEqual(evaluate(PROD_CORRELATION='FAIL'), 'rejected')
+                self.assertEqual(rules.read(bank/'representatives.json'), [])
+                self.assertEqual(evaluate(REGULAR_SUBMISSION='FAIL', POOL_ORTHOGONAL='WARNING'), 'admitted')
+                self.assertEqual(rules.read(bank/'分类'/reserve.CURRENT_IDEA_FILE)[0]['alpha'], 'new')
+
+
+if __name__ == '__main__':
+    main()

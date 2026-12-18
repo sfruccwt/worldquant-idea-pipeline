@@ -12,7 +12,7 @@ from pathlib import Path
 
 from brain_reserve_categories import write_categories
 
-ROOT = Path(__file__).resolve().parents[1]
+from brain_data import ROOT
 OUT = ROOT / 'output'
 BANK = OUT / 'alpha-submit-ready-40-20261121'
 TARGET = BANK / 'representatives.json'

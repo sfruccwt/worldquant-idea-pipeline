@@ -31,7 +31,9 @@ class SubmittedReferenceTests(unittest.TestCase):
         rules = campaign.reserve.policy()
         submitted = {'id': 'public', 'author': 'owner', 'regular': {'code': 'rank(close)'},
                      'settings': {'delay': 1}}
-        detail = {**submitted, 'id': 'candidate', 'grade': 'EXCELLENT', 'is': {}}
+        detail = {**submitted, 'id': 'candidate', 'grade': None, 'is': {}, 'type': 'REGULAR',
+                  'settings': campaign.research.BASE_SETTINGS | campaign.research.FULL_WINDOW}
+        submitted['settings'] = detail['settings']
         job = {'alpha': 'candidate', 'detail': detail, 'family': 'research', 'reserveByAlpha': True}
         with tempfile.TemporaryDirectory() as directory:
             bank = Path(directory) / 'output' / 'bank'
@@ -335,13 +337,14 @@ class AutomaticAdmissionTests(unittest.TestCase):
         req = request('rank(close)')
         return {**proposal(ident, req['regular'], role=role), 'state': 'complete',
                 'request': req, 'alpha': ident,
-                'detail': {'id': ident, 'grade': grade, 'regular': {'code': req['regular']},
+                'detail': {'id': ident, 'type': 'REGULAR', 'grade': grade, 'regular': {'code': req['regular']},
                            'is': {}, 'settings': req['settings'] | campaign.research.FULL_WINDOW}}
 
-    def test_all_high_grade_roles_checked_without_nomination(self):
+    def test_all_consultant_roles_checked_without_nomination(self):
         control = self.measured('control', 'control')
-        candidate = self.measured('candidate', grade='EXCELLENT')
-        low = self.measured('low', grade='GOOD')
+        candidate = self.measured('candidate', grade=None)
+        low = self.measured('old', grade='EXCELLENT')
+        low['detail']['settings']['startDate'] = '2019-01-01'
         control['admission'] = {'status': 'ineligible', 'reason': 'control or grade'}
         with patch.object(campaign.reserve, 'admit', side_effect=[
                 {'status': 'admitted', 'alpha': 'control'},
@@ -374,6 +377,24 @@ class AutomaticAdmissionTests(unittest.TestCase):
             campaign.research.write(state.with_name('enhancement-decisions.json'),
                                     {'subpool': {'decision': 'close', 'reason': 'No economically grounded change'}})
             self.assertEqual(read_feedback(state, 'test')['enhancementTodos'], [])
+
+    def test_slow_cloud_check_is_retried_after_handoff(self):
+        row = self.measured('slow', grade=None)
+        pending = {'status': 'pending', 'alpha': 'slow', 'coexistenceChecked': True,
+                   'fullCheck': {'status': 200, 'body': {'is': {'checks': [
+                       {'name': 'PROD_CORRELATION', 'result': 'PENDING'}]}}}}
+        with patch.object(campaign.reserve, 'admit', side_effect=[
+                *[deepcopy(pending) for _ in range(4)], {'status': 'admitted', 'alpha': 'slow'}]):
+            for _ in range(4):
+                row['checkDue'] = 0
+                campaign.evaluate_admission(row, None)
+            self.assertEqual(row['admission']['status'], 'deferred')
+            self.assertFalse(campaign.admission_pending(row))
+            self.assertEqual(len(row['checkHistory']), 4)
+            self.assertFalse(campaign.evaluate_admission(row, None))
+            row['checkDue'] = 0
+            self.assertTrue(campaign.evaluate_admission(row, None))
+            self.assertEqual(row['admission']['status'], 'admitted')
 
     def test_pending_and_duplicate_do_not_create_enhancement_todos(self):
         pending = self.measured('pending')

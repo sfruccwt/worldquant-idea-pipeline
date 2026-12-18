@@ -11,9 +11,10 @@ import time
 
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
-OUT = HERE.parent
-RUN = OUT.parent / 'run'
+RUN = HERE.parents[1] / 'run'
 sys.path.insert(0, str(RUN))
+from brain_data import OUTPUT as OUT
+import brain_consultant as v4
 import brain_parallel_reserve as reserve
 from brain_idea_feedback import enhancement_todos, feedback_entry
 from brain_idea_opening import (DEFAULT_STATE, active_assignment, admission_pending, campaign_results,
@@ -69,7 +70,7 @@ def progress(jobs, baseline, slots, active_idea=None):
     submitted, pending = reserve.reference()
     live = {row['id'] for row in submitted} | {row['alpha'] for row in pending}
     prior = set(baseline['submitted'] + baseline['reserve'])
-    admitted = {job['alpha']: job['detail']['grade'] for job in jobs
+    admitted = {job['alpha']: 'V4' for job in jobs
                 if job.get('admission', {}).get('status') == 'admitted' and job['alpha'] in live - prior}
     shared = dict(admitted)
     target = TARGET
@@ -80,7 +81,7 @@ def progress(jobs, baseline, slots, active_idea=None):
             if workdir_key(directory) != workdir_key(HERE):
                 for other in campaign_results(directory):
                     if (other.get('admission') or {}).get('status') == 'admitted' and other['alpha'] in live:
-                        shared[other['alpha']] = other['detail']['grade']
+                        shared[other['alpha']] = 'V4'
     removed = {row['alpha']: row for job in jobs if job.get('admission', {}).get('status') == 'admitted'
                for row in job['admission'].get('mechanismReplacements', [])}
     return {'at': research.now(), 'target': target, 'admitted': admitted, 'sharedAdmitted': shared,
@@ -95,13 +96,16 @@ def progress(jobs, baseline, slots, active_idea=None):
             'localFormulaErrors': [{'id': job['id'], 'family': job['family'],
                                     'reason': job.get('disposition')}
                                    for job in jobs if local_formula_error(job)],
+            'deferredChecks': [job['id'] for job in jobs if (job.get('admission') or {}).get('status') == 'deferred'],
             'pendingAdmissions': [job['id'] for job in jobs if admission_pending(job)],
             'enhancementTodos': enhancement_todos(jobs, load('enhancement-decisions.json', {}))}
 
 
 def evaluate_admission(job, get, *, allow_platform_check=True):
-    """Evaluate every measured high-grade result, regardless of its research role."""
-    if not admission_pending(job) or time.time() < job.get('checkDue', 0):
+    """Classify consultant simulations and keep slow checks outside the opening queue."""
+    previous = job.get('admission') or {}
+    deferred = previous.get('status') == 'deferred'
+    if not (admission_pending(job) or deferred) or time.time() < job.get('checkDue', 0):
         return False
     if not allow_platform_check and (job.get('admission') or {}).get('coexistenceChecked'):
         return False
@@ -109,7 +113,23 @@ def evaluate_admission(job, get, *, allow_platform_check=True):
     job.update(alpha=detail['id'], detail=detail, reserveByAlpha=True)
     job['admission'] = reserve.admit({**job, 'state': 'complete'}, get, HERE,
                                     current_idea=True, allow_platform_check=allow_platform_check)
-    job['checkDue'] = time.time() + 20
+    outcome = job['admission']
+    receipt = outcome.get('fullCheck') or {}
+    body = receipt.get('body')
+    rows = ((body.get('is') or {}).get('checks') or []) if isinstance(body, dict) else []
+    if receipt:
+        job.setdefault('checkHistory', []).append({
+            'at': research.now(), 'status': receipt.get('status'), 'elapsedSeconds': receipt.get('elapsedSeconds'),
+            'verdicts': {x['name']: x['result'] for x in rows if x['name'] in ('PROD_CORRELATION', 'SELF_CORRELATION')}})
+    job['consultantProfile'] = outcome.get('consultantProfile') or v4.profile(
+        detail['is'], rows or detail['is'].get('checks', []), {})
+    delay = 30
+    if outcome['status'] == 'pending' and ('fullCheck' in outcome or not outcome.get('coexistenceChecked')):
+        job['checkAttempts'] = job.get('checkAttempts', 0) + 1
+        if job['checkAttempts'] >= 4:
+            outcome['status'] = 'deferred'
+            delay = 900
+    job['checkDue'] = time.time() + delay
     return True
 
 
@@ -238,6 +258,8 @@ def register(jobs, history, batches, active_idea=None, *, account_details=None, 
                 scope_changes = changed - {'decay', 'truncation', 'neutralization'}
                 if scope_changes:
                     raise ValueError(f"Parent comparison settings differ for {proposal['id']}: {sorted(scope_changes)}")
+            if not v4.scope(v4.WINDOW | settings):
+                raise ValueError('V4 只接受美股 D1 FULL 顾问窗口')
             request = {'type': 'REGULAR', 'regular': proposal['formula'], 'settings': settings}
             preflight = inspect_request(request)
             job = {**proposal, **opening_metadata, 'request': request, 'registeredAt': research.now(),
@@ -321,7 +343,9 @@ def run(batch=None):
     def get(path):
         nonlocal next_check
         if path.endswith('/check'):
+            started = time.monotonic()
             response = research.api(path)
+            response['elapsedSeconds'] = round(time.monotonic() - started, 3)
             retry_after = float(response.get('headers', {}).get('retry-after') or 0)
             next_check = time.time() + max(30, retry_after)
             return response
@@ -373,7 +397,7 @@ def run(batch=None):
                     dispatch.receive(job, jobs)
             if evaluate_admission(job, get, allow_platform_check=time.time() >= next_check):
                 if job['admission']['status'] == 'admitted':
-                    print('ADMITTED', job['id'], job['alpha'], job['detail']['grade'], flush=True)
+                    print('ADMITTED', job['id'], job['alpha'], 'V4', flush=True)
                 dispatch.save(jobs)
         view = progress(jobs, baseline, slots, active_idea)
         enough = view['targetReached']
@@ -428,8 +452,8 @@ def run(batch=None):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--workdir', type=Path, required=True, help='V3 executor run directory')
-    parser.add_argument('--opening-state', type=Path, default=DEFAULT_STATE, help='Shared V3 opening state, common to all executors')
+    parser.add_argument('--workdir', type=Path, required=True, help='V4 executor run directory')
+    parser.add_argument('--opening-state', type=Path, default=DEFAULT_STATE, help='Shared V4 opening state, common to all executors')
     parser.add_argument('--baseline', action='store_true')
     parser.add_argument('--finish-batch', type=Path)
     args = parser.parse_args()

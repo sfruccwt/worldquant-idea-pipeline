@@ -285,16 +285,19 @@ def local_correlation_approved(job, jobs):
                 'CONCENTRATED_WEIGHT', 'LOW_SUB_UNIVERSE_SHARPE', 'SELF_CORRELATION', 'MATCHES_COMPETITION'}
     allowed_checks = (self_correlation_unavailable(job) or
                       required.issubset({c['name'] for c in cs}) and all(c['result'] == 'PASS' for c in cs))
+    if job.get('consultantIdea'):
+        from brain_consultant_daily import checks_pass
+        allowed_checks = checks_pass(cs)
     return (allowed_checks
             and approval.get('checkedSubmittedIds') == current
             and sorted(c['alpha'] for c in comparisons) == current
-            and all(c.get('days', 0) > 1 and isinstance(c.get('r'), (int, float))
+            and all(c.get('days', 0) >= (500 if job.get('consultantIdea') else 2) and isinstance(c.get('r'), (int, float))
                     and correlation_allowed(c['r'], job.get('metrics', {}).get('sharpe'),
                                             c.get('counterpartSharpe'), c.get('comparable', False))
                     for c in comparisons))
 
 
-def submit(alpha):
+def submit(alpha, *, consultant_day=None):
     jobs = read(OUT/'results-state.json')
     job = next(j for j in jobs if j.get('alpha') == alpha)
     detail = ready('/alphas/'+alpha)
@@ -310,7 +313,12 @@ def submit(alpha):
         emit(event='already_submitted',alpha=alpha,status=detail['body'].get('status'))
         return
     if not job.get('submitAttempted'):
-        local_approval = self_correlation_unavailable(job) and local_correlation_approved(job, jobs)
+        if consultant_day is not None:
+            from brain_consultant_daily import verify_submission
+            verify_submission(job, detail['body'], consultant_day, jobs, local_correlation_approved)
+            local_approval = True
+        else:
+            local_approval = self_correlation_unavailable(job) and local_correlation_approved(job, jobs)
         check = job['fullCheck'] if local_approval or checked_for_current_account(job,jobs) else ready('/alphas/'+alpha+'/check')
         job['fullCheck'] = check
         if not local_approval:

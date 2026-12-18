@@ -46,3 +46,9 @@
 !/output/alpha-idea-independent-20261122/
 /output/alpha-idea-independent-20261122/*
 !/output/alpha-idea-independent-20261122/dispatch.py
+
+!/run/brain_data.py
+!/run/brain_consultant.py
+!/run/brain_consultant_daily.py
+!/run/test-brain-consultant.py
+!/docs/Idea管线v4顾问验收.md

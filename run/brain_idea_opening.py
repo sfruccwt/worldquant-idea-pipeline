@@ -1,4 +1,4 @@
-"""Shared, persistent opening scheduler for independent Idea research (V3)."""
+"""Shared, persistent opening scheduler for independent Idea research (V4)."""
 
 import argparse
 from contextlib import contextmanager
@@ -14,12 +14,12 @@ import time
 
 from brain_idea_feedback import enhancement_todos
 
-ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_STATE = ROOT / 'output/idea-v3-opening/openings.json'
+from brain_data import ROOT
+from brain_consultant import coverage, scope
+DEFAULT_STATE = ROOT / 'output/idea-v4-opening/openings.json'
 DEFAULT_INVENTORY = ROOT / 'output/level1-materials/inventory.json'
 DEFAULT_INDEX = ROOT / 'output/level1-materials/idea-theme-index.json'
 THEMES = Path(__file__).with_name('brain-idea-themes.json')
-QUALITY = {'EXCELLENT', 'SPECTACULAR'}
 UNSETTLED = {'planned', 'throttled', 'sending', 'uncertain', 'unresolved', 'running', 'awaiting_detail'}
 
 
@@ -27,10 +27,10 @@ def read(path, default=None):
     return json.loads(path.read_text(encoding='utf-8-sig')) if path.is_file() else default
 
 
-def write(path, value):
+def write(path, value, *, indent=2):
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + '.tmp')
-    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
+    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=indent), encoding='utf-8')
     for attempt in range(20):
         try:
             temporary.replace(path)
@@ -195,7 +195,7 @@ def measured_result(job):
 
 def admission_pending(job):
     detail = measured_result(job)
-    if not detail or detail.get('grade') not in QUALITY:
+    if not detail or not scope(detail.get('settings', {})) or detail.get('type') != 'REGULAR':
         return False
     previous = job.get('admission') or {}
     return (previous.get('status') in (None, 'pending')
@@ -397,6 +397,34 @@ def validate_proposal(opening, proposal, jobs):
     return metadata
 
 
+def research_priorities():
+    from brain_parallel_reserve import reference
+    from brain_consultant import pyramids, decision
+    submitted, reserve = reference(current_idea=True)
+    counts = coverage(submitted)
+    bank = {}
+    examples = {}
+    for row in reserve:
+        detail = row['detail']
+        if scope(detail.get('settings', {})):
+            checks = (detail.get('is') or {}).get('checks', [])
+        else:
+            replay = read(ROOT / 'output/idea-consultant-audit-20261218' / f"new-{row['alpha']}.json", {})
+            if (not replay.get('verified') or replay.get('old') != row['alpha']
+                    or not scope(replay.get('settings', {})) or decision(replay.get('check') or []) != 'passed'):
+                continue
+            detail = replay
+            checks = replay['check']
+        for name in pyramids(checks):
+            bank[name] = bank.get(name, 0) + 1
+        examples[detail.get('dateCreated') or row['alpha']] = checks
+    recent = examples[max(examples)] if examples else []
+    return {'submittedThisQuarter': dict(counts), 'oneShort': sorted(k for k,v in counts.items() if v == 2),
+            'reserveByCategory': bank, 'latestThemeCheck': next(
+                (x for x in recent if x['name'] == 'MATCHES_THEMES'), None),
+            'focus': '同题优先一至两类数据，先补差一条的塔。主题条件和倍数按当日平台核对。'}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--state', type=Path, default=DEFAULT_STATE)
@@ -426,6 +454,8 @@ def main():
                 else:
                     opening = close(state, args.workdir, args.reason)
                 result = describe(opening, materials)
+                if args.action == 'claim':
+                    result['consultant'] = research_priorities()
     except (ValueError, FileNotFoundError) as error:
         parser.exit(1, f'{error}\n')
     print(json.dumps(result, ensure_ascii=False, indent=2))

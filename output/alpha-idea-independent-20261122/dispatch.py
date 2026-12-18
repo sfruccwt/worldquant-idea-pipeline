@@ -44,7 +44,8 @@ def quota_stop(receipt):
 
 
 def save(jobs):
-    write(STATE, jobs, indent=None)
+    from brain_idea_opening import write as save_state
+    save_state(STATE, jobs, indent=None)
 
 
 def verify(idea):

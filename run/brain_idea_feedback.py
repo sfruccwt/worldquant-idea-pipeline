@@ -31,12 +31,17 @@ def enhancement_todos(jobs, decisions=None):
     for job in jobs:
         outcome = job.get('admission') or {}
         detail = job.get('detail') or job.get('returnedDetail') or {}
-        if outcome.get('status') != 'rejected' or detail.get('grade') not in {'EXCELLENT', 'SPECTACULAR'}:
+        if outcome.get('status') != 'rejected':
+            continue
+        failed = {row['name'] for row in outcome.get('failedChecks', []) if isinstance(row, dict)}
+        if failed & {'LOW_SHARPE', 'LOW_FITNESS'}:
             continue
         issues = outcome.get('issues') or [outcome.get('reason', '')]
         if any(reason.startswith(('same_id ', 'same_formula_settings ')) for reason in issues):
             continue
-        alpha = outcome['alpha']
+        alpha = outcome.get('alpha') or detail.get('id')
+        if not alpha:
+            continue
         if alpha in seen:
             continue
         seen.add(alpha)
@@ -45,7 +50,7 @@ def enhancement_todos(jobs, decisions=None):
             continue
         todos[alpha] = {
             'id': job['id'], 'alpha': alpha, 'family': job['family'],
-            'grade': detail['grade'], 'reason': outcome.get('reason'),
+            'grade': detail.get('grade'), 'reason': outcome.get('reason'),
             'failedChecks': outcome.get('failedChecks', []),
             'conflicts': [pair for pair in outcome.get('pairs', []) if not pair.get('allowed')],
             'issues': issues,
@@ -414,6 +419,8 @@ def brief(entry):
             item.update(alpha=detail.get('id'), grade=detail.get('grade'),
                         **{k: metrics.get(k) for k in ('sharpe', 'fitness', 'returns',
                                                       'drawdown', 'turnover', 'longCount', 'shortCount')})
+            if job.get('consultantProfile'):
+                item['consultantProfile'] = job['consultantProfile']
             sub = sub_universe(metrics)
             if sub:
                 item['subMargin'] = sub['subMargin']

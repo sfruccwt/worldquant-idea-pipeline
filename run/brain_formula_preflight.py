@@ -10,7 +10,7 @@ import re
 import sys
 
 
-OUTPUT = Path(__file__).resolve().parents[1] / "output"
+from brain_data import OUTPUT
 OPERATORS = OUTPUT / "base-factor-catalog-20261115/is-baseline-20261116/operators.json"
 FIELDS = OUTPUT / "level1-expansion-20261129/field-inventory.json"
 FIELD_SCOPE = {"instrumentType": "EQUITY", "region": "USA", "universe": "TOP3000", "delay": 1}

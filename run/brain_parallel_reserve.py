@@ -12,20 +12,18 @@ from pathlib import Path
 from brain_reserve_categories import CURRENT_IDEA_FILE, CURRENT_IDEA_RUNS, category, write_categories
 
 
-BANK = Path(__file__).resolve().parents[1] / 'output/alpha-submit-ready-40-20261121'
-REQUIRED_CHECKS = {
-    'LOW_SHARPE', 'LOW_FITNESS', 'LOW_TURNOVER', 'HIGH_TURNOVER',
-    'CONCENTRATED_WEIGHT', 'LOW_SUB_UNIVERSE_SHARPE', 'SELF_CORRELATION',
-    'MATCHES_COMPETITION',
-}
+from brain_data import OUTPUT
+import brain_consultant as v4
 
-BASIC_CHECKS = REQUIRED_CHECKS - {'SELF_CORRELATION', 'MATCHES_COMPETITION'}
+BANK = OUTPUT / 'alpha-submit-ready-40-20261121'
+BASIC_CHECKS = v4.BASIC
 
 @lru_cache(maxsize=1)
 def policy():
     spec = spec_from_file_location('brain_reserve_policy', Path(__file__).with_name('brain-submit-reserve.py'))
     module = module_from_spec(spec)
     spec.loader.exec_module(module)
+    module.tools.evidence.research.FULL_WINDOW.update(v4.WINDOW)
     return module
 
 
@@ -105,7 +103,12 @@ def coexistence_pair(job, other, group):
         return submitted_pair(job, other), False
     rules = policy()
     raw = rules.tools.evidence.pair(job['alpha'], other['alpha'])
-    return rules.exception(job, other, raw), rules.exception(other, job, raw)['allowed']
+    result = rules.exception(job, other, raw)
+    recent = submitted_pair(job, other)
+    result['recentFourYears'] = {'r': recent['r'], 'days': recent['days'],
+                                 'ifCandidateSecond': recent['allowed'],
+                                 'ifReferenceSecond': rules.exception(other, job, recent)['allowed']}
+    return result, rules.exception(other, job, raw)['allowed']
 
 
 def idea_diagnostics(job, get=None):
@@ -196,8 +199,6 @@ def refresh_submitted(get):
 
 def improves(job, other):
     a, b = job['detail'], other['detail']
-    if a['grade'] != b['grade']:
-        return a['grade'] == 'SPECTACULAR'
     return a['is']['sharpe'] > b['is']['sharpe'] and a['is']['fitness'] >= b['is']['fitness']
 
 
@@ -218,26 +219,24 @@ def admit(job, get, workdir, *, current_idea=False, mechanism_replacements=None,
         rules.write(path, result)
         return result
 
-    if detail.get('grade') not in rules.QUALITY:
-        return record('rejected', reason='评级未达标')
-    if not rules.brain.is_pass({**job, 'metrics': detail['is']}):
-        checks = {row['name']: row for row in detail['is'].get('checks', [])}
-        failed = [checks.get(name, {'name': name, 'result': 'MISSING'})
-                  for name in sorted(BASIC_CHECKS) if checks.get(name, {}).get('result') != 'PASS']
-        return record('rejected', reason='基础检查未通过', failedChecks=failed)
+    if not current_idea or detail.get('type') != 'REGULAR' or not v4.scope(detail.get('settings', {})):
+        return record('ineligible', reason='非顾问美股 D1 FULL 回执')
+    rows = detail['is'].get('checks', [])
+    if v4.decision(rows, simulation=True) == 'rejected':
+        return record('rejected', reason='模拟检查未通过',
+                      failedChecks=[x for x in rows if x['result'] == 'FAIL' and x['name'] != 'REGULAR_SUBMISSION'])
 
     def platform_check():
         receipt = get(f'/alphas/{alpha}/check')
         body = receipt.get('body')
-        rows = body.get('is', {}).get('checks', []) if isinstance(body, dict) else []
-        checks = {row['name']: row['result'] for row in rows}
-        if receipt.get('status') != 200 or not REQUIRED_CHECKS.issubset(checks) or 'PENDING' in checks.values():
-            return receipt, {'status': 'pending', 'alpha': alpha, 'reason': '等待完整检查'}
-        failed = [row for row in rows if row['result'] != 'PASS'
-                  and (row['name'], row['result']) != ('SELF_CORRELATION', 'ERROR')]
-        if failed:
+        rows = (body.get('is') or {}).get('checks', []) if isinstance(body, dict) else []
+        verdict = v4.decision(rows) if receipt.get('status') == 200 else 'pending'
+        if verdict == 'pending':
+            return receipt, record('pending', reason='等待顾问完整检查', fullCheck=receipt)
+        if verdict == 'rejected':
             return receipt, record('rejected', reason='平台完整检查未通过',
-                                   failedChecks=failed, fullCheck=receipt)
+                                   failedChecks=[x for x in rows if x['result'] == 'FAIL' and x['name'] != 'REGULAR_SUBMISSION'],
+                                   fullCheck=receipt)
         return receipt, None
 
     check = None
@@ -322,6 +321,11 @@ def admit(job, get, workdir, *, current_idea=False, mechanism_replacements=None,
                     outcome['coexistenceChecked'] = True
                 return outcome
 
+        profile = v4.profile(detail['is'], check['body']['is']['checks'], v4.coverage(submitted))
+        if submitted:
+            series = rules.tools.evidence.series
+            profile.update(v4.portfolio_change(series(alpha), [series(row['id']) for row in submitted]))
+        job = {**job, 'consultantProfile': profile}
         now = datetime.now(timezone.utc).isoformat()
         relative = path.relative_to(root).as_posix()
         order = max((row.get('reserveOrder', 0) for row in old), default=-1) + 1
@@ -344,7 +348,7 @@ def admit(job, get, workdir, *, current_idea=False, mechanism_replacements=None,
                 **({'mechanismReplacements': replacements} if replacements else {}),
             },
         }
-        decision = record('admitted', action='upgrade' if upgrades else 'new',
+        decision = record('admitted', consultantProfile=profile, action='upgrade' if upgrades else 'new',
                           pairs=pairs, replaces=sorted(upgrades), fullCheck=check,
                           **({'mechanismReplacements': replacements} if replacements else {}))
         rows = kept + [entry]
