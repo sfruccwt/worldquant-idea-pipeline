@@ -1,5 +1,6 @@
 """Exercise V4 observations using only local receipt shapes."""
 from copy import deepcopy
+from datetime import datetime
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -199,13 +200,41 @@ class Observation(TestCase):
         self.assertEqual(q['withoutCorrelation200'],1)
         self.assertEqual(q['errorResponses'],1)
         self.assertEqual(q['throttled'],[dict(version='older',attempt=1,at=DONE,retryAfter=30,
-            toNextReceipt=40, toNext200=40, toSameVersion=120, toNextBoth=160)])
+            toNextReceipt=40, toNext200=40, toSameVersion=120, toNextBoth=160,
+            toSame200=120, toSameBoth=None)])
         last = sample('only',result='pending')
         last['admission']['fullCheck'] = dict(at=DONE,status=429,headers={'retry-after':'90'})
         only = check_report([last],END)['throttled'][0]
         self.assertEqual(only['retryAfter'],'90')
         self.assertIsNone(only['toNext200'])
         self.assertIsNone(only['toNextBoth'])
+
+    def test_due_times_and_first_valid_response_per_correlation(self):
+        queued, limited, waiting = [sample(k, result='pending') for k in ('new','limited','checked')]
+        now = datetime.fromisoformat(END).timestamp()
+        for job, age in ((queued,0), (limited,31), (waiting,-45)):
+            job['checkDue'] = now - age
+            job['admission'] = dict(status='pending', coexistenceChecked=True)
+        limited['checkHistory'] = [dict(at=DONE, status=429)]
+        waiting['checkHistory'] = [
+            dict(at=DONE,status=429),
+            dict(at='2026-12-18T02:02:00Z',status=429),
+            dict(at='2026-12-18T02:02:35Z',status=200,verdicts={SC:'PASS',PC:'ERROR'}),
+            dict(at='2026-12-18T02:03:20Z',status=200,verdicts={SC:'ERROR',PC:'FAIL'})]
+        q = check_report([queued,limited,waiting],END)
+        self.assertEqual(q['toFirst200']['n'],1)
+        self.assertEqual(q['toFirstSC']['min'],75)
+        self.assertEqual(q['toFirstPC']['min'],120)
+        self.assertEqual(q['toBothCorrelations']['n'],0)
+        self.assertEqual(q['waiting']['first200']['pastDue']['max'],31)
+        self.assertEqual(q['waiting']['firstCheck']['pastDue']['min'],0)
+        self.assertEqual(q['waiting']['correlations']['untilDue']['max'],45)
+        first, = [r for r in q['throttled'] if r['version']=='checked' and r['attempt']==1]
+        self.assertEqual(first['toSameVersion'],40)
+        self.assertEqual(first['toSame200'],75)
+        self.assertIsNone(first['toSameBoth'])
+        waiting['checkHistory'].append(dict(at=END,status=200,verdicts={SC:'PASS',PC:'FAIL'}))
+        self.assertEqual(check_report([waiting],END)['throttled'][0]['toSameBoth'],160)
 
     def test_disjoint_rejections_and_overlapping_causes(self):
         soft=sample(result='rejected')

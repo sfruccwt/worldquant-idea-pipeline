@@ -92,12 +92,14 @@ def check_observation(job, until):
     first = responses[0].get('at') if responses else None
     last = responses[-1].get('at') if responses else None
     ended = status in ('admitted', 'rejected') and bool(final)
-    judged = next((r for r in responses if r.get('status') == 200
-                   and all((r.get('verdicts') or {}).get(k) in ('PASS', 'FAIL') for k in (SC, PC))), None)
+    successful = [r for r in responses if r['status'] == 200]
+    judged = next((r for r in successful if both_correlations(r)), None)
     waiting = None
     if status in ('pending', 'deferred'):
         if not history:
             waiting = 'firstCheck' if admission.get('coexistenceChecked') else 'local'
+        elif not successful:
+            waiting = 'first200'
         elif judged:
             waiting = 'afterCorrelations'
         else:
@@ -114,9 +116,18 @@ def check_observation(job, until):
                   verdicts=[{k: ((r.get('verdicts') or {}).get(k, 'MISSING') if r['status'] == 200
                                  else f"HTTP_{r['status']}") for k in (SC, PC)}
                             for r in responses])
+    if waiting and waiting != 'local' and job.get('checkDue') is not None:
+        result['secondsPastDue'] = datetime.fromisoformat(until).timestamp() - job['checkDue']
     if completed:
         if first:
             result['toFirstReceipt'] = seconds(completed, first)
+        if successful and successful[0].get('at'):
+            result['toFirst200'] = seconds(completed, successful[0]['at'])
+        for label, key in ((SC, 'toFirstSC'), (PC, 'toFirstPC')):
+            verdict = next((r for r in successful
+                            if (r.get('verdicts') or {}).get(label) in ('PASS', 'FAIL')), None)
+            if verdict and verdict.get('at'):
+                result[key] = seconds(completed, verdict['at'])
         if judged and judged.get('at'):
             result['toBothCorrelations'] = seconds(completed, judged['at'])
         if ended and last:
@@ -126,12 +137,16 @@ def check_observation(job, until):
     return result
 
 
+def both_correlations(response):
+    return all((response.get('verdicts') or {}).get(key) in ('PASS', 'FAIL') for key in (SC, PC))
+
+
 def check_throttles(jobs):
     """Distinguish the next HTTP success from a return of conclusive SC and PC results."""
     events = [(job['id'], i, h) for job in jobs for i,h in enumerate(check_history(job), 1)
               if h.get('at') and h.get('status') is not None]
     events.sort(key=lambda item: datetime.fromisoformat(item[2]['at']))
-    later = {}
+    later, ok, both = {}, {}, {}
     next_http = next_ok = next_both = None
     limits = []
     for version, i, h in reversed(events):
@@ -140,11 +155,12 @@ def check_throttles(jobs):
                 return seconds(h['at'], at) if at else None
             limits.append(dict(version=version, attempt=i, at=h['at'], retryAfter=h.get('retryAfter'),
                                toNextReceipt=delay(next_http), toNext200=delay(next_ok),
-                               toNextBoth=delay(next_both), toSameVersion=delay(later.get(version))))
+                               toNextBoth=delay(next_both), toSameVersion=delay(later.get(version)),
+                               toSame200=delay(ok.get(version)), toSameBoth=delay(both.get(version))))
         if h['status'] == 200:
-            next_ok = h['at']
-            if all((h.get('verdicts') or {}).get(k) in ('PASS','FAIL') for k in (SC, PC)):
-                next_both = h['at']
+            next_ok = ok[version] = h['at']
+            if both_correlations(h):
+                next_both = both[version] = h['at']
         next_http = later[version] = h['at']
     return list(reversed(limits))
 
@@ -168,9 +184,13 @@ def check_report(jobs, until):
     for row in rows:
         if row['waiting']:
             waiting[row['waiting']].append(row)
-    queues = {key: dict(versions=[r['version'] for r in group],
-                        openSeconds=distribution(r.get('openSeconds') for r in group))
-              for key, group in waiting.items()}
+    queues = {}
+    for key, group in waiting.items():
+        elapsed = [r['secondsPastDue'] for r in group if 'secondsPastDue' in r]
+        queues[key] = dict(versions=[r['version'] for r in group],
+                           openSeconds=distribution(r.get('openSeconds') for r in group),
+                           pastDue=distribution(x for x in elapsed if x >= 0),
+                           untilDue=distribution(-x for x in elapsed if x < 0))
     return dict(requests=sum(r['attempts'] for r in rows), versions=sum(r['attempts']>0 for r in rows),
                 throttled=check_throttles(jobs),
                 pendingOnlyWarnings=blocked,
@@ -184,6 +204,9 @@ def check_report(jobs, until):
                 status=dict(Counter(str(code) for item in rows for code in item['httpStatus'])),
                 elapsedSeconds=distribution(s for r in rows for s in r['httpSeconds']),
                 toFirstReceipt=distribution(r.get('toFirstReceipt') for r in rows),
+                toFirst200=distribution(r.get('toFirst200') for r in rows),
+                toFirstSC=distribution(r.get('toFirstSC') for r in rows),
+                toFirstPC=distribution(r.get('toFirstPC') for r in rows),
                 toBothCorrelations=distribution(r.get('toBothCorrelations') for r in rows),
                 toFinalReceipt=distribution(r.get('toFinalReceipt') for r in rows),
                 openSeconds=distribution(r.get('openSeconds') for r in rows), rows=rows)
