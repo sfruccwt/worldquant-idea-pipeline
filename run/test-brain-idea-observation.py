@@ -279,6 +279,32 @@ class Observation(TestCase):
         job['admission']['fullCheck'] = dict(status=200, at=END, body=None)
         self.assertEqual(len(check_report([job], END)['rows'][0]['numericHistory']),1)
 
+    def test_open_evidence_keeps_prior_verdict_distinct_from_latest_body(self):
+        def pending(name, attempts, body=None):
+            job = sample(name, result='pending')
+            job['admission'] = dict(status='pending', coexistenceChecked=True)
+            job['checkHistory'] = [dict(status=code, at=DONE, verdicts=verdicts)
+                                   for code, verdicts in attempts]
+            if attempts:
+                job['admission']['fullCheck'] = dict(status=attempts[-1][0], at=DONE, body=body)
+            return job
+        first = (200, {SC:'PASS', PC:'ERROR'})
+        other = (200, {SC:'ERROR', PC:'PASS'})
+        jobs = [pending('a', [first, (429, {})]), pending('b', [(429, {})]),
+                pending('c', [first, (200, {})], ''), pending('d', [(200, {})], None),
+                pending('e', [first, other]), pending('f', [(200, {SC:'ERROR', PC:'PENDING'})]),
+                pending('g', []), pending('h', [(200, {SC:'PASS', PC:'PASS'})])]
+        local = pending('local', [])
+        local['admission'].pop('coexistenceChecked')
+        result = check_report(jobs + [local, sample('done')], END)
+        self.assertEqual(result['openEvidence'], {
+            'http429': {'selfOnly':['a'], 'throttledOnly':['b']},
+            'emptyString': {'selfOnly':['c']}, 'noDetails': {'noCorrelation':['d']},
+            'checks': {'separateOnly':['e'], 'unresolved':['f'], 'paired':['h']},
+            'unrequested': {'unrequested':['g']}})
+        self.assertEqual(result['paths']['differentReceiptsOnly'], ['e'])
+        self.assertNotIn('toBothCorrelations', result['rows'][4])
+
     def test_check_throttle_waits_distinguish_200_same_version_and_both_verdicts(self):
         earlier = sample('older', result='deferred')
         later = sample('another', result='pending')

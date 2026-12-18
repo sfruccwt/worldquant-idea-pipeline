@@ -78,6 +78,39 @@ def check_history(job):
     return history
 
 
+def check_progress(history, final):
+    """Separate the latest HTTP response from the best evidence ever received."""
+    if not history:
+        return 'unrequested', 'unrequested'
+    last = history[-1]
+    response = last.get('response') or final
+    code = last.get('status')
+    if code is None:
+        latest = 'transportError'
+    elif code != 200:
+        latest = f'http{code}'
+    elif last.get('verdicts') or checks_from(response):
+        latest = 'checks'
+    elif response.get('body') == '':
+        latest = 'emptyString'
+    else:
+        latest = 'noDetails'
+    ok = [r for r in history if r.get('status') == 200]
+    if not ok:
+        limited = all(r.get('status') == 429 for r in history)
+        return latest, 'throttledOnly' if limited else 'no200'
+    if any(both_correlations(r) for r in ok):
+        return latest, 'paired'
+    seen = {(name, value) for r in ok for name, value in (r.get('verdicts') or {}).items()
+            if name in (SC, PC)}
+    judged = {name for name, value in seen if value in ('PASS', 'FAIL')}
+    if len(judged) == 2:
+        return latest, 'separateOnly'
+    if judged:
+        return latest, 'selfOnly' if SC in judged else 'prodOnly'
+    return latest, 'unresolved' if seen else 'noCorrelation'
+
+
 def check_observation(job, until):
     """The same HTTP response can report both correlations. Count its elapsed time once."""
     admission = job.get('admission') or {}
@@ -104,8 +137,9 @@ def check_observation(job, until):
             waiting = 'afterCorrelations'
         else:
             waiting = 'correlations'
+    latest, evidence = check_progress(history, final)
     result = dict(version=job['id'], state=status, attempts=len(history),
-                  waiting=waiting,
+                  waiting=waiting, latestResponse=latest, evidence=evidence,
                   numericHistory=[dict(at=r.get('at'), attempt=i, values=r['values'])
                                   for i,r in enumerate(history,1) if r.get('status') == 200 and r.get('values')],
                   httpSeconds=[r.get('elapsedSeconds') for r in responses],
@@ -345,9 +379,13 @@ def check_report(jobs, until):
     numbers = {k:sum(any(k in r['values'] for r in row['numericHistory']) for row in rows)
                for k in (SC, PC)}
     waiting = defaultdict(list)
+    open_evidence = {}
     for row in rows:
         if row['waiting']:
             waiting[row['waiting']].append(row)
+            if row['waiting'] != 'local':
+                group = open_evidence.setdefault(row['latestResponse'], {})
+                group.setdefault(row['evidence'], []).append(row['version'])
     queues = {}
     for key, group in waiting.items():
         elapsed = [r['secondsPastDue'] for r in group if 'secondsPastDue' in r]
@@ -360,7 +398,7 @@ def check_report(jobs, until):
                 flow=[check_flow(jobs, until, m) for m in (15,30,60)],
                 contention=check_contention(jobs, until),
                 pendingOnlyWarnings=blocked,
-                waiting=queues, versionsWithValue=numbers,
+                waiting=queues, openEvidence=open_evidence, versionsWithValue=numbers,
                 withoutCorrelation200=sum(code == 200 and all(v[k] == 'MISSING' for k in (SC, PC))
                                           for r in rows for code, v in zip(r['httpStatus'], r['verdicts'])),
                 received=len(attempts),transportErrors=dict(Counter(k for r in rows for k in r['transportErrors'])),
