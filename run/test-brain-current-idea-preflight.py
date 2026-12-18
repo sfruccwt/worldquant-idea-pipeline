@@ -819,6 +819,29 @@ class AutomaticAdmissionTests(unittest.TestCase):
         self.assertEqual(row['checkHistory'][1]['values'], {})
         self.assertEqual(row['admission']['status'], 'pending')
 
+    def test_check_records_the_queue_decision_before_a_recheck_becomes_due(self):
+        oldest, retry = jobs = [self.measured(k) for k in ('oldest', 'retry')]
+        oldest.update(admission=dict(status='pending', coexistenceChecked=True), checkDue=1.)
+        empty = dict(status=200, body='', headers={'retry-after': '1.0'})
+        retry.update(admission=dict(status='deferred', coexistenceChecked=True, fullCheck=empty),
+                     checkDue=960., checkHistory=[campaign.check_attempt(empty, '1970-01-01T00:01:00Z')])
+        limited = dict(status=429, body={'detail': 'THROTTLED'}, elapsedSeconds=.7)
+        with (patch.object(campaign.time, 'time', return_value=956.) as clock,
+              patch.object(campaign.research, 'now', return_value='1970-01-01T00:16:05Z')):
+            def compare(*args, **kwargs):
+                clock.return_value = 965.
+                self.assertIs(campaign.next_correlation_check(jobs, clock.return_value), retry)
+                return dict(status='pending', coexistenceChecked=True, fullCheck=limited)
+
+            with patch.object(campaign.reserve, 'admit', side_effect=compare):
+                self.assertTrue(campaign.evaluate_admission(oldest, None, jobs=jobs))
+        attempt, = oldest['checkHistory']
+        self.assertEqual(attempt['selectedAt'], '1970-01-01T00:15:56+00:00')
+        self.assertEqual(attempt['at'], '1970-01-01T00:16:05Z')
+        self.assertEqual(attempt['response'], limited)
+        self.assertNotIn('selectedAt', retry['checkHistory'][0])
+        self.assertEqual(oldest['checkDue'], 995.)
+
     def test_last_structured_receipt_survives_throttled_and_empty_retries(self):
         row = self.measured('old')
         checks = [dict(name='SELF_CORRELATION', result='PASS', value=.4989),

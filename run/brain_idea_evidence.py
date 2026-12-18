@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from brain_idea_feedback import hypothesis_groups, window_changes
+from brain_idea_feedback import hypothesis_groups, matched_receipt, window_changes
 
 
 def daily_bp(path, alpha, book_size):
@@ -99,7 +99,7 @@ def paired(base, changed):
 
 
 def actual(job):
-    return job.get('detail') if job.get('state') == 'complete' else None
+    return matched_receipt(job) or None
 
 
 def observed_curve(detail, folders):
@@ -110,6 +110,141 @@ def observed_curve(detail, folders):
     params = detail['settings']
     values = daily_bp(path, name, detail['is']['bookSize'])
     return values.loc[params.get('startDate'):params.get('endDate')]
+
+
+def simultaneous_bound(names, conflicts):
+    """Largest set with no known pair conflict, using the input order to break ties."""
+    blocked = {key:set() for key in names}
+    for a,b in conflicts:
+        blocked[a].add(b)
+        blocked[b].add(a)
+    best = []
+
+    def expand(chosen, available):
+        if len(chosen) > len(best):
+            best[:] = chosen
+        if len(chosen) + len(available) <= len(best):
+            return
+        # Each group consists of mutually conflicting versions. At most one can be
+        # added per group. Build suffix bounds so the search keeps its input order.
+        groups, bounds = [], []
+        for key in reversed(available):
+            for group in groups:
+                if group <= blocked[key]:
+                    group.add(key)
+                    break
+            else:
+                groups.append({key})
+            bounds.append(len(groups))
+        for i,key in enumerate(available):
+            if len(chosen) + bounds.pop() <= len(best):
+                break
+            expand(chosen+[key],[k for k in available[i+1:] if k not in blocked[key]])
+
+    expand([],names)
+    return best
+
+
+def pending_coexistence(jobs, folders, *, reference=None, output=None):
+    """Bound simultaneous additions from pending checks. Unmeasured pairs remain possible."""
+    from brain_consultant import pyramids
+    from importlib import import_module
+    from itertools import combinations
+    rules = import_module('brain-factor-library')
+    unique = {}
+    waiting = 0
+    for job in jobs:
+        info = job.get('admission') or {}
+        if info.get('status') in ('pending','deferred') and info.get('coexistenceChecked'):
+            detail = actual(job)
+            if detail:
+                waiting += 1
+                unique.setdefault(detail['id'],(job['id'],detail))
+    details = dict(unique.values())
+    curves = {k:observed_curve(d,folders) for k,d in details.items()}
+    names = sorted(details,key=lambda k:details[k]['is'].get('sharpe') or 0)
+    conflicts = {'full':set(),'recent':set()}
+    unknown = {'full':set(),'recent':set()}
+    required_order = set()
+    # Pairwise deletion preserves each pair's own dates, including when a third curve starts late.
+    found = {k:v for k,v in curves.items() if v is not None}
+    panel = pd.concat(found,axis=1,sort=True) if found else pd.DataFrame()
+    full = panel.corr(min_periods=500)
+    groups = {}
+    for k in found:
+        end = details[k]['settings'].get('endDate')
+        if end:
+            groups.setdefault(end,[]).append(k)
+    recent = {}
+    for date,members in groups.items():
+        if len(members) < 2 or len(panel) < 500:
+            continue
+        end = pd.Timestamp(date)
+        data = panel.loc[end-pd.DateOffset(years=4)+pd.Timedelta(days=1):end,members]
+        recent[date] = data.corr(min_periods=500)
+    for a,b in combinations(names,2):
+        x,y = details[a],details[b]
+        end = x['settings'].get('endDate')
+        short = recent.get(end) if end == y['settings'].get('endDate') else None
+        same = rules.comparable_sharpe(x,y)
+        for window,matrix in (('full',full),('recent',short)):
+            if matrix is None or a not in found or b not in found or pd.isna(matrix.at[a,b]):
+                unknown[window].add((a,b))
+                continue
+            r = min(1., max(-1., float(matrix.at[a,b])))
+            # For comparable positive Sharpes only the stronger version can follow a high correlation.
+            if not rules.correlation_allowed(r,y['is'].get('sharpe'),x['is'].get('sharpe'),same):
+                conflicts[window].add((a,b))
+            elif reference and not rules.correlation_allowed(r,x['is'].get('sharpe'),y['is'].get('sharpe'),same):
+                required_order.add((a,b))
+    conflicts['both'] = conflicts['full'] | conflicts['recent']
+    unknown['both'] = (unknown['full'] | unknown['recent']) - conflicts['both']
+    report = dict(waiting=waiting,distinct=len(names),pairs=len(names)*(len(names)-1)//2,
+                  missingDaily=[k for k,v in curves.items() if v is None])
+    for window,blocked in conflicts.items():
+        example = simultaneous_bound(names,blocked)
+        report[window] = dict(conflicts=len(blocked),unknown=len(unknown[window]),
+                              upperBound=len(example),optimisticExample=example)
+    # Individual category maxima need not occur in the same compatible selection.
+    categories = {}
+    for k in names:
+        for category in pyramids(details[k]['is'].get('checks', [])):
+            categories.setdefault(category,[]).append(k)
+    report['simulationPyramids'] = {}
+    for category,members in categories.items():
+        pairs = set(combinations(members,2))
+        values = dict(candidates=len(members))
+        for window in ('full','both'):
+            selected = simultaneous_bound(members,pairs & conflicts[window])
+            values[window] = dict(upperBound=len(selected),optimisticExample=selected,
+                                  unknown=len(pairs & unknown[window]))
+        report['simulationPyramids'][category] = values
+    if reference:
+        source = next((job for job in jobs if job['id'] == reference), {})
+        pairs = (source.get('admission') or {}).get('pairs') or []
+        roster = [p['against'] for p in pairs if p['group'] == 'submitted']
+        end = (actual(source) or {}).get('settings', {}).get('endDate')
+        if not end or output is None:
+            raise ValueError('Need a measured reference version and its output directory')
+        if not roster or len(set(roster)) != len(roster) or set(roster).intersection(unique):
+            raise ValueError('Need a recorded submitted roster distinct from pending versions')
+        pool = inventory_curves({}, set(roster), output, folders)
+        blocked = conflicts['both'] | unknown['both']
+
+        def baskets(available):
+            for i,key in enumerate(available):
+                yield [key]
+                remaining = [k for k in available[i+1:] if (key,k) not in blocked]
+                for rest in baskets(remaining):
+                    yield [key, *rest]
+
+        measurable = [k for k in names if k in found]
+        choices = basket_increments([pool[k] for k in roster], found, baskets(measurable), end)
+        for row in choices:
+            row['requiredOrder'] = [pair for pair in combinations(row['versions'],2) if pair in required_order]
+        report['basketChanges'] = dict(reference=reference, endDate=end, baseSize=len(pool),
+                                       excludedUnknownPairs=len(unknown['both']), rows=choices)
+    return report
 
 
 def repeated_daily(jobs, curves):
@@ -201,6 +336,22 @@ def concentration_days(base, changed, x, y):
     return observations
 
 
+def fitness_room(metrics):
+    """One-variable break-even levels at the receipt's own Fitness threshold."""
+    rule = next((r for r in metrics.get('checks', []) if r['name']=='LOW_FITNESS'), {})
+    limit = rule.get('limit')
+    sharpe, annual, turn = (metrics.get(k) for k in ('sharpe','returns','turnover'))
+    if not (limit and limit>0 and sharpe and sharpe>0 and annual and annual>0
+            and turn is not None and turn>=0):
+        return None
+    base = max(turn,.125)
+    cap = annual*(sharpe/limit)**2
+    return dict(limit=limit, verdict=rule.get('result'), implied=sharpe*sqrt(annual/base),
+                effectiveTurnover=base, atTurnoverFloor=sharpe*sqrt(annual/.125),
+                turnoverAtLimit=cap if cap>=.125 else None,
+                sharpeAtLimit=limit*sqrt(base/annual), returnsAtLimit=base*(limit/sharpe)**2)
+
+
 def compare_jobs(base, changed, folders):
     """Keep the proposal and observed results separate. No network fallback."""
     a, b = actual(base), actual(changed)
@@ -217,9 +368,12 @@ def compare_jobs(base, changed, folders):
             'grade': detail.get('grade'), 'admission': (job.get('admission') or {}).get('status'),
             'regular': detail['regular']['code'],
             'metrics': {item: detail['is'].get(item)
-                        for item in ('sharpe', 'returns', 'turnover', 'drawdown', 'bookSize',
+                        for item in ('sharpe', 'fitness', 'returns', 'turnover', 'drawdown', 'bookSize',
                                      'longCount', 'shortCount')},
         }
+        room = fitness_room(detail['is'])
+        if room:
+            result[key]['fitnessRoom'] = room
         limit = next((c for c in detail['is'].get('checks', [])
                       if c.get('name') == 'CONCENTRATED_WEIGHT'), None)
         if limit:
@@ -236,6 +390,13 @@ def compare_jobs(base, changed, folders):
         return result
     if setting:
         result['singleSetting'] = setting
+    if all('fitnessRoom' in result[key] for key in ('base','new')):
+        old, new = (result[key]['fitnessRoom'] for key in ('base','new'))
+        result['fitnessRatio'] = dict(
+            sharpe=b['is']['sharpe']/a['is']['sharpe'],
+            returns=sqrt(b['is']['returns']/a['is']['returns']),
+            turnover=sqrt(old['effectiveTurnover']/new['effectiveTurnover']),
+            combined=new['implied']/old['implied'])
     windows = window_changes(a, b)
     if windows:
         result['windowChanges'] = windows
@@ -691,6 +852,8 @@ def includes_fields(code, prefixes):
 
 def field_usage(jobs, prefixes):
     """Count actual tests at each stage. A declined request never used a simulation slot."""
+    from brain_consultant import decision, scope
+    from brain_idea_observation import checks_from
     groups = {}
     for job in jobs:
         detail = actual(job) or {}
@@ -708,10 +871,23 @@ def field_usage(jobs, prefixes):
         row['registered'] += 1
         row['duplicates'] += job['state'] == 'duplicate'
         row['requestRejected'] += job['state'] == 'rejected'
-        row['accepted'] += bool(job.get('simulation'))
+        dispatch = job.get('dispatch')
+        row['accepted'] += (dispatch.get('status') == 201 if dispatch else bool(job.get('simulation')))
         row['failed'] += job['state'] == 'failed'
         row['completed'] += job['state'] == 'complete'
-        row['excellentOrSpectacular'] += detail.get('grade') in ('EXCELLENT', 'SPECTACULAR')
+        if detail.get('type') == 'REGULAR' and scope(detail.get('settings', {})):
+            observed = row.setdefault('consultant', dict(new=0, archived=0, simulationPassed=0,
+                                                        completeCheckPassed=0, pending=0, deferred=0))
+            observed['new' if job['state'] == 'complete' else 'archived'] += 1
+            checks = (detail.get('is') or {}).get('checks', [])
+            observed['simulationPassed'] += decision(checks, simulation=True) == 'passed'
+            receipt = (job.get('admission') or {}).get('fullCheck') or {}
+            observed['completeCheckPassed'] += (receipt.get('status') == 200
+                                                and decision(checks_from(receipt)) == 'passed')
+            if status in ('pending', 'deferred'):
+                observed[status] += 1
+        else:
+            row['excellentOrSpectacular'] += detail.get('grade') in ('EXCELLENT', 'SPECTACULAR')
         row['admissionRejected'] += status == 'rejected'
         row['admitted'] += status == 'admitted'
     return {'prefixes': prefixes, 'groups': list(groups.values())}
@@ -792,13 +968,32 @@ def compare_inventory(jobs, targets, reference, output, folders, field_prefixes=
     return report
 
 
+def centered_pairs(series, panel):
+    """Center separately on the dates observed for both the candidate and each reference."""
+    y = panel.to_numpy(dtype=float)
+    x = series.reindex(panel.index).to_numpy(dtype=float)[:, None]
+    valid = np.isfinite(y) & np.isfinite(x)
+    counts = valid.sum(axis=0).clip(min=1)
+
+    def centered(values):
+        means = np.where(valid,values,0.).sum(axis=0) / counts
+        return np.where(valid,values-means,0.)
+
+    return centered(x), centered(y), valid
+
+
+def reference_correlations(series, panel):
+    """Pearson correlations on the recorded pair-specific windows."""
+    x,y,_ = centered_pairs(series,panel)
+    scale = np.sqrt((x*x).sum(axis=0) * (y*y).sum(axis=0))
+    with np.errstate(divide='ignore',invalid='ignore'):
+        values = (x*y).sum(axis=0) / scale
+    return pd.Series(values.clip(-1,1), index=panel.columns)
+
+
 def removal_correlations(series, panel, periods):
     """Recenter the retained sample using sums for each omitted period."""
-    y = panel.to_numpy(dtype=float)
-    x = series.to_numpy(dtype=float)[:, None]
-    valid = np.isfinite(y)
-    y = np.where(valid, y - np.nanmean(y, axis=0), 0.)
-    x = np.where(valid, x - (valid * x).sum(axis=0) / valid.sum(axis=0), 0.)
+    x,y,valid = centered_pairs(series,panel)
 
     def totals(a):
         if periods is None:
@@ -827,7 +1022,7 @@ def admission_sensitivity(job, curves):
     by_id = {p['against']: p for p in pairs}
     references = {k: curves[k].loc[p['start']:p['end']] for k, p in by_id.items()}
     panel = pd.concat(references, axis=1, sort=False).reindex(pnl.index)
-    measured = panel.corrwith(pnl)
+    measured = reference_correlations(pnl,panel)
     eligible = []
     for k, p in by_id.items():
         if (panel[k].count() != p['days'] or not np.isclose(measured[k], p['r'], rtol=0, atol=1e-8)):
@@ -838,8 +1033,11 @@ def admission_sensitivity(job, curves):
         if p['group'] == 'reserve' and rules.correlation_allowed(1., b, a, same):
             continue
         eligible.append(k)
+    blocked = [k for k in eligible if measured[k]>=.70]
     result = {'version': job['id'], 'alpha': alpha, 'pairs': len(pairs),
-              'exempt': len(pairs) - len(eligible), 'aboveLimitByException': int((measured >= .70).sum())}
+              'admission': job['admission']['status'], 'blockedBy': blocked,
+              'exempt': len(pairs) - len(eligible),
+              'aboveLimitByException': int((measured >= .70).sum()) - len(blocked)}
     if not eligible:
         return result
     panel = panel[eligible]
@@ -851,6 +1049,19 @@ def admission_sensitivity(job, curves):
         r = removal_correlations(pnl, panel, groups)
         conflicts = r >= .70
         unknown = ~np.isfinite(r).all(axis=1)
+        if blocked:
+            # A ten-year candidate can have a four-year submitted comparison.
+            # Dates outside every binding window cannot remove the original conflict.
+            support = panel[blocked].notna().any(axis=1).to_numpy()
+            if groups is not None:
+                support = np.logical_or.reduceat(support, groups)
+            clear = support & ~unknown & ~conflicts.any(axis=1)
+            result[key] = {'periods': int(support.sum()),
+                           'stillBlocked': int((support & ~unknown & conflicts.any(axis=1)).sum()),
+                           'cleared': [dict(period=str(dates[i]),against=eligible[r[i].argmax()],
+                                            r=float(r[i].max())) for i in np.flatnonzero(clear)],
+                           'insufficient': [str(dates[i]) for i in np.flatnonzero(support & unknown)]}
+            continue
         changes = []
         for i in np.flatnonzero(conflicts.any(axis=1)):
             j = np.nanargmax(r[i])
@@ -862,13 +1073,20 @@ def admission_sensitivity(job, curves):
     return result
 
 
-def admission_stress(jobs, names, output, folders):
-    admitted = {j['id']: j for j in jobs if actual(j) and (j.get('admission') or {}).get('status') == 'admitted'}
+def comparison_targets(jobs, names):
+    """Default to admissions. A named rejection must carry its own comparison evidence."""
+    index = {j['id']: j for j in jobs if (j.get('admission') or {}).get('status') in ('admitted','rejected')
+             and actual(j)}
     selected = []
-    for name in names or admitted:
-        if name not in admitted or not admitted[name]['admission'].get('pairs'):
-            raise ValueError(f'{name}: expected an admitted version with recorded comparisons')
-        selected.append(admitted[name])
+    for name in names or [k for k,j in index.items() if j['admission']['status']=='admitted']:
+        if name not in index or not index[name]['admission'].get('pairs'):
+            raise ValueError(f'{name}: expected an admission or rejection with recorded comparisons')
+        selected.append(index[name])
+    return selected
+
+
+def admission_stress(jobs, names, output, folders):
+    selected = comparison_targets(jobs,names)
     if not selected:
         return []
     roster = {p['against'] for j in selected for p in j['admission']['pairs']}
@@ -877,12 +1095,237 @@ def admission_stress(jobs, names, output, folders):
     return [admission_sensitivity(j, curves) for j in selected]
 
 
+def addition_risk(pool, candidate, size):
+    """Sharpe needed to keep the old portfolio Sharpe at this candidate's actual weight."""
+    prior, extra = pool.std(), candidate.std()
+    total = (size * pool + candidate).std()
+    if min(prior, extra, total) <= 0:
+        return None
+    baseline = pool.mean() / prior * sqrt(252)
+    # With the new variance fixed, solve for the candidate mean that offsets its risk.
+    required = baseline * (total - size * prior) / extra
+    return dict(poolSharpe=float(baseline), candidateSharpe=float(candidate.mean() / extra * sqrt(252)),
+                correlationWithPool=float(candidate.corr(pool)), breakEvenSharpe=float(required),
+                candidateRiskOverTotal=float(extra / total))
+
+
+def _same_risk_increment(old, additions, ids, names, valid, prior_correlations):
+    """Compare one unit of the basket to each member on the basket's dates."""
+    # Each member already has unit volatility in its own pre-year history.
+    variances = [corr[np.ix_(ids, ids)].sum() for _, corr in prior_correlations]
+    lengths = [length for length, _ in prior_correlations]
+    variance = np.repeat(variances, lengths)[valid]
+    if not np.isfinite(variance).all() or variance.min() <= np.finfo(float).eps * len(ids)**2:
+        return None
+    members = additions[:, ids][valid]
+    mix = members.sum(axis=1) / np.sqrt(variance)
+    options = old[:, None] + np.column_stack((mix, members))
+    risk = options.std(axis=0, ddof=1)
+    if not (risk > 0).all():
+        return None
+    changes = (options.mean(axis=0)/risk - old.mean()/old.std(ddof=1)) * sqrt(252)
+    best = int(np.argmax(changes[1:]))
+    return dict(oneUnit=float(changes[0]), bestSingle=names[best],
+                bestSingleDelta=float(changes[1 + best]),
+                vsBetterSingle=float(changes[0] - changes[1 + best]))
+
+
+def basket_increments(submitted, candidates, baskets, end_date):
+    """Evaluate joint additions, sharing risk estimates only on identical trading dates."""
+    selections = [list(group) for group in baskets]
+    if not selections:
+        return []
+    if not submitted or any(not group or len(set(group)) != len(group) for group in selections):
+        raise ValueError('Need submitted references and distinct members in each nonempty basket')
+    names = list(dict.fromkeys(k for group in selections for k in group))
+    end = pd.Timestamp(end_date)
+    base = pd.concat(submitted, axis=1, join='inner').dropna().sort_index().loc[:end]
+    extra = pd.concat([candidates[k] for k in names], axis=1).reindex(base.index)
+    present = extra.notna().to_numpy()
+    columns = {k:i for i,k in enumerate(names)}
+    dates = {}
+    result = []
+    for group in selections:
+        ids = [columns[k] for k in group]
+        keep = present[:, ids].all(axis=1)
+        row = dict(versions=group)
+        result.append(row)
+        dates.setdefault(keep.tobytes(), (keep, []))[1].append((ids, row))
+
+    def compare(scaled, groups, metric, count, prior_correlations=None):
+        original = scaled[:, :len(submitted)].sum(axis=1)
+        additions = scaled[:, len(submitted):]
+        for ids,row in groups:
+            updated = original + additions[:, ids].sum(axis=1)
+            valid = np.isfinite(updated) & np.isfinite(original)
+            row[count] = int(valid.sum())
+            row[metric] = None
+            joint = prior_correlations is not None and len(ids) > 1
+            if joint:
+                row['sameRisk'] = None
+            if row[count] < 500:
+                continue
+            old,new = original[valid],updated[valid]
+            a,b = old.std(ddof=1),new.std(ddof=1)
+            if min(a,b) > 0:
+                combined = new.mean()/b
+                row[metric] = float((combined - old.mean()/a) * sqrt(252))
+                if joint:
+                    # A separately evaluated subset may include dates missing from this basket.
+                    marginal = {}
+                    for name,i in zip(row['versions'],ids):
+                        others = [column for column in ids if column != i]
+                        subset = old + additions[:, others].sum(axis=1)[valid]
+                        risk = subset.std(ddof=1)
+                        marginal[name] = float((combined - subset.mean()/risk) * sqrt(252)) if risk > 0 else None
+                    row['priorMarginal'] = marginal
+                    row['sameRisk'] = _same_risk_increment(
+                        old, additions, ids, row['versions'], valid, prior_correlations)
+
+    def scale(values, history):
+        risk = history.std()
+        return values.div(risk.where(risk > 0)).to_numpy()
+
+    for keep,groups in dates.values():
+        panel = pd.concat([base.loc[keep], extra.loc[keep]], axis=1, ignore_index=True)
+        recent = panel.loc[panel.index > end - pd.DateOffset(years=4)]
+        compare(scale(panel, panel), groups, 'deltaSharpe', 'days')
+        compare(scale(recent, recent), groups, 'recentFourYears', 'recentDays')
+        years = panel.index.year
+        parts, correlations = [], []
+        joint = any(len(ids) > 1 for ids, _ in groups)
+        for year in years.unique()[1:]:
+            history = panel.loc[years < year]
+            part = scale(panel.loc[years == year], history)
+            parts.append(part)
+            if joint:
+                correlations.append((len(part), history.iloc[:, len(submitted):].corr().to_numpy()))
+        prior = np.vstack(parts) if parts else np.empty((0, panel.shape[1]))
+        compare(prior, groups, 'priorVolatility', 'priorDays', correlations)
+    return result
+
+
+def portfolio_increment(candidate, submitted, end_date):
+    """Study sign changes on one fixed roster, re-estimating risk on each retained sample."""
+    from brain_consultant import portfolio_panel_change
+    if not submitted:
+        raise ValueError('Need submitted references')
+    panel = pd.concat([*submitted, candidate], axis=1, join='inner').dropna().sort_index()
+    end = pd.Timestamp(end_date)
+    panel = panel.loc[:end].copy()
+
+    def change(part):
+        return portfolio_panel_change(part).get('deltaSharpe')
+
+    delta = change(panel)
+    if delta is None:
+        raise ValueError('Need 500 common dates and nonzero risk for the portfolio comparison')
+    scaled = panel / panel.std()
+    before = scaled.iloc[:, :-1].mean(axis=1)
+    after = scaled.mean(axis=1)
+    mean = (after.mean() - before.mean()) * (.5 / before.std() + .5 / after.std()) * sqrt(252)
+    months = pd.period_range(panel.index[0], panel.index[-1], freq='M')
+    missing = months.difference(panel.index.to_period('M').unique())
+    result = dict(days=len(panel), baseSize=len(submitted), start=panel.index[0].date().isoformat(),
+                  end=panel.index[-1].date().isoformat(), deltaSharpe=delta,
+                  additionRisk=addition_risk(before, scaled.iloc[:, -1], len(submitted)),
+                  missingMonths=[str(month) for month in missing],
+                  meanContribution=float(mean), volatilityContribution=float(delta - mean),
+                  recentFourYears=change(panel.loc[panel.index > end - pd.DateOffset(years=4)]))
+    for label, freq in [('omitYear', 'Y'), ('omitQuarter', 'Q')]:
+        periods = panel.index.to_period(freq)
+        values = {str(k): change(panel.loc[periods != k]) for k in periods.unique()}
+        result[label] = {'deltaSharpe': values,
+                         'signChanges': [k for k, v in values.items() if v is not None and (v < 0) != (delta < 0)],
+                         'insufficient': [k for k, v in values.items() if v is None]}
+
+    pieces = []
+    for year in panel.index.year.unique()[1:]:
+        vol = panel.loc[panel.index.year < year].std()
+        if (vol > 0).all():
+            y = panel.loc[panel.index.year == year] / vol
+            pieces.append(pd.DataFrame({'before': y.iloc[:, :-1].mean(axis=1), 'candidate': y.iloc[:, -1]}))
+    if pieces:
+        prior = pd.concat(pieces)
+        if len(prior) >= 500:
+            effects = volatility_effects(panel.loc[prior.index], prior)
+            if effects:
+                result['priorVolatility'] = effects
+    return result
+
+
+def volatility_effects(panel, prior):
+    """Switch the submitted pool and the candidate to earlier risk estimates in both orders."""
+    size = panel.shape[1] - 1
+
+    def gain(pool, candidate):
+        combined = (size * pool + candidate) / (size + 1)
+        before, after = pool.std(), combined.std()
+        if min(before, after) <= 0:
+            return None
+        return float((combined.mean() / after - pool.mean() / before) * sqrt(252))
+
+    both = gain(prior['before'], prior['candidate'])
+    if both is None:
+        return {}
+    result = dict(days=len(prior), deltaSharpe=both, sameDates=None,
+                  additionRisk=addition_risk(prior['before'], prior['candidate'], size))
+    vol = panel.std()
+    if not (vol > 0).all():
+        return result
+    fixed = panel / vol
+    pool, candidate = fixed.iloc[:, :-1].mean(axis=1), fixed.iloc[:, -1]
+    same = gain(pool, candidate)
+    result['sameDates'] = same
+    pool_only = gain(prior['before'], candidate)
+    candidate_only = gain(pool, prior['candidate'])
+    if None not in (same, pool_only, candidate_only):
+        result.update(poolOnly=pool_only, candidateOnly=candidate_only,
+                      poolEffect=.5 * (pool_only - same + both - candidate_only),
+                      candidateEffect=.5 * (candidate_only - same + both - pool_only))
+    return result
+
+
+def personal_pool(jobs, names, output, folders):
+    """Reconstruct the recorded submitted roster, excluding unsubmitted reserves."""
+    selected = comparison_targets(jobs,names)
+    rosters = {}
+    for job in selected:
+        name = job['id']
+        roster = [p['against'] for p in job['admission'].get('pairs', []) if p['group'] == 'submitted']
+        if not roster or len(set(roster)) != len(roster) or actual(job)['id'] in roster:
+            raise ValueError(f'{name}: incomplete or repeated submitted references')
+        rosters[name] = roster
+    if not selected:
+        return []
+    details = {actual(j)['id']: actual(j) for j in selected}
+    curves = inventory_curves(details, set().union(*rosters.values()), output, folders)
+    report = []
+    for job in selected:
+        name = job['id']
+        detail = actual(job)
+        result = portfolio_increment(curves[detail['id']], [curves[k] for k in rosters[name]],
+                                     detail['settings']['endDate'])
+        saved = job['admission'].get('consultantProfile') or job.get('consultantProfile') or {}
+        if saved.get('deltaSharpe') is not None and (
+                result['days'] != saved.get('commonDays') or result['baseSize'] != saved.get('baseSize')
+                or abs(result['deltaSharpe'] - saved['deltaSharpe']) > 1.e-8):
+            raise ValueError(f'{name}: cannot reproduce the recorded portfolio increment')
+        report.append(dict(version=name, alpha=detail['id'], admission=job['admission']['status'], **result))
+    return report
+
+
 def main():
     import argparse
     parser = argparse.ArgumentParser(description='Trace admitted versions or compare measured portfolios offline')
     parser.add_argument('--state', type=Path, required=True)
-    parser.add_argument('--sensitivity', nargs='*', metavar='VERSION',
-                        help='Omit one day or quarter for each admission, optionally by ID')
+    diagnostics = parser.add_mutually_exclusive_group()
+    diagnostics.add_argument('--pending-coexistence',action='store_true',
+                             help='Bound pending sets. Add --reference-of to measure sets verified in both windows')
+    diagnostics.add_argument('--sensitivity', nargs='*', metavar='VERSION',
+                             help='Omit one day or quarter for admissions or named versions with recorded pairs')
+    diagnostics.add_argument('--increment', nargs='*', metavar='VERSION',
+                             help='Recompute portfolio increments for admissions or named versions with recorded pairs')
     parser.add_argument('--targets', nargs='+', metavar='VERSION')
     parser.add_argument('--subtract', metavar='VERSION', help='Subtract this version before fitting controls')
     reference = parser.add_mutually_exclusive_group()
@@ -891,15 +1334,25 @@ def main():
     parser.add_argument('--field-prefixes', nargs='+', help='Count field use by source, or split a reference portfolio')
     parser.add_argument('--pnl-dir', type=Path, action='append', default=[])
     args = parser.parse_args()
-    if args.sensitivity is not None and any((args.targets, args.controls, args.reference_of, args.field_prefixes)):
-        parser.error('Use --sensitivity with --state and optional --pnl-dir only')
+    if args.pending_coexistence and any((args.targets, args.controls, args.field_prefixes)):
+        parser.error('Pending comparisons accept --state, --pnl-dir and --reference-of')
+    if (args.sensitivity is not None or args.increment is not None) and any(
+            (args.targets, args.controls, args.reference_of, args.field_prefixes)):
+        parser.error('Use admission diagnostics with --state and optional --pnl-dir only')
     if args.field_prefixes and (args.targets or args.controls) and not args.reference_of:
         parser.error('With targets, --field-prefixes requires --reference-of')
     if args.subtract and not (args.targets and args.controls):
         parser.error('--subtract requires --targets and --controls')
     try:
         folders = [args.state.parent / 'daily-pnl', *args.pnl_dir]
-        if args.sensitivity is not None:
+        if args.pending_coexistence:
+            jobs = json.loads(args.state.read_text(encoding='utf-8-sig'))
+            report = pending_coexistence(jobs, folders, reference=args.reference_of,
+                                         output=args.state.resolve().parents[1])
+        elif args.increment is not None:
+            jobs = json.loads(args.state.read_text(encoding='utf-8-sig'))
+            report = personal_pool(jobs, args.increment, args.state.resolve().parents[1], folders)
+        elif args.sensitivity is not None:
             jobs = json.loads(args.state.read_text(encoding='utf-8-sig'))
             report = admission_stress(jobs, args.sensitivity, args.state.resolve().parents[1], folders)
         elif args.reference_of:

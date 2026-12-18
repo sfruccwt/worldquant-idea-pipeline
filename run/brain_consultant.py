@@ -115,7 +115,12 @@ def portfolio_change(candidate, existing):
     if not existing:
         return {}
     panel = pd.concat([*existing, candidate], axis=1, join='inner').dropna()
-    if len(panel) < 500:
+    return portfolio_panel_change(panel)
+
+
+def portfolio_panel_change(panel):
+    """Compare an aligned, complete panel with its last column held out."""
+    if panel.shape[1] < 2 or len(panel) < 500:
         return {}
     vol = panel.std()
     if not (vol > 0).all():
@@ -125,4 +130,4 @@ def portfolio_change(candidate, existing):
     if min(before.std(), after.std()) <= 0:
         return {}
     delta = (after.mean()/after.std() - before.mean()/before.std()) * 252**.5
-    return {'deltaSharpe': float(delta), 'commonDays': len(panel), 'baseSize': len(existing)}
+    return {'deltaSharpe': float(delta), 'commonDays': len(panel), 'baseSize': panel.shape[1]-1}

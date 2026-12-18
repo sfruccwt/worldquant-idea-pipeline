@@ -333,6 +333,339 @@ def sign_comparisons(proposals):
     return suggestions
 
 
+def call_arguments(items, start):
+    depth = 0
+    left = start + 2
+    args = []
+    for i in range(left, len(items)):
+        token = items[i][0]
+        if token in (',', ')') and not depth:
+            args.append(''.join(t[0] for t in items[left:i]))
+            if token==')':
+                return args,items[i].end()
+            left = i+1
+        elif token=='(':
+            depth += 1
+        elif token==')':
+            depth -= 1
+    return [],None
+
+
+def raw_bucket_previews(jobs, proposals):
+    """Group drafts sharing an unverified group_rank bucket on a direct matrix field."""
+    from brain_formula_preflight import tokens, field_types
+
+    def buckets(row):
+        request = row.get('request') or {}
+        code = request.get('regular') or row.get('formula') or ''
+        if 'bucket' not in code or 'group_rank' not in code:
+            return
+        items = tokens(code)
+        for i,t in enumerate(items):
+            if t[0] != 'group_rank':
+                continue
+            args,_ = call_arguments(items,i)
+            if len(args) < 2 or not args[1].startswith('bucket('):
+                continue
+            parts,end = call_arguments(tokens(args[1]),0)
+            if len(parts) < 2 or end != len(args[1]) or field_types().get(parts[0]) != 'MATRIX':
+                continue
+            settings = request.get('settings') or row.get('settings') or {}
+            yield (args[1],settings.get('unitHandling','VERIFY')), parts[0]
+
+    groups = {}
+    for row in proposals:
+        for key,field in buckets(row):
+            item = groups.setdefault(key,dict(field=field, groupArgument=key[0], unitHandling=key[1],
+                                              proposals=[], measured=[], groupTypeErrors=[]))
+            if row['id'] not in item['proposals']:
+                item['proposals'].append(row['id'])
+    if not groups:
+        return []
+    for job in jobs:
+        for key,_ in buckets(job):
+            if key not in groups:
+                continue
+            item = groups[key]
+            body = (job.get('progress') or {}).get('body') or {}
+            if job.get('state') == 'complete' and job.get('detail'):
+                target = item['measured']
+            elif (job.get('state') == 'failed' and isinstance(body,dict) and
+                  'Incompatible unit for input of "group_rank" at index 1' in (body.get('message') or '')):
+                target = item['groupTypeErrors']
+            else:
+                continue
+            if job['id'] not in target:
+                target.append(job['id'])
+    return [g for g in groups.values() if not g['measured'] or g['groupTypeErrors']]
+
+
+def linked_sign_controls(proposals):
+    """Find paired filters where changing the selected sign also flips another sign against the signal."""
+    from brain_formula_preflight import tokens
+
+    def factors(text):
+        if text.startswith('and('):
+            args,end = call_arguments(tokens(text),0)
+            if end == len(text):
+                for part in args:
+                    yield from factors(part)
+        else:
+            match = re.fullmatch(r'([a-zA-Z_]\w*)\*([a-zA-Z_]\w*)([<>])0',text)
+            if match and match[1] != match[2]:
+                yield text, {match[1],match[2]}, match[3]
+
+    drafts = {}
+    for row in proposals:
+        settings = json.dumps(row.get('settings'),sort_keys=True)
+        code = ''.join(t[0] for t in tokens(row.get('formula') or ''))
+        drafts.setdefault((settings,code),row['id'])
+    hints = []
+    for (settings,code),version in drafts.items():
+        items = tokens(code)
+        for i,token in enumerate(items):
+            if token[0] != 'if_else':
+                continue
+            args,end = call_arguments(items,i)
+            if len(args) != 3 or args[2] != '0':
+                continue
+            condition,signal,_ = args
+            tests = list(factors(condition))
+            for source,names,sign in tests:
+                if signal not in names or sign != '>':
+                    continue
+                other, = names - {signal}
+                revised,n = re.subn(r'(?<=[(,])'+re.escape(source)+r'(?=[,)])',source[:-2]+'<0',condition)
+                if n != 1:
+                    continue
+                alternative = code[:token.start()]+f'if_else({revised},{signal},0)'+code[end:]
+                partner = drafts.get((settings,alternative))
+                if not partner:
+                    continue
+                for held,terms,direction in tests:
+                    if other not in terms or signal in terms:
+                        continue
+                    third, = terms - {other}
+                    reverse = '<' if direction == '>' else '>'
+                    hints.append(dict(positive=version,negative=partner,changed=source,fixed=held,
+                                      impliedPositive=f'{signal}*{third}{direction}0',
+                                      impliedNegative=f'{signal}*{third}{reverse}0'))
+    return hints
+
+
+def opposite_group_hints(proposals):
+    """Preview binary peer weights when both branches mask out the receiving stock."""
+    from brain_formula_preflight import LIMIT, NUMBER, operator_count, tokens
+
+    peer = re.compile(r'group_mean\(if_else\(([^,]+),(\w+),[Nn]a[Nn]\),1,(\w+)\)')
+    opposite = {'<':'>=', '<=':'>', '>':'<=', '>=':'<'}
+    hints = []
+    for row in proposals:
+        code = row.get('formula') or ''
+        if 'group_mean' not in code:
+            continue
+        items = tokens(code)
+        for i, token in enumerate(items[:-1]):
+            if token[0] != 'if_else' or items[i+1][0] != '(':
+                continue
+            args,end = call_arguments(items,i)
+            if len(args)!=3:
+                continue
+            gate = re.fullmatch(r'(\w+)(<=|>=|<|>)('+NUMBER+')',args[0])
+            left,right = peer.fullmatch(args[1]),peer.fullmatch(args[2])
+            if not gate or not left or not right or left.groups()[1:] != right.groups()[1:]:
+                continue
+            if left[1] != gate[1]+opposite[gate[2]]+gate[3] or right[1] != args[0]:
+                continue
+            def weighted(m):
+                return f'group_mean({m[2]},if_else({m[1]},1,0),{m[3]})'
+            replacement = f'if_else({args[0]},{weighted(left)},{weighted(right)})'
+            candidate = code[:token.start()] + replacement + code[end:]
+            count = operator_count(candidate)
+            hints.append(dict(id=row['id'], signal=left[2], group=left[3], gate=args[0],
+                              before=code[token.start():end], after=replacement,
+                              operatorsAfter=count, withinLimit=count<=LIMIT, proposedFormula=candidate))
+    return hints
+
+
+def _hold_windows(rest, event, days, value):
+    """Apply the horizon to the amount before any later change-of-position trigger."""
+    from brain_formula_preflight import tokens
+
+    def alternatives(amount):
+        active = f'ts_sum(if_else({event},1,0),{days})>0'
+        counted = f'if_else({active},trade_when({event},{amount},-1),0)'
+        bounded = f'add(ts_backfill(if_else({event},{amount},NaN),{days}),0,filter=true)'
+        return counted, bounded
+
+    trade = rf'trade_when\({event},(\w+),-1\)'
+    if direct := re.fullmatch(trade, value):
+        return [rest.replace(value, expr, 1) for expr in alternatives(direct[1])]
+    assigned = re.search(rf'\b(\w+)={trade};', rest)
+    if not assigned:
+        return None
+    held, amount = assigned.groups()
+    versions = [rest.replace(assigned[0], f'{held}={expr};', 1) for expr in alternatives(amount)]
+    if value == held:
+        return versions
+    if not value.startswith(f'trade_when(or({event},'):
+        return None
+    args, _ = call_arguments(tokens(value), 0)
+    adjust, end = call_arguments(tokens(args[1]), 0)
+    if (len(adjust) != 3 or end != len(args[1]) or adjust[0] != event
+            or adjust[1] not in (held, amount) or adjust[2] not in ('0', f'0.5*{held}')):
+        return None
+    fraction = '0' if adjust[2] == '0' else '0.5'
+    scale = f'trade_when({args[0]},if_else({event},1,{fraction}),-1)'
+    return [v.replace(value, f'multiply({held},{scale},filter=true)', 1) for v in versions]
+
+
+def hold_period_controls(proposals):
+    """Separate a zero moving average from an entire lookback with no new event."""
+    from brain_formula_preflight import tokens, operator_count, LIMIT
+
+    def preview(code):
+        count = operator_count(code)
+        return dict(proposedFormula=code, operatorsAfter=count, withinLimit=count <= LIMIT)
+
+    controls = []
+    for row in proposals:
+        source = row.get('formula') or ''
+        if 'trade_when' not in source:
+            continue
+        code = ''.join(t[0] for t in tokens(source))
+        for match in re.finditer(r'\b(\w+)=(?:ts_decay_linear|ts_mean)\((\w+),(\d+)\);', code):
+            target, signal, days = match.groups()
+            test = f'or({signal}!=0,{target}==0)'
+            rest = code[match.end():]
+            if rest.count(test) != 1:
+                continue
+            alias = re.match(r'(\w+)=' + re.escape(test) + ';', rest)
+            if alias:
+                event = alias[1]
+                if f'trade_when({event},' not in rest:
+                    continue
+                rest = rest.replace(test, f'{signal}!=0')
+            else:
+                event = 'held_event'
+                if f'trade_when({test},' not in rest or re.search(r'\bheld_event\b', code):
+                    continue
+                rest = f'{event}={signal}!=0;' + rest.replace(test, event)
+            items = tokens(rest)
+            for i,t in enumerate(items):
+                if t[0] != 'if_else':
+                    continue
+                args, _ = call_arguments(items, i)
+                if len(args) != 3 or args[2].lower() != 'nan' or not args[0].startswith('ts_count_nans('):
+                    continue
+                value = args[1]
+                if value.startswith('trade_when('):
+                    trade, stop = call_arguments(tokens(value), 0)
+                    if stop != len(value) or len(trade) != 3 or trade[2] != '-1':
+                        continue
+                    if trade[0] != event and not (trade[0].startswith(f'or({event},') and
+                                                  trade[1].startswith(f'if_else({event},')):
+                        continue
+                elif not re.fullmatch(r'\w+', value) or not re.search(
+                        rf'\b{value}=trade_when\({event},\w+,-1\);', rest[:t.start()]):
+                    continue
+                # A last-event-only rule can use the moving average solely as a reset test.
+                used = re.search(r'\b' + re.escape(target) + r'\b', rest)
+                head = code[:match.end() if used else match.start()]
+                windows = _hold_windows(rest, event, days, value)
+                if not windows:
+                    continue
+                counted, bounded = windows
+                entry = dict(id=row['id'], signal=signal, days=int(days), zeroTest=test,
+                             eventOnly=preview(head+rest), eventWindow=preview(head+counted))
+                if not entry['eventWindow']['withinLimit']:
+                    entry['boundedHold'] = preview(head+bounded)
+                controls.append(entry)
+                break
+    return controls
+
+
+def event_rank_hints(proposals):
+    """Keep the rank population fixed and preview zero on days without an event."""
+    from brain_formula_preflight import tokens, operator_count, LIMIT
+
+    def threshold(test, name):
+        if test.startswith('and('):
+            args, end = call_arguments(tokens(test), 0)
+            return end == len(test) and any(threshold(arg, name) for arg in args)
+        return bool(re.fullmatch(re.escape(name) + r'(?:<|>=)0?\.5', test))
+
+    hints = []
+    for row in proposals:
+        code = row.get('formula') or ''
+        items = tokens(code)
+        names = [t[0] for t in items]
+        for i, token in enumerate(items):
+            if (i < 2 or names[i-1:i+4] != ['=', 'rank', '(', 'if_else', '(']
+                    or items[i-2].lastgroup != 'name'):
+                continue
+            rank, end = call_arguments(items, i)
+            gate, gate_end = call_arguments(items, i+2)
+            if (len(rank) != 1 or len(gate) != 3 or gate[2].lower() != 'nan'
+                    or code[gate_end:end].strip() != ')' or not code[end:].lstrip().startswith(';')):
+                continue
+            match = re.fullmatch(r'([A-Za-z_]\w*)!=0', gate[0])
+            name = names[i-2]
+            raw = name + 'r'
+            if not match or names.count(name) != 2 or raw in names:
+                continue
+            event = match[1]
+            for j in range(i+3, len(items)):
+                if names[j] != 'if_else' or items[j].start() <= end:
+                    continue
+                args, _ = call_arguments(items, j)
+                if len(args) != 3 or args[1:] != [event, '0'] or not threshold(args[0], name):
+                    continue
+                start = items[i-2].start()
+                after = f'{raw}={code[token.start():end]}; {name}=if_else({event}==0,0,{raw})'
+                candidate = code[:start] + after + code[end:]
+                count = operator_count(candidate)
+                hints.append(dict(id=row['id'], signal=event, rank=name, before=code[start:end],
+                                  after=after, operatorsAfter=count, withinLimit=count <= LIMIT,
+                                  proposedFormula=candidate))
+                break
+    return hints
+
+
+def masked_event_hints(proposals):
+    """Preview a zero outside the event before testing a masked signal's sign."""
+    from brain_formula_preflight import tokens, operator_count, LIMIT
+
+    hints = []
+    for row in proposals:
+        code = row.get('formula') or ''
+        items = tokens(code)
+        masked = {}
+        for i,t in enumerate(items[:-1]):
+            if t[0]!='if_else' or items[i+1][0]!='(':
+                continue
+            args,end = call_arguments(items,i)
+            if len(args)!=3:
+                continue
+            test,yes,no = args
+            if (i>=2 and items[i-1][0]=='=' and re.fullmatch(r'\w+', test)
+                    and no.lower()=='nan' and code[end:].lstrip().startswith(';')):
+                masked[items[i-2][0]] = test
+            if no!='0':
+                continue
+            m = re.fullmatch(r'and\((\w+),((\w+)\*[\w()+*/.-]+)(>=|<=)0\)',test)
+            if not m or masked.get(m[3])!=m[1]:
+                continue
+            opposite = '<' if m[4]=='>=' else '>'
+            replacement = f'if_else({m[1]},if_else({m[2]}{opposite}0,0,{yes}),0)'
+            candidate = code[:t.start()]+replacement+code[end:]
+            count = operator_count(candidate)
+            hints.append(dict(id=row['id'],signal=m[3],gate=m[1],before=code[t.start():end],
+                              after=replacement,operatorsAfter=count,withinLimit=count<=LIMIT,
+                              proposedFormula=candidate))
+    return hints
+
+
 def sub_universe(metrics):
     check = next((c for c in metrics.get('checks', []) if c.get('name') == 'LOW_SUB_UNIVERSE_SHARPE'), None)
     if check and check.get('value') is not None and check.get('limit') is not None:
@@ -365,6 +698,15 @@ def window_changes(base, changed):
     return result
 
 
+def matched_receipt(job):
+    if job.get('state') == 'complete':
+        return job.get('detail') or {}
+    if job.get('admission') and job.get('state') in ('duplicate', 'platform_reused'):
+        from brain_idea_observation import measured
+        return measured(job) or {}
+    return {}
+
+
 def hypothesis_groups(jobs, selected):
     """Show each recorded prediction alongside the versions that tested it in this family."""
     groups = {}
@@ -382,9 +724,10 @@ def hypothesis_groups(jobs, selected):
         decision = job.get('admission') or {}
         if decision:
             item['admission'] = {k: decision[k] for k in ('status', 'reason') if decision.get(k)}
-        if job.get('state') == 'complete' and job.get('detail'):
-            detail = job['detail']
+        if detail := matched_receipt(job):
             stats = detail['is']
+            if job['state'] != 'complete':
+                item['source'] = 'archived'
             item.update(alpha=detail['id'], neutralization=detail.get('settings', {}).get('neutralization'),
                         sharpe=stats.get('sharpe'), returns=stats.get('returns'), **sub_universe(stats))
         groups[key]['versions'].append(item)
@@ -398,8 +741,8 @@ def brief(entry):
     predictions = list(dict.fromkeys(j['prediction'] for j in rows if j.get('prediction')))
 
     def measured(job):
-        if job.get('state') == 'complete':
-            return job.get('detail') or {}
+        if detail := matched_receipt(job):
+            return detail
         history = job.get('returnedDetail') or {}
         if job.get('state') == 'duplicate' and history.get('id') == job.get('duplicateOf'):
             return history
@@ -424,7 +767,7 @@ def brief(entry):
             sub = sub_universe(metrics)
             if sub:
                 item['subMargin'] = sub['subMargin']
-            if job['state'] == 'duplicate':
+            if job['state'] in ('duplicate', 'platform_reused'):
                 item['source'] = 'archived'
             else:
                 source = job.get('enhancementTodoSource') or job.get('referenceState')
@@ -489,6 +832,12 @@ def main():
             jobs = json.loads(state.read_text(encoding='utf-8-sig'))
             feedback = {'family': args.family, 'priorGuardWarnings': recurring_guards(jobs, proposals),
                         'signComparisonHints': sign_comparisons(proposals),
+                        'linkedSignControls': linked_sign_controls(proposals),
+                        'maskedEventHints': masked_event_hints(proposals),
+                        'eventRankHints': event_rank_hints(proposals),
+                        'holdPeriodControls': hold_period_controls(proposals),
+                        'rawBucketPreviews': raw_bucket_previews(jobs, proposals),
+                        'oppositeGroupHints': opposite_group_hints(proposals),
                         'historyConcentrations': history_concentrations(jobs, proposals)}
         else:
             feedback = read_feedback(state, args.family)

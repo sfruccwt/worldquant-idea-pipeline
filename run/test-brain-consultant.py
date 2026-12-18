@@ -47,6 +47,23 @@ class Consultant(TestCase):
                 self.assertFalse(v4.checks_pass(checks(**{name: result})))
         self.assertEqual(v4.decision(checks(PROD_CORRELATION='FAIL', SELF_CORRELATION='ERROR')), 'rejected')
 
+    def test_consultant_warning_evidence_does_not_override_required_checks(self):
+        known = dict.fromkeys(('HT_TURNOVER', 'HT_HIGH_TURNOVER_RETURNS_RATIO', 'POOL_ORTHOGONAL',
+                               'MATCHES_THEMES', 'OSMOSIS_ALLOCATION', 'CLUSTER_TEST'), 'WARNING')
+        self.assertTrue(v4.checks_pass(checks(**known)))
+        for name in ('HT_LIQUID_TOP200_SHARPE', 'HT_AFTER_COST_SHARPE', 'HT_INVESTABLE_MAX_TRADE_SHARPE',
+                     'HT_INVESTABLE_MAX_POSITION_SHARPE', 'HT_INVESTABLE_MAX_TRADE_TURNOVER',
+                     'HT_ORTHOGONAL_RAM_NEUTRALIZATION', 'UNITS'):
+            with self.subTest(name=name):
+                rows = checks(**known, **{name:'WARNING'})
+                self.assertEqual(v4.decision(rows), 'pending')
+                self.assertFalse(v4.checks_pass(rows))
+                failed = checks(**known, PROD_CORRELATION='FAIL', **{name:'WARNING'})
+                self.assertEqual(v4.decision(failed), 'rejected')
+        for name in known:
+            self.assertEqual(v4.decision(checks(**{name:'ERROR'})), 'pending')
+            self.assertEqual(v4.decision(checks(**{name:'FAIL'})), 'rejected')
+
     def test_no_quota_consumed_for_admission(self):
         rows = checks(REGULAR_SUBMISSION='FAIL')
         self.assertEqual(v4.decision(rows), 'passed')
@@ -81,6 +98,16 @@ class Consultant(TestCase):
         s = pd.Series([1, -0.9, 0.7]*200)
         self.assertEqual(v4.portfolio_change(s[:150], [s]), {})
         self.assertAlmostEqual(v4.portfolio_change(s, [s])['deltaSharpe'], 0)
+
+    def test_unseen_pyramids_in_pending_and_rejected_results(self):
+        for verdict in ('PENDING', 'FAIL'):
+            rows = checks(PROD_CORRELATION=verdict) + [tower(2)]
+            info = v4.profile({}, rows, {})
+            self.assertEqual(info['advances'], ['A', 'B'])
+            self.assertEqual(info['fills'], [])
+            partial = v4.profile({}, rows, {'A': 2})
+            self.assertEqual(partial['fills'], ['A'])
+            self.assertEqual(partial['advances'], ['A', 'B'])
 
     def test_real_admission_path(self):
         rules = reserve.policy()
