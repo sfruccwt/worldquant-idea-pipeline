@@ -105,6 +105,35 @@ class Observation(TestCase):
         self.assertEqual(history['elapsedSeconds']['total'],2)
         self.assertEqual(history['responses'][PC],{'PASS':1})
 
+    def test_where_versions_are_waiting_and_when_both_correlations_arrive(self):
+        jobs = [sample(k, k, result='pending') for k in ('local','queue','waiting','unknown','done')]
+        local, queued, asked, unknown, done = jobs
+        local['admission'] = dict(status='pending', reason='等待成品日盈亏')
+        queued['admission'] = dict(status='pending', coexistenceChecked=True)
+        asked['admission'] = dict(status='deferred', coexistenceChecked=True)
+        asked['checkHistory'] = [
+            dict(at=DONE, status=200, verdicts={}),
+            dict(at=DONE, status=429, verdicts={}),
+            dict(at=DONE, status=200, verdicts={SC:'PASS'}),
+            dict(at=DONE, status=200, verdicts={PC:'PASS',SC:'ERROR'})]
+        unknown['checkHistory'] = [
+            dict(at=DONE, status=200, verdicts={PC:'PENDING',SC:'PASS'}),
+            dict(at='2026-12-18T02:03:00+00:00', status=200, verdicts={PC:'PASS',SC:'PASS'})]
+        done['admission']['status'] = 'rejected'
+        done['checkHistory'] = [dict(at=END,status=200,verdicts={PC:'FAIL',SC:'PASS'})]
+        report = check_report(jobs, END)
+        self.assertEqual(report['withoutCorrelation200'], 1)
+        self.assertEqual(report['errorResponses'], 1)
+        self.assertEqual(report['status'], {'200':6,'429':1})
+        self.assertEqual({k:q['versions'] for k,q in report['waiting'].items()},
+                         dict(local=['local'], firstCheck=['queue'], correlations=['waiting'],
+                              afterCorrelations=['unknown']))
+        self.assertEqual(report['waiting']['firstCheck']['openSeconds']['max'], 160)
+        self.assertEqual(report['toBothCorrelations']['n'], 2)
+        self.assertEqual(report['toBothCorrelations']['min'], 100)
+        self.assertEqual(report['toFinalReceipt']['n'], 1)
+        self.assertEqual(report['toFinalReceipt']['min'], 160)
+
     def test_disjoint_rejections_and_overlapping_causes(self):
         soft=sample(result='rejected')
         soft['admission'].pop('fullCheck')

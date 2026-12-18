@@ -78,7 +78,18 @@ def check_observation(job, until):
     first = responses[0].get('at') if responses else None
     last = responses[-1].get('at') if responses else None
     ended = status in ('admitted', 'rejected') and bool(final)
+    judged = next((r for r in responses if r.get('status') == 200
+                   and all((r.get('verdicts') or {}).get(k) in ('PASS', 'FAIL') for k in (SC, PC))), None)
+    waiting = None
+    if status in ('pending', 'deferred'):
+        if not history:
+            waiting = 'firstCheck' if admission.get('coexistenceChecked') else 'local'
+        elif judged:
+            waiting = 'afterCorrelations'
+        else:
+            waiting = 'correlations'
     result = dict(version=job['id'], state=status, attempts=len(history),
+                  waiting=waiting,
                   httpSeconds=[r.get('elapsedSeconds') for r in responses],
                   httpStatus=[r.get('status') for r in responses],
                   transportErrors=[r.get('transportError','unknown') for r in missing],
@@ -89,6 +100,8 @@ def check_observation(job, until):
     if completed:
         if first:
             result['toFirstReceipt'] = seconds(completed, first)
+        if judged and judged.get('at'):
+            result['toBothCorrelations'] = seconds(completed, judged['at'])
         if ended and last:
             result['toFinalReceipt'] = seconds(completed, last)
         elif status in ('pending', 'deferred'):
@@ -109,8 +122,18 @@ def check_report(jobs, until):
                 blocked[job['id']] = names
     def summary(records):
         return {k: dict(Counter(v[k] for v in records)) for k in (SC, PC)}
+    waiting = defaultdict(list)
+    for row in rows:
+        if row['waiting']:
+            waiting[row['waiting']].append(row)
+    queues = {key: dict(versions=[r['version'] for r in group],
+                        openSeconds=distribution(r.get('openSeconds') for r in group))
+              for key, group in waiting.items()}
     return dict(requests=sum(r['attempts'] for r in rows), versions=sum(r['attempts']>0 for r in rows),
                 pendingOnlyWarnings=blocked,
+                waiting=queues,
+                withoutCorrelation200=sum(code == 200 and all(v[k] == 'MISSING' for k in (SC, PC))
+                                          for r in rows for code, v in zip(r['httpStatus'], r['verdicts'])),
                 received=len(attempts),transportErrors=dict(Counter(k for r in rows for k in r['transportErrors'])),
                 unavailableSeconds=distribution(s for r in rows for s in r['unavailableSeconds']),
                 responses=summary(attempts), lastByVersion=summary(latest),
@@ -118,6 +141,7 @@ def check_report(jobs, until):
                 status=dict(Counter(str(code) for item in rows for code in item['httpStatus'])),
                 elapsedSeconds=distribution(s for r in rows for s in r['httpSeconds']),
                 toFirstReceipt=distribution(r.get('toFirstReceipt') for r in rows),
+                toBothCorrelations=distribution(r.get('toBothCorrelations') for r in rows),
                 toFinalReceipt=distribution(r.get('toFinalReceipt') for r in rows),
                 openSeconds=distribution(r.get('openSeconds') for r in rows), rows=rows)
 
