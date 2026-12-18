@@ -52,6 +52,50 @@ def tokens(code):
     return list(TOKEN.finditer(code))
 
 
+@lru_cache(maxsize=8192)
+def input_names(code):
+    """Direct inputs, excluding functions, strings, local names and named arguments."""
+    parts = tokens(code)
+    assigned = {t[0] for i, t in enumerate(parts[:-1]) if parts[i+1][0] == '='}
+    return frozenset(t[0] for i, t in enumerate(parts) if t.lastgroup == 'name'
+                     and t[0] not in assigned and t[0] not in LITERALS
+                     and (i+1 == len(parts) or parts[i+1][0] != '('))
+
+
+def field_batch(ready, jobs, active, measured):
+    """Use one simulation for each shared unconfirmed input while independent requests proceed."""
+    verified = set(measured)
+    running, errors = set(), {}
+    for row in jobs:
+        req = row.get('request') or {}
+        universe = req.get('settings', {}).get('universe')
+        if row['state'] == 'failed':
+            message = row.get('disposition') or ''
+            match = re.search(r'Attempted to use unknown variable "([A-Za-z_]\w*)"', message)
+            if match:
+                errors[universe, match[1]] = (row['id'], message)
+        elif row['state'] == 'complete' or row['state'] in active:
+            target = verified if row['state'] == 'complete' else running
+            target.update((universe, name) for name in input_names(req.get('regular', '')))
+    batch, rejected = [], []
+    for job in ready:
+        req = job['request']
+        universe = req['settings']['universe']
+        inputs = {(universe, name) for name in input_names(req['regular'])}
+        conflict = next((errors[k] for k in sorted(inputs) if k in errors), None)
+        if conflict:
+            source, message = conflict
+            job.update(state='invalid_formula', disposition=message, fieldErrorSource=source,
+                       formulaPreflight=dict(errors=[issue(req['regular'], 'unknown_field', message)]))
+            rejected.append(job)
+            continue
+        unseen = inputs - verified
+        if not unseen.intersection(running):
+            batch.append(job)
+            running.update(unseen)
+    return batch, rejected
+
+
 def signed_literal(items, i):
     return (items[i][0] in {"+", "-"} and (i == 0 or items[i-1][0] in PREFIX)
             and i + 1 < len(items) and items[i+1].lastgroup == "number")

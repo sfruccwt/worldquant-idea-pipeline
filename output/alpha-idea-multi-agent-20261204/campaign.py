@@ -22,7 +22,7 @@ import brain_parallel_reserve as reserve
 from brain_idea_feedback import enhancement_todos, feedback_entry
 from brain_idea_opening import (DEFAULT_STATE, active_assignment, admission_pending, campaign_results,
                                 locked_state, measured_result, validate_proposal, workdir_key)
-from brain_formula_preflight import describe, inspect_request
+from brain_formula_preflight import describe, field_batch, input_names, inspect_request
 from brain_simulation_usage import result_counts, sample_activity, record_usage
 
 spec = importlib.util.spec_from_file_location('idea', RUN / 'brain-parallel-idea.py')
@@ -451,7 +451,7 @@ def dispatch_queue(jobs, scoped, active_idea, now):
             and now >= job.get('dispatchDue', 0)]
 
 
-def fill_slots(jobs, scoped, active_idea, slots, drain_at):
+def fill_slots(jobs, scoped, active_idea, slots, drain_at, measured=None):
     allocation = load('slot-allocation.json', {'slots': 0})
     live = sum(job['state'] in ACTIVE for job in jobs)
     free = min(slots, allocation['slots'], 8) - live
@@ -473,6 +473,10 @@ def fill_slots(jobs, scoped, active_idea, slots, drain_at):
     ready = dispatch_queue(jobs, scoped, active_idea, time.time())
     priority = set(allocation.get('priority', []))
     ready.sort(key=lambda job: job['id'] not in priority)
+    if ready and measured is not None:
+        ready, rejected = field_batch(ready, jobs, ACTIVE, measured)
+        if rejected:
+            dispatch.save(jobs)
     for job in ready[:free]:
         if time.time() >= drain_at or dispatch.stopped():
             break
@@ -556,6 +560,8 @@ def run(batch=None):
     if scoped is not None and any(job['id'] not in scoped and job['state'] in ACTIVE for job in jobs):
         raise RuntimeError('Resolve existing simulations outside the selected batch before restarting')
     account_details = simulation_history(account)
+    measured = {(r['settings']['universe'], name) for r in account_details.values()
+                for name in input_names(r['regular']['code'])}
     history = {research.actual_key(row): row['id'] for row in account_details.values()}
     waiting_parents = load('checkpoint.json', {}).get('waitingParents', [])
     next_check = resume_check_time(jobs)
@@ -648,7 +654,7 @@ def run(batch=None):
             # start the next simulations before the slow local review of a finished Alpha.
             if refill and not filled and view['target'] is None and time.time() < next_check:
                 filled = True
-                login_check_at = fill_slots(jobs, scoped, active_idea, slots, drain_at)
+                login_check_at = fill_slots(jobs, scoped, active_idea, slots, drain_at, measured)
                 if login_check_at is not None:
                     break
             if evaluate_admission(job, get, allow_platform_check=checking and time.time() >= next_check, jobs=jobs):
@@ -699,7 +705,7 @@ def run(batch=None):
         if draining:
             handoff_current_round(view)
         if not filled and can_open and not enough and not draining and not dispatch.stopped():
-            login_check_at = fill_slots(jobs, scoped, active_idea, slots, drain_at)
+            login_check_at = fill_slots(jobs, scoped, active_idea, slots, drain_at, measured)
         time.sleep(3)
 
 

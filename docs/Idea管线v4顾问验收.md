@@ -32,6 +32,10 @@ python -B -X utf8 run/brain_idea_opening.py --workdir $workdir review --reason $
 python -B -X utf8 run/brain_idea_opening.py --workdir $workdir close --reason $conclusion
 ```
 
+## 未验证字段
+
+按同一顾问窗口和股票池的成功回执识别已测字段。共用未验证字段的公式先派一条，其他独立公式仍可补位。首条成功后放开同字段提案。平台明确报未知变量时，本轮后续同股票池的相关提案在本地拦截，记录 `fieldErrorSource` 和平台原文。无明细的 FAIL 不作为禁用字段的依据。
+
 ## 从回执到验收
 
 - 当前美股股票、D1、REGULAR、FULL 的顾问模拟窗口为 2014–2023。只复用公式和设置均匹配的十年回执。遇平台滚动窗口，先核对回执并同步 brain_consultant.WINDOW。旧评级仅供追溯。

@@ -355,7 +355,9 @@ class OpeningTests(unittest.TestCase):
                           'settings': campaign.research.BASE_SETTINGS | campaign.research.FULL_WINDOW}
                 opening.write(archive / 'account-latest.json', [detail])
                 opening.write(path / 'slot-allocation.json', {'slots': 3})
-                jobs = [{'id': k, 'family': 'topic', 'state': 'planned'} for k in 'abc']
+                jobs = [{'id': k, 'family': 'topic', 'state': 'planned',
+                         'request': {'regular': f'rank({field})', 'settings': campaign.research.BASE_SETTINGS}}
+                        for k, field in zip('abc', ['close', 'open', 'volume'])]
                 if source == 'check':
                     jobs.append({'id': 'done', 'family': 'topic', 'state': 'complete',
                                  'detail': {**detail, 'type': 'REGULAR', 'id': 'candidate'}})

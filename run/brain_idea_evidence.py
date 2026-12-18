@@ -842,11 +842,8 @@ def prior_book(target, controls):
 
 
 def includes_fields(code, prefixes):
-    from brain_formula_preflight import tokens
-    parts = tokens(code)
-    assigned = {t[0] for i, t in enumerate(parts[:-1]) if parts[i+1][0] == '='}
-    names = {t[0] for i, t in enumerate(parts) if t.lastgroup == 'name'
-             and t[0] not in assigned and (i+1 == len(parts) or parts[i+1][0] != '(')}
+    from brain_formula_preflight import input_names
+    names = input_names(code)
     return all(any(n.startswith(prefix) for n in names) for prefix in prefixes)
 
 

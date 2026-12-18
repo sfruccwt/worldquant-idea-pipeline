@@ -598,6 +598,26 @@ class AutomaticAdmissionTests(unittest.TestCase):
             campaign.fill_slots(jobs, None, 'test', 8, float('inf'))
             self.assertEqual(sent, ['last', 'first'])
 
+    def test_unverified_input_gets_one_live_probe_then_follows_compiler(self):
+        def draft(name, code):
+            return dict(id=name, state='planned', request=request(code))
+
+        known = {('TOP3000','close')}
+        a = draft('a', 'x=rank(new_field); x+close')
+        b = draft('b', 'rank(new_field)')
+        c = draft('c', 'rank(close)')
+        d = draft('d', 'rank(other_field)')
+        ready = [a,b,c,d]
+        self.assertEqual(campaign.field_batch(ready, ready, campaign.ACTIVE, known), ([a,c,d], []))
+        a.update(state='running')
+        self.assertEqual(campaign.field_batch(ready[1:], ready, campaign.ACTIVE, known), ([c,d], []))
+        a.update(state='complete')
+        self.assertEqual(campaign.field_batch(ready[1:], ready, campaign.ACTIVE, known), ([b,c,d], []))
+        a.update(state='failed', disposition='Attempted to use unknown variable "new_field".')
+        self.assertEqual(campaign.field_batch(ready[1:], ready, campaign.ACTIVE, known), ([c,d],[b]))
+        self.assertEqual(b['fieldErrorSource'], 'a')
+        self.assertTrue(campaign.local_formula_error(b))
+
     def test_validation_dispatch_caps_include_inflight_and_failed_simulations(self):
         allocation = dict(slots=9, validationOnly=True)
         opening = dict(id=5, family='test')
@@ -643,7 +663,8 @@ class AutomaticAdmissionTests(unittest.TestCase):
                     job['state'] = 'running'
 
                 with (patch.object(campaign, 'HERE', root), patch.object(campaign, 'TARGET', target),
-                      patch.object(campaign, 'simulation_history', return_value={}),
+                      patch.object(campaign, 'simulation_history', return_value={
+                          'prior': dict(self.measured('prior')['detail'], regular={'code': 'rank(open-close)'})}),
                       patch.object(campaign, 'sample_activity', return_value={'accountActivity': {'httpStatus': 200}}),
                       patch.object(campaign, 'register', return_value=[]),
                       patch.object(campaign.reserve, 'reference', return_value=([{'id': 'old', 'author': 'owner'}], [])),
