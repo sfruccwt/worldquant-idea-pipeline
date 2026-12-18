@@ -351,6 +351,59 @@ def call_arguments(items, start):
     return [],None
 
 
+def linked_sign_controls(proposals):
+    """Find paired filters where changing the selected sign also flips another sign against the signal."""
+    from brain_formula_preflight import tokens
+
+    def factors(text):
+        if text.startswith('and('):
+            args,end = call_arguments(tokens(text),0)
+            if end == len(text):
+                for part in args:
+                    yield from factors(part)
+        else:
+            match = re.fullmatch(r'([a-zA-Z_]\w*)\*([a-zA-Z_]\w*)([<>])0',text)
+            if match and match[1] != match[2]:
+                yield text, {match[1],match[2]}, match[3]
+
+    drafts = {}
+    for row in proposals:
+        settings = json.dumps(row.get('settings'),sort_keys=True)
+        code = ''.join(t[0] for t in tokens(row.get('formula') or ''))
+        drafts.setdefault((settings,code),row['id'])
+    hints = []
+    for (settings,code),version in drafts.items():
+        items = tokens(code)
+        for i,token in enumerate(items):
+            if token[0] != 'if_else':
+                continue
+            args,end = call_arguments(items,i)
+            if len(args) != 3 or args[2] != '0':
+                continue
+            condition,signal,_ = args
+            tests = list(factors(condition))
+            for source,names,sign in tests:
+                if signal not in names or sign != '>':
+                    continue
+                other, = names - {signal}
+                revised,n = re.subn(r'(?<=[(,])'+re.escape(source)+r'(?=[,)])',source[:-2]+'<0',condition)
+                if n != 1:
+                    continue
+                alternative = code[:token.start()]+f'if_else({revised},{signal},0)'+code[end:]
+                partner = drafts.get((settings,alternative))
+                if not partner:
+                    continue
+                for held,terms,direction in tests:
+                    if other not in terms or signal in terms:
+                        continue
+                    third, = terms - {other}
+                    reverse = '<' if direction == '>' else '>'
+                    hints.append(dict(positive=version,negative=partner,changed=source,fixed=held,
+                                      impliedPositive=f'{signal}*{third}{direction}0',
+                                      impliedNegative=f'{signal}*{third}{reverse}0'))
+    return hints
+
+
 def opposite_group_hints(proposals):
     """Preview binary peer weights when both branches mask out the receiving stock."""
     from brain_formula_preflight import LIMIT, NUMBER, operator_count, tokens
@@ -586,6 +639,7 @@ def main():
             jobs = json.loads(state.read_text(encoding='utf-8-sig'))
             feedback = {'family': args.family, 'priorGuardWarnings': recurring_guards(jobs, proposals),
                         'signComparisonHints': sign_comparisons(proposals),
+                        'linkedSignControls': linked_sign_controls(proposals),
                         'maskedEventHints': masked_event_hints(proposals),
                         'oppositeGroupHints': opposite_group_hints(proposals),
                         'historyConcentrations': history_concentrations(jobs, proposals)}

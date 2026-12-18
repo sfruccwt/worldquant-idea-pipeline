@@ -17,7 +17,7 @@ from brain_idea_evidence import (compare_basket, compare_jobs, daily_bp, mean_sp
                                  personal_pool, portfolio_increment, fitness_room, admission_stress)
 from brain_idea_feedback import (brief, feedback_entry, missing_guard_hint, read_feedback,
                                  history_concentrations, recurring_guards, sign_comparisons, masked_event_hints,
-                                 opposite_group_hints)
+                                 linked_sign_controls, opposite_group_hints)
 from brain_simulation_usage import in_flight_time
 
 
@@ -57,6 +57,28 @@ class FitnessTests(unittest.TestCase):
 
 
 class MaskedEventTests(unittest.TestCase):
+    def test_fixed_product_can_reverse_the_other_comparison(self):
+        code = 'a=returns; v=if_else(and(e*x>0,and(a*x<0,abs(a)<abs(x))),e,0); ts_mean(v,7)'
+        positive = dict(id='pos',formula=code,settings={'decay':0})
+        negative = dict(positive,id='neg',formula=code.replace('e*x>0','e * x < 0'))
+        self.assertEqual(linked_sign_controls([negative,positive]),[
+            dict(positive='pos',negative='neg',changed='e*x>0',fixed='a*x<0',
+                 impliedPositive='e*a<0',impliedNegative='e*a>0')])
+        self.assertFalse(linked_sign_controls([positive,dict(negative,settings={'decay':1})]))
+        self.assertFalse(linked_sign_controls([positive,dict(negative,formula=negative['formula']+'+1')]))
+        self.assertFalse(linked_sign_controls([positive]))
+        self.assertEqual(positive['formula'],code)
+
+    def test_sign_implication_requires_both_strict_tests_in_the_same_branch(self):
+        def hints(held):
+            return linked_sign_controls([dict(id=s,formula=f'if_else(and(x*e{s}0,{held}),e,0)')
+                                         for s in ('>','<')])
+        row, = hints('x*a>0')
+        self.assertEqual((row['impliedPositive'],row['impliedNegative']),('e*a>0','e*a<0'))
+        for held in ('or(x*a>0,r>0)', 'x*a>=0', 'x*a>0.2','e*a>0','b*a>0','x*x>0',
+                     'if_else(x*a>0,p,q)', 'x*(a+y)>0','x*a>0==flag'):
+            self.assertEqual(hints(held),[],held)
+
     def test_opposite_peer_filter_keeps_recipient_in_the_input_series(self):
         code = ('c=group_rank(cap,industry); x=returns; '
                 'm=if_else(c < 0.5,group_mean(if_else(c>=0.5,x,NaN),1,industry),'
