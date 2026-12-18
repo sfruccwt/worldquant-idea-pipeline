@@ -288,8 +288,8 @@ class MaskedEventTests(unittest.TestCase):
                 'p=if_else(ts_count_nans(x,10)==0,h,NaN);group_mean(p,1,industry)')
         [hint] = hold_period_controls([dict(id='v',formula=code)])
         self.assertEqual(hint['eventWindow']['proposedFormula'],
-                         'on=flow!=0;h=trade_when(on,flow,-1);p=if_else(ts_count_nans(x,10)==0,'
-                         'if_else(ts_sum(if_else(on,1,0),5)>0,h,0),NaN);group_mean(p,1,industry)')
+                         'on=flow!=0;h=if_else(ts_sum(if_else(on,1,0),5)>0,trade_when(on,flow,-1),0);'
+                         'p=if_else(ts_count_nans(x,10)==0,h,NaN);group_mean(p,1,industry)')
         self.assertNotIn('ts_mean', hint['eventOnly']['proposedFormula'])
 
     def test_nested_reduction_is_held_fixed_and_operator_headroom_is_reported(self):
@@ -299,10 +299,25 @@ class MaskedEventTests(unittest.TestCase):
                 f'if_else(ts_count_nans(g,33)==0,{nested},NaN)')
         code += '+close' * (64 - operator_count(code))
         [hint] = hold_period_controls([dict(id='v',formula=code)])
-        self.assertIn(nested, hint['eventWindow']['proposedFormula'])
+        self.assertIn(nested, hint['eventOnly']['proposedFormula'])
         self.assertTrue(hint['eventOnly']['withinLimit'])
         self.assertFalse(hint['eventWindow']['withinLimit'])
         self.assertEqual(hint['eventWindow']['operatorsAfter'], 66)
+        self.assertEqual(hint['boundedHold']['operatorsAfter'],64)
+        self.assertIn('h=add(ts_backfill(if_else(on,a,NaN),7),0,filter=true);',
+                      hint['boundedHold']['proposedFormula'])
+        for name in ('eventWindow','boundedHold'):
+            self.assertIn('multiply(h,trade_when(or(on,h*t<0),if_else(on,1,0.5),-1),filter=true)',
+                          hint[name]['proposedFormula'])
+
+    def test_expiry_preserves_zero_release_and_skips_nonproportional_moves(self):
+        source = ('a=ts_decay_linear(v,7);on=or(v!=0,a==0);h=trade_when(on,a,-1);'
+                  'if_else(ts_count_nans(g,33)==0,trade_when(or(on,days_from_last_change(h)==1),'
+                  'if_else(on,a,0),-1),NaN)')
+        [hint] = hold_period_controls([dict(id='v',formula=source)])
+        self.assertIn('if_else(on,1,0)',hint['eventWindow']['proposedFormula'])
+        self.assertNotIn('boundedHold',hint)
+        self.assertFalse(hold_period_controls([dict(id='v',formula=source.replace(',a,0)',',a,v)'))]))
 
 
 class PortfolioIncrementTests(unittest.TestCase):

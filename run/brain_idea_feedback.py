@@ -439,6 +439,38 @@ def opposite_group_hints(proposals):
     return hints
 
 
+def _hold_windows(rest, event, days, value):
+    """Apply the horizon to the amount before any later change-of-position trigger."""
+    from brain_formula_preflight import tokens
+
+    def alternatives(amount):
+        active = f'ts_sum(if_else({event},1,0),{days})>0'
+        counted = f'if_else({active},trade_when({event},{amount},-1),0)'
+        bounded = f'add(ts_backfill(if_else({event},{amount},NaN),{days}),0,filter=true)'
+        return counted, bounded
+
+    trade = rf'trade_when\({event},(\w+),-1\)'
+    if direct := re.fullmatch(trade, value):
+        return [rest.replace(value, expr, 1) for expr in alternatives(direct[1])]
+    assigned = re.search(rf'\b(\w+)={trade};', rest)
+    if not assigned:
+        return None
+    held, amount = assigned.groups()
+    versions = [rest.replace(assigned[0], f'{held}={expr};', 1) for expr in alternatives(amount)]
+    if value == held:
+        return versions
+    if not value.startswith(f'trade_when(or({event},'):
+        return None
+    args, _ = call_arguments(tokens(value), 0)
+    adjust, end = call_arguments(tokens(args[1]), 0)
+    if (len(adjust) != 3 or end != len(args[1]) or adjust[0] != event
+            or adjust[1] not in (held, amount) or adjust[2] not in ('0', f'0.5*{held}')):
+        return None
+    fraction = '0' if adjust[2] == '0' else '0.5'
+    scale = f'trade_when({args[0]},if_else({event},1,{fraction}),-1)'
+    return [v.replace(value, f'multiply({held},{scale},filter=true)', 1) for v in versions]
+
+
 def hold_period_controls(proposals):
     """Separate a zero moving average from an entire lookback with no new event."""
     from brain_formula_preflight import tokens, operator_count, LIMIT
@@ -470,15 +502,14 @@ def hold_period_controls(proposals):
                 if f'trade_when({test},' not in rest or re.search(r'\bheld_event\b', code):
                     continue
                 rest = f'{event}={signal}!=0;' + rest.replace(test, event)
-            # Apply the zero before any later group transform, inside the existing coverage guard.
             items = tokens(rest)
             for i,t in enumerate(items):
                 if t[0] != 'if_else':
                     continue
-                args,end = call_arguments(items, i)
+                args, _ = call_arguments(items, i)
                 if len(args) != 3 or args[2].lower() != 'nan' or not args[0].startswith('ts_count_nans('):
                     continue
-                guard, value, missing = args
+                value = args[1]
                 if value.startswith('trade_when('):
                     trade, stop = call_arguments(tokens(value), 0)
                     if stop != len(value) or len(trade) != 3 or trade[2] != '-1':
@@ -492,11 +523,15 @@ def hold_period_controls(proposals):
                 # A last-event-only rule can use the moving average solely as a reset test.
                 used = re.search(r'\b' + re.escape(target) + r'\b', rest)
                 head = code[:match.end() if used else match.start()]
-                active = f'ts_sum(if_else({event},1,0),{days})>0'
-                capped = f'if_else({guard},if_else({active},{value},0),{missing})'
-                controls.append(dict(id=row['id'], signal=signal, days=int(days), zeroTest=test,
-                                     eventOnly=preview(head+rest),
-                                     eventWindow=preview(head+rest[:t.start()]+capped+rest[end:])))
+                windows = _hold_windows(rest, event, days, value)
+                if not windows:
+                    continue
+                counted, bounded = windows
+                entry = dict(id=row['id'], signal=signal, days=int(days), zeroTest=test,
+                             eventOnly=preview(head+rest), eventWindow=preview(head+counted))
+                if not entry['eventWindow']['withinLimit']:
+                    entry['boundedHold'] = preview(head+bounded)
+                controls.append(entry)
                 break
     return controls
 
