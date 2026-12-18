@@ -139,6 +139,27 @@ def next_correlation_check(jobs, now):
     return min(ready, key=lambda row: row.get('checkDue', 0), default=None)
 
 
+def admission_turns(jobs, check_available):
+    """Revisit the oldest eligible check between local reviews and after the last one."""
+    start = time.time()
+    local = []
+    for job in jobs:
+        previous = job.get('admission') or {}
+        if previous.get('status') in ('pending', 'deferred') and previous.get('coexistenceChecked'):
+            continue
+        if job.get('checkDue', start) <= start and (previous.get('status') == 'deferred' or admission_pending(job)):
+            local.append(job)
+    local.sort(key=lambda job: job.get('checkDue', start))
+    for job in [*local, None]:
+        now = time.time()
+        if check_available(now):
+            turn = next_correlation_check(jobs, now)
+            if turn is not None:
+                yield turn
+        if job is not None:
+            yield job
+
+
 def evaluate_admission(job, get, *, allow_platform_check=True, jobs=()):
     """Classify consultant simulations and keep slow checks outside the opening queue."""
     previous = job.get('admission') or {}
@@ -474,6 +495,9 @@ def run(batch=None):
                     job['reconcileDue'] = time.time() + 90
                 if job['state'] in {'running', 'awaiting_detail'}:
                     dispatch.receive(job, jobs)
+        for job in admission_turns(jobs, lambda now: now >= next_check):
+            if login_check_at is not None or time.time() >= pause_at:
+                break
             if evaluate_admission(job, get, allow_platform_check=time.time() >= next_check, jobs=jobs):
                 if job['admission']['status'] == 'admitted':
                     print('ADMITTED', job['id'], job['alpha'], 'V4', flush=True)

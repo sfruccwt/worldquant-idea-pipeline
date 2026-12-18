@@ -495,6 +495,42 @@ class AutomaticAdmissionTests(unittest.TestCase):
             self.assertEqual(first['checkAttempts'],1)
             self.assertEqual(admit.call_count,3)
 
+    def test_wait_expires_while_loading_daily_pnl_and_oldest_check_gets_the_same_round(self):
+        first, second, before, after = [self.measured(k) for k in ('first', 'second', 'before', 'after')]
+        jobs = [second, first, before, after]
+        first.update(admission=dict(status='deferred', coexistenceChecked=True), checkDue=2.)
+        second.update(admission=dict(status='pending', coexistenceChecked=True), checkDue=5.)
+        until = 30.
+        visited = []
+        queued = dict(status='pending', coexistenceChecked=True)
+        with patch.object(campaign.time, 'time', return_value=22.) as clock:
+            def classify(job, get, here, *, current_idea, allow_platform_check):
+                nonlocal until
+                visited.append((job['id'],allow_platform_check))
+                clock.return_value += 11.
+                if allow_platform_check:
+                    until = clock.return_value + 30.
+                    return dict(queued,fullCheck=dict(status=429))
+                return dict(queued)
+
+            with patch.object(campaign.reserve, 'admit', side_effect=classify):
+                for job in campaign.admission_turns(jobs, lambda now: now >= until):
+                    campaign.evaluate_admission(job, None, allow_platform_check=clock.return_value >= until, jobs=jobs)
+        self.assertEqual(visited, [('before', False), ('first', True), ('after', False)])
+        self.assertNotIn('checkHistory', after)
+        self.assertNotIn('checkHistory', second)
+
+    def test_end_of_local_round_checks_due_time_again_and_honors_longer_wait(self):
+        waiting, fresh = [self.measured(k) for k in ('waiting', 'fresh')]
+        waiting.update(admission=dict(status='pending', coexistenceChecked=True), checkDue=31.)
+        with patch.object(campaign.time, 'time', return_value=29.) as clock:
+            turns = campaign.admission_turns([waiting, fresh], lambda now: now >= 30.)
+            self.assertIs(next(turns), fresh)
+            clock.return_value = 32.
+            self.assertEqual(list(turns), [waiting])
+            self.assertEqual(list(campaign.admission_turns([waiting], lambda now: now >= 1200.)), [])
+            self.assertEqual(list(campaign.admission_turns([waiting], lambda now: True)), [waiting])
+
     def test_restart_honors_check_delay_across_versions(self):
         row = self.measured('slow')
         receipt = {'status': 429, 'headers': {'retry-after': '1200'}}
