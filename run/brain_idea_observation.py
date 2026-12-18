@@ -1,5 +1,6 @@
 """Read-only V4 simulation, admission and correlation-check observations."""
 import argparse
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 import json
@@ -136,6 +137,104 @@ def accepted_jobs(jobs):
             yield job
 
 
+def allocation_time(jobs, changes, until):
+    """Split occupied seconds at each actual capacity change, including running jobs."""
+    jobs = list(accepted_jobs(jobs))
+    stamp = datetime.fromisoformat
+    cutoff = stamp(until)
+    first = min(stamp(j['dispatch']['at']) for j in jobs)
+    plan = sorted((stamp(r['asOf']), r['slots']) for r in changes if stamp(r['asOf']) <= cutoff)
+    if not plan or plan[0][0] > first or any(n < 0 for _, n in plan):
+        raise ValueError('Need nonnegative allocations from the first acceptance')
+    if len({t for t,_ in plan}) != len(plan):
+        raise ValueError('Multiple allocations at one timestamp')
+    starts = [first] + [t for t, _ in plan if t > first]
+    capacities = [n for _, n in plan][-len(starts):]
+    cohorts = [[] for _ in starts]
+    index = {}
+    for job in jobs:
+        start = stamp(job['dispatch']['at'])
+        if start <= cutoff:
+            cohorts[bisect_right(starts, start)-1].append(job)
+            index[job['id']] = job
+    # Differences of cumulative occupancy preserve carry-over and leading idle time.
+    segments = []
+    prior = Counter()
+    capacity = busy = 0
+    for left, right, slots, cohort in zip(starts, starts[1:]+[cutoff], capacities, cohorts):
+        total = in_flight_time(jobs, len(jobs), right.isoformat())
+        cumulative = Counter(total['byConcurrencySeconds'])
+        times = cumulative - prior
+        prior = cumulative
+        elapsed = (right-left).total_seconds()
+        occupied = sum(n*t for n,t in times.items())
+        capacity += slots*elapsed
+        busy += occupied
+        cohort.sort(key=lambda j: stamp(j['dispatch']['at']))
+        admitted = [stamp(j['dispatch']['at']) for j in cohort]
+
+        def wait(job):
+            progress = job.get('progress') or {}
+            if job['state'] not in ('running','sending','uncertain','unresolved') and progress.get('at'):
+                if stamp(progress['at']) <= cutoff:
+                    return seconds(job['dispatch']['at'],progress['at'])
+        durations = distribution(wait(j) for j in cohort)
+        fill = None
+        if slots and len(admitted)>=slots:
+            finish = [stamp(j['progress']['at']) for j in cohort[:slots] if wait(j) is not None]
+            if admitted[slots-1] < min([right]+finish):
+                fill = (admitted[slots-1]-admitted[0]).total_seconds()
+        segments.append(dict(start=left.isoformat(),end=right.isoformat(),slots=slots,
+            seconds=elapsed,capacitySeconds=slots*elapsed,occupiedSeconds=occupied,
+            utilization=occupied/(slots*elapsed) if slots*elapsed else None,
+            accepted=len(cohort),byConcurrencySeconds=dict(sorted(times.items())),
+            waitForAcceptance=distribution(seconds(j['registeredAt'],j['dispatch']['at'])
+                                           for j in cohort if j.get('registeredAt')),
+            acceptedToProgress=durations,unfinished=len(cohort)-durations['n'],
+            firstAcceptance=admitted[0].isoformat() if admitted else None,
+            firstFillSeconds=fill,
+            gapSeconds=Counter()))
+    for gap in total['gaps']:
+        a,b = index[gap['after']],index[gap['before']]
+        left,right = stamp(a['progress']['at']),stamp(b['dispatch']['at'])
+        if not (a.get('family') and b.get('family')):
+            continue
+        kind = 'sameFamily' if a['family']==b['family'] else 'changeFamily'
+        for part in segments:
+            duration = (min(right,stamp(part['end'])) - max(left,stamp(part['start']))).total_seconds()
+            if duration > 0:
+                part['gapSeconds'][kind] += duration
+    total.update(segments=segments,capacitySeconds=capacity,occupiedSeconds=busy,
+                 utilization=busy/capacity if capacity else None)
+    del total['slots']
+    return total
+
+
+def dispatch_report(directory, until, segments):
+    """Count original POST receipts. A retry can overwrite the job's last response."""
+    stamp = datetime.fromisoformat
+    responses = []
+    for path in directory.glob('dispatch-*.json'):
+        r = read(path, {})
+        if r.get('path') == '/simulations' and not r.get('localPreflight') and stamp(r['at']) <= stamp(until):
+            responses.append(r)
+    responses.sort(key=lambda r: stamp(r['at']))
+    limits = []
+    starts = [stamp(s['start']) for s in segments]
+    for segment in segments:
+        segment['postStatus'] = Counter()
+    for i,r in enumerate(responses):
+        if segments:
+            k = bisect_right(starts,stamp(r['at']))-1
+            if k >= 0:
+                segments[k]['postStatus'][str(r.get('status'))] += 1
+        if r.get('status') == 429:
+            limits.append(dict(at=r['at'],retryAfter=(r.get('headers') or {}).get('retry-after'),
+                               toNextReceipt=seconds(r['at'],responses[i+1]['at'])
+                               if i+1<len(responses) else None))
+    return dict(httpStatuses=dict(Counter(str(r.get('status')) for r in responses)),throttled=limits)
+
+
 def products(jobs, baseline, current, submitted):
     """Keep historical admissions distinct from those still held or already submitted."""
     original = set(baseline['reserve']) | set(baseline['submitted'])
@@ -211,7 +310,8 @@ def snapshot(jobs, baseline, checkpoint, current, submitted, until, slots=None):
                   receiptsOnly=sorted({r['alpha'] for r in held}-set(checkpoint.get('admitted',{}))))
     if n and slots:
         try:
-            clock = in_flight_time(accepted, slots, until)
+            clock = (allocation_time(accepted, slots, until) if isinstance(slots, list)
+                     else in_flight_time(accepted, slots, until))
         except ValueError as error:
             report['timingUnavailable'] = str(error)
         else:
@@ -232,15 +332,20 @@ def observe(directory, bank, slots=None):
         raise ValueError('Need both the current Idea list and submitted snapshot')
     until = (checkpoint['at'] if checkpoint.get('phase') in ('completed','paused')
              else datetime.now(timezone.utc).isoformat())
-    return snapshot(jobs,baseline,checkpoint,{r['alpha'] for r in current},
-                    {r['id'] for r in submitted['body']['results']},until,slots)
+    summary = snapshot(jobs,baseline,checkpoint,{r['alpha'] for r in current},
+                       {r['id'] for r in submitted['body']['results']},until,slots)
+    summary['dispatches'] = dispatch_report(directory,until,summary.get('timing',{}).get('segments',[]))
+    return summary
 
 
 if __name__=='__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path, help='V4 production directory')
     parser.add_argument('--bank', type=Path, help='Unified reserve directory')
-    parser.add_argument('--slots', type=int, help='Use only for a fixed allocation')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--slots', type=int, help='Use only for a fixed allocation')
+    mode.add_argument('--allocations', type=Path, help='JSON list of asOf and slots at each change')
     args = parser.parse_args()
     bank = args.bank or args.directory.parent/'alpha-submit-ready-40-20261121'
-    print(json.dumps(observe(args.directory,bank,args.slots),ensure_ascii=False,indent=2))
+    allocation = read(args.allocations, None) if args.allocations else args.slots
+    print(json.dumps(observe(args.directory,bank,allocation),ensure_ascii=False,indent=2))

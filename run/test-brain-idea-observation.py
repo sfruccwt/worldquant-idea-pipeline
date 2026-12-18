@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase, main
 
 from brain_consultant import WINDOW, MANDATORY
-from brain_idea_observation import SC, PC, snapshot, check_report, observe, stages
+from brain_idea_observation import SC, PC, snapshot, check_report, observe, stages, dispatch_report
 from brain_reserve_categories import CURRENT_IDEA_FILE
 
 
@@ -125,6 +125,59 @@ class Observation(TestCase):
         self.assertEqual(checks['requests'],0)
         self.assertEqual(checks['openSeconds']['min'],160)
         self.assertNotIn('toFirstReceipt',checks['rows'][0])
+
+    def test_capacity_split_mid_flight_with_open_right_tail(self):
+        a,b,c=sample(),sample('b'),sample('c')
+        a['registeredAt']=START
+        change='2026-12-18T02:01:00Z'
+        b['dispatch']['at']=change
+        b['registeredAt']='2026-12-18T02:00:58Z'
+        c['dispatch']['at']='2026-12-18T02:01:10Z'
+        c['state']='running'
+        for k in ('admission','progress','detail','completedAt'):
+            c.pop(k)
+        slots=[dict(asOf=START,slots=1),dict(asOf=change,slots=3)]
+        t=report([c,b,a,a],slots=slots)['timing']
+        old,new=t['segments']
+        self.assertEqual(old['occupiedSeconds'],60)
+        self.assertEqual(old['acceptedToProgress']['total'],80)
+        self.assertEqual(new['byConcurrencySeconds'],{1:160,2:10,3:10})
+        self.assertEqual(new['waitForAcceptance']['total'],2)
+        self.assertEqual(new['accepted'],2)
+        self.assertEqual(new['unfinished'],1)
+        self.assertEqual(t['capacitySeconds'],600)
+        self.assertEqual(t['occupiedSeconds'],270)
+        self.assertAlmostEqual(t['utilization'],.45)
+        self.assertIsNone(new['firstFillSeconds'])
+
+    def test_empty_time_and_distinct_cohorts(self):
+        a,b,c=sample(),sample('b'),sample('c')
+        b['family']=c['family']='other'
+        b['dispatch']['at']='2026-12-18T02:02:00Z'
+        c['dispatch']['at']='2026-12-18T02:02:02Z'
+        b['progress']['at']=c['progress']['at']=END
+        slots=[dict(asOf=START,slots=1),dict(asOf='2026-12-18T02:01:50Z',slots=2)]
+        old,new=report([a,c,b],slots=slots)['timing']['segments']
+        self.assertEqual(old['gapSeconds'],{'changeFamily':30})
+        self.assertEqual(new['gapSeconds'],{'changeFamily':10})
+        self.assertEqual(new['firstFillSeconds'],2)
+        self.assertEqual(new['byConcurrencySeconds'],{0:10,1:2,2:118})
+        self.assertIn('timingUnavailable',report([a,c,b],slots=slots[1:]))
+
+    def test_overwritten_429_is_visible_only_in_post_receipts(self):
+        with TemporaryDirectory() as tmp:
+            folder=Path(tmp)
+            records=[dict(status=429,at=START,headers={'retry-after':'60'}),
+                     dict(status=201,at=DONE),dict(status=429,at=DONE,localPreflight=True),
+                     dict(status=429,at=DONE,path='/alphas/check'),
+                     dict(status=429,at=END)]
+            for i,r in enumerate(records):
+                (folder/f'dispatch-{i}.json').write_text(json.dumps({'path':'/simulations',**r}),encoding='utf-8')
+            parts=[dict(start=START),dict(start=DONE)]
+            post=dispatch_report(folder,DONE,parts)
+            self.assertEqual(post['httpStatuses'],{'429':1,'201':1})
+            self.assertEqual(post['throttled'],[dict(at=START,retryAfter='60',toNextReceipt=80)])
+            self.assertEqual([s['postStatus'] for s in parts],[{'429':1},{'201':1}])
 
     def test_paused_snapshot_matches_current_files_without_creating_locks(self):
         with TemporaryDirectory() as tmp:
