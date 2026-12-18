@@ -310,6 +310,42 @@ def register(jobs, history, batches, active_idea=None, *, account_details=None, 
     return waiting
 
 
+def simulation_history(account):
+    """Refresh tested requests from a complete simulation history, never an ACTIVE-only page."""
+    cache = load('consultant-history.json', {})
+    past = []
+    cutoff = None
+    if cache and cache['account'] != account:
+        raise RuntimeError('BRAIN account differs from the simulation history')
+    if cache and cache['window'] == research.FULL_WINDOW:
+        past, cutoff = cache['rows'], cache['cutoff']
+    else:
+        # Daily submission snapshots can now contain just the submitted portfolio.
+        for path in sorted((OUT / 'brain-daily-submission').glob('*/account-latest.json'), reverse=True):
+            rows = research.read(path)
+            if any(row.get('status') == 'UNSUBMITTED' for row in rows):
+                past = rows
+                cutoff = max(row['dateCreated'] for row in past)
+                break
+    if any(row['author'] != account for row in past):
+        raise RuntimeError('BRAIN account differs from the simulation history')
+    recent = research.account(full=cutoff is None, cutoff=cutoff)
+    if any(row['author'] != account for row in recent.values()):
+        raise RuntimeError('BRAIN account differs from the simulation history')
+    details = {}
+    for row in [*past, *recent.values()]:
+        if (row.get('is') and row.get('type') == 'REGULAR' and v4.scope(row.get('settings', {}))
+                and research.actual_key(row) is not None):
+            details[row['id']] = row
+    if details:
+        record = {'account': account, 'window': research.FULL_WINDOW,
+                  'cutoff': max(row['dateCreated'] for row in details.values()),
+                  'rows': list(details.values())}
+        if record != cache:
+            save('consultant-history.json', record)
+    return details
+
+
 def run(batch=None):
     account = research.get('/users/self')['body']['id']
     reserve.refresh_submitted(research.get)
@@ -329,11 +365,7 @@ def run(batch=None):
     scoped = {proposal['id'] for proposal in research.read(batch)} if batch else None
     if scoped is not None and any(job['id'] not in scoped and job['state'] in ACTIVE for job in jobs):
         raise RuntimeError('Resolve existing simulations outside the selected batch before restarting')
-    past = research.read(max((OUT / 'brain-daily-submission').glob('*/account-latest.json')))
-    if {row['author'] for row in past} != {account}:
-        raise RuntimeError('BRAIN account differs from the simulation history')
-    latest = research.account(full=False, cutoff=max(row['dateCreated'] for row in past))
-    account_details = {row['id']: row for row in [*past, *latest.values()] if row.get('is')}
+    account_details = simulation_history(account)
     history = {research.actual_key(row): row['id'] for row in account_details.values()}
     waiting_parents = load('checkpoint.json', {}).get('waitingParents', [])
     next_check = 0

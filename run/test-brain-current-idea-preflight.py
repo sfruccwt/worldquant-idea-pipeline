@@ -54,6 +54,56 @@ class SubmittedReferenceTests(unittest.TestCase):
                 read.assert_called_once_with()
 
 
+class SimulationHistoryTests(unittest.TestCase):
+    def detail(self, name, day, status='UNSUBMITTED'):
+        return {'id': name, 'author': 'owner', 'status': status, 'type': 'REGULAR',
+                'dateCreated': f'2026-12-{day:02d}T12:00:00-05:00',
+                'settings': campaign.research.BASE_SETTINGS | campaign.research.FULL_WINDOW,
+                'regular': {'code': 'rank(close)'}, 'is': {'sharpe': 1.23}}
+
+    def test_ignore_submitted_only_history_and_resume_from_consultant_records(self):
+        old = self.detail('old', 1)
+        old['settings']['startDate'] = '2019-01-01'
+        candidate, active = self.detail('tested', 10), self.detail('live', 15, 'ACTIVE')
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            daily = output / 'brain-daily-submission'
+            for day in ('2026-12-01', '2026-12-15'):
+                (daily / day).mkdir(parents=True)
+            campaign.research.write(daily / '2026-12-01/account-latest.json', [old])
+            campaign.research.write(daily / '2026-12-15/account-latest.json', [active])
+            with (patch.object(campaign, 'HERE', output), patch.object(campaign, 'OUT', output),
+                  patch.object(campaign.research, 'account') as recent):
+                recent.return_value = {'tested': candidate, 'live': active, 'old': old}
+                first = campaign.simulation_history('owner')
+                recent.assert_called_once_with(full=False, cutoff=old['dateCreated'])
+                self.assertEqual(first, {'tested': candidate, 'live': active})
+                recent.return_value = {'more': self.detail('more', 17)}
+                second = campaign.simulation_history('owner')
+                recent.assert_called_with(full=False, cutoff=active['dateCreated'])
+                self.assertEqual(second, {**first, **recent.return_value})
+                with self.assertRaisesRegex(RuntimeError, 'account differs'):
+                    campaign.simulation_history('other')
+                self.assertEqual(recent.call_count, 2)
+
+    def test_cold_history_and_cutoff_ties(self):
+        first = self.detail('A', 15)
+        later = self.detail('B', 15)
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(campaign, 'HERE', Path(tmp)), patch.object(campaign, 'OUT', Path(tmp)),
+              patch.object(campaign.research, 'account') as recent):
+            recent.return_value = {'A': first}
+            campaign.simulation_history('owner')
+            recent.assert_called_once_with(full=True, cutoff=None)
+            recent.return_value = {'B': later}
+            self.assertEqual(campaign.simulation_history('owner'), {'A': first, 'B': later})
+            recent.assert_called_with(full=False, cutoff=first['dateCreated'])
+            recent.return_value = {'C': {**first, 'author': 'other'}}
+            with self.assertRaisesRegex(RuntimeError, 'account differs'):
+                campaign.simulation_history('owner')
+            self.assertEqual(campaign.load('consultant-history.json', {})['rows'], [first, later])
+
+
 class RegistrationTests(unittest.TestCase):
     def test_preview_uses_registered_parent_settings_after_review(self):
         from brain_idea_variants import prepare
