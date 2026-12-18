@@ -59,8 +59,7 @@ def warning_review(rows, *, simulation):
     return sorted(unknown),pending_only
 
 
-def check_observation(job, until):
-    """The same HTTP response can report both correlations. Count its elapsed time once."""
+def check_history(job):
     admission = job.get('admission') or {}
     final = admission.get('fullCheck') or {}
     history = list(job.get('checkHistory') or [])
@@ -73,6 +72,17 @@ def check_observation(job, until):
         latest = {r['name']:r['value'] for r in checks_from(final)
                   if r['name'] in (SC, PC) and r.get('value') is not None}
         history[-1] = {**history[-1], 'values':latest}
+    if history and final and 'retryAfter' not in history[-1]:
+        retry = (final.get('headers') or {}).get('retry-after')
+        history[-1] = {**history[-1], 'retryAfter':retry}
+    return history
+
+
+def check_observation(job, until):
+    """The same HTTP response can report both correlations. Count its elapsed time once."""
+    admission = job.get('admission') or {}
+    final = admission.get('fullCheck') or {}
+    history = check_history(job)
     status = admission.get('status')
     if not history and status not in ('pending', 'deferred'):
         return None
@@ -101,7 +111,8 @@ def check_observation(job, until):
                   transportErrors=[r.get('transportError','unknown') for r in missing],
                   unavailableSeconds=[r.get('elapsedSeconds') for r in missing],
                   firstAt=first, lastAt=last,
-                  verdicts=[{k: (r.get('verdicts') or {}).get(k, 'MISSING') for k in (SC, PC)}
+                  verdicts=[{k: ((r.get('verdicts') or {}).get(k, 'MISSING') if r['status'] == 200
+                                 else f"HTTP_{r['status']}") for k in (SC, PC)}
                             for r in responses])
     if completed:
         if first:
@@ -113,6 +124,29 @@ def check_observation(job, until):
         elif status in ('pending', 'deferred'):
             result['openSeconds'] = seconds(completed, until)
     return result
+
+
+def check_throttles(jobs):
+    """Distinguish the next HTTP success from a return of conclusive SC and PC results."""
+    events = [(job['id'], i, h) for job in jobs for i,h in enumerate(check_history(job), 1)
+              if h.get('at') and h.get('status') is not None]
+    events.sort(key=lambda item: datetime.fromisoformat(item[2]['at']))
+    later = {}
+    next_http = next_ok = next_both = None
+    limits = []
+    for version, i, h in reversed(events):
+        if h['status'] == 429:
+            def delay(at):
+                return seconds(h['at'], at) if at else None
+            limits.append(dict(version=version, attempt=i, at=h['at'], retryAfter=h.get('retryAfter'),
+                               toNextReceipt=delay(next_http), toNext200=delay(next_ok),
+                               toNextBoth=delay(next_both), toSameVersion=delay(later.get(version))))
+        if h['status'] == 200:
+            next_ok = h['at']
+            if all((h.get('verdicts') or {}).get(k) in ('PASS','FAIL') for k in (SC, PC)):
+                next_both = h['at']
+        next_http = later[version] = h['at']
+    return list(reversed(limits))
 
 
 def check_report(jobs, until):
@@ -138,6 +172,7 @@ def check_report(jobs, until):
                         openSeconds=distribution(r.get('openSeconds') for r in group))
               for key, group in waiting.items()}
     return dict(requests=sum(r['attempts'] for r in rows), versions=sum(r['attempts']>0 for r in rows),
+                throttled=check_throttles(jobs),
                 pendingOnlyWarnings=blocked,
                 waiting=queues, versionsWithValue=numbers,
                 withoutCorrelation200=sum(code == 200 and all(v[k] == 'MISSING' for k in (SC, PC))

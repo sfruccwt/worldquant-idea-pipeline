@@ -119,7 +119,7 @@ class Observation(TestCase):
         self.assertEqual(q['checks']['requests'],2)
         self.assertEqual(q['checks']['errorResponses'],1)
         self.assertEqual(q['checks']['elapsedSeconds']['total'],1.75)
-        self.assertEqual(q['checks']['lastByVersion'][SC], {'MISSING':1})
+        self.assertEqual(q['checks']['lastByVersion'][SC], {'HTTP_429':1})
         self.assertEqual(q['checks']['openSeconds']['max'],160)
         self.assertEqual(q['checks']['toFinalReceipt']['n'],0)
         self.assertEqual(q['checks']['toFirstReceipt']['median'],3)
@@ -184,6 +184,28 @@ class Observation(TestCase):
                           dict(at=END,attempt=2,values={SC:0.62})])
         job['admission']['fullCheck'] = dict(status=200, at=END, body=None)
         self.assertEqual(len(check_report([job], END)['rows'][0]['numericHistory']),1)
+
+    def test_check_throttle_waits_distinguish_200_same_version_and_both_verdicts(self):
+        earlier = sample('older', result='deferred')
+        later = sample('another', result='pending')
+        earlier['admission']['fullCheck'] = dict(status=200,headers={'retry-after':'1'})
+        earlier['checkHistory'] = [
+            dict(at=DONE,status=429,retryAfter=30),
+            dict(at='2026-12-18T02:03:20Z',status=200,verdicts={SC:'ERROR',PC:'PENDING'})]
+        later['checkHistory'] = [
+            dict(at='2026-12-18T02:02:00Z',status=200,verdicts={}),
+            dict(at=END,status=200,verdicts={SC:'PASS',PC:'FAIL'})]
+        q=check_report([later,earlier],END)
+        self.assertEqual(q['withoutCorrelation200'],1)
+        self.assertEqual(q['errorResponses'],1)
+        self.assertEqual(q['throttled'],[dict(version='older',attempt=1,at=DONE,retryAfter=30,
+            toNextReceipt=40, toNext200=40, toSameVersion=120, toNextBoth=160)])
+        last = sample('only',result='pending')
+        last['admission']['fullCheck'] = dict(at=DONE,status=429,headers={'retry-after':'90'})
+        only = check_report([last],END)['throttled'][0]
+        self.assertEqual(only['retryAfter'],'90')
+        self.assertIsNone(only['toNext200'])
+        self.assertIsNone(only['toNextBoth'])
 
     def test_disjoint_rejections_and_overlapping_causes(self):
         soft=sample(result='rejected')
