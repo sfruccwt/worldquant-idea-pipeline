@@ -474,6 +474,27 @@ class AutomaticAdmissionTests(unittest.TestCase):
         self.assertIs(campaign.next_correlation_check(jobs, 131), later)
         self.assertEqual(jobs, [retry, first, later, fresh])
 
+    def test_global_delay_expires_during_local_reviews_without_advancing_a_new_arrival(self):
+        first, rejected, fresh = jobs = [self.measured(k) for k in ('waiting','failed','new')]
+        first.update(admission=dict(status='pending',coexistenceChecked=True), checkDue=1.)
+        queued = dict(status='pending',coexistenceChecked=True)
+        outcomes = [dict(status='rejected'), queued, dict(queued,fullCheck={'status':200})]
+        with (patch.object(campaign.time,'time',return_value=29.7) as clock,
+              patch.object(campaign.reserve,'admit',side_effect=outcomes) as admit):
+            for row in (first,rejected):
+                campaign.evaluate_admission(row,None,allow_platform_check=False,jobs=jobs)
+            self.assertEqual(admit.call_count,1)
+            clock.return_value = 30.1
+            campaign.evaluate_admission(fresh,None,allow_platform_check=True,jobs=jobs)
+            self.assertFalse(admit.call_args.kwargs['allow_platform_check'])
+            self.assertNotIn('checkHistory',fresh)
+            self.assertIs(campaign.next_correlation_check(jobs,clock.return_value),first)
+            clock.return_value = 31.
+            campaign.evaluate_admission(first,None,allow_platform_check=True,jobs=jobs)
+            self.assertTrue(admit.call_args.kwargs['allow_platform_check'])
+            self.assertEqual(first['checkAttempts'],1)
+            self.assertEqual(admit.call_count,3)
+
     def test_restart_honors_check_delay_across_versions(self):
         row = self.measured('slow')
         receipt = {'status': 429, 'headers': {'retry-after': '1200'}}
