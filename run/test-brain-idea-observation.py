@@ -197,6 +197,27 @@ class Observation(TestCase):
         self.assertEqual(report['toFinalReceipt']['n'], 1)
         self.assertEqual(report['toFinalReceipt']['min'], 160)
 
+    def test_competing_checks_count_request_starts_after_due_and_only_for_eligible_versions(self):
+        queue, retry, local, delayed, other = [sample(k,k,result='pending') for k in 'abcde']
+        due = datetime.fromisoformat(DONE).timestamp()
+        for row in (queue, retry, local, delayed):
+            row['checkDue'] = due
+            row['admission'] = dict(status='pending',coexistenceChecked=True)
+        local['admission'].pop('coexistenceChecked')
+        delayed['checkDue'] += 180
+        retry['checkHistory'] = [dict(at=START,status=429,elapsedSeconds=1,verdicts={})]
+        other['checkHistory'] = [
+            dict(at='2026-12-18T01:47:00Z',status=200,elapsedSeconds=1,verdicts={}),
+            dict(at='2026-12-18T02:01:21Z',status=200,elapsedSeconds=2,verdicts={}),
+            dict(at='2026-12-18T02:02:00Z',status=429,elapsedSeconds=1,verdicts={}),
+            dict(at='2026-12-18T02:03:00Z',status=200,verdicts={}),
+            dict(at=END,status=200,elapsedSeconds=1,verdicts={})]
+        info = check_report([queue,retry,local,delayed,other],END)['contention']
+        self.assertEqual(info['last15Minutes'],dict(attempts=4,versions=2,first=1,fifthOrLater=1))
+        self.assertEqual(info['overdue'],[
+            dict(version=k,nextAttempt=n,pastDue=160,attempts=2,versions=1,first=0,fifthOrLater=1)
+            for n,k in enumerate('ab',1)])
+
     def test_retries_distinguish_errors_lost_evidence_and_changed_verdicts(self):
         first, second, third = [sample(k, k, result='pending') for k in ('a', 'b', 'c')]
         first['checkHistory'] = [

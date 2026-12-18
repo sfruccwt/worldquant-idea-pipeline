@@ -193,6 +193,34 @@ def check_windows(jobs, until):
     return windows
 
 
+def check_contention(jobs, until):
+    """Measure observed opportunities while an eligible version has waited past its due time."""
+    end = datetime.fromisoformat(until).timestamp()
+    events = []
+    waiting = []
+    for job in jobs:
+        history = check_history(job)
+        for n, h in enumerate(history, 1):
+            if not h.get('at') or h.get('elapsedSeconds') is None:
+                continue
+            finished = datetime.fromisoformat(h['at']).timestamp()
+            if finished <= end:
+                events.append((finished - h['elapsedSeconds'], job['id'], n))
+        admission = job.get('admission') or {}
+        due = job.get('checkDue')
+        if (admission.get('status') in ('pending','deferred') and admission.get('coexistenceChecked')
+                and due is not None and due <= end):
+            waiting.append((due, job['id'], len(history)+1))
+
+    def opportunities(start, exclude=None):
+        turns = [(version, n) for t, version, n in events if t >= start and version != exclude]
+        return dict(attempts=len(turns), versions=len({v for v, n in turns}),
+                    first=sum(n == 1 for v,n in turns), fifthOrLater=sum(n >= 5 for v,n in turns))
+    rows = [dict(version=k, nextAttempt=n, pastDue=end-due, **opportunities(due, k))
+            for due, k, n in sorted(waiting)]
+    return dict(last15Minutes=opportunities(end-900), overdue=rows)
+
+
 def correlation_paths(rows):
     """Record per-version evidence across retries while keeping paired verdicts on one receipt."""
     paths = {}
@@ -250,6 +278,7 @@ def check_report(jobs, until):
                            untilDue=distribution(-x for x in elapsed if x < 0))
     return dict(requests=sum(r['attempts'] for r in rows), versions=sum(r['attempts']>0 for r in rows),
                 throttled=check_throttles(jobs), windows=check_windows(jobs, until),
+                contention=check_contention(jobs, until),
                 pendingOnlyWarnings=blocked,
                 waiting=queues, versionsWithValue=numbers,
                 withoutCorrelation200=sum(code == 200 and all(v[k] == 'MISSING' for k in (SC, PC))
