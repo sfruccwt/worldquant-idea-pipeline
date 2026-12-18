@@ -134,6 +134,7 @@ def simultaneous_bound(names, conflicts):
 
 def pending_coexistence(jobs, folders):
     """Bound simultaneous additions from pending checks. Unmeasured pairs remain possible."""
+    from brain_consultant import pyramids
     from importlib import import_module
     from itertools import combinations
     rules = import_module('brain-factor-library')
@@ -188,6 +189,20 @@ def pending_coexistence(jobs, folders):
         example = simultaneous_bound(names,blocked)
         report[window] = dict(conflicts=len(blocked),unknown=len(unknown[window]),
                               upperBound=len(example),optimisticExample=example)
+    # Individual category maxima need not occur in the same compatible selection.
+    categories = {}
+    for k in names:
+        for category in pyramids(details[k]['is'].get('checks', [])):
+            categories.setdefault(category,[]).append(k)
+    report['simulationPyramids'] = {}
+    for category,members in categories.items():
+        pairs = set(combinations(members,2))
+        values = dict(candidates=len(members))
+        for window in ('full','both'):
+            selected = simultaneous_bound(members,pairs & conflicts[window])
+            values[window] = dict(upperBound=len(selected),optimisticExample=selected,
+                                  unknown=len(pairs & unknown[window]))
+        report['simulationPyramids'][category] = values
     return report
 
 

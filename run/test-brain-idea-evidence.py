@@ -69,6 +69,26 @@ class PendingCoexistenceTests(unittest.TestCase):
         self.assertEqual(pending_coexistence([a,b,c],[])['both']['upperBound'],1)
 
     @patch('brain_idea_evidence.observed_curve')
+    def test_category_counts_respect_conflicts_and_only_use_effective_simulation_labels(self,read):
+        jobs = [self.job(k,2) for k in 'abcdef']
+        for job,labels in zip(jobs,['AB','AB','A','C','ABC','D']):
+            job['detail']['is']['checks'] = [
+                dict(name='MATCHES_PYRAMID',result='PASS',pyramids=[dict(name=k) for k in labels])]
+        jobs[-1]['detail']['is']['checks'][0]['effective'] = 0
+        raw = pd.Series(np.tile([1.,-1.],300),index=pd.bdate_range('2020-01-02',periods=600))
+        read.side_effect = lambda d,_: -raw if d['id']=='C' else raw
+        result = pending_coexistence(jobs,[])['simulationPyramids']
+        self.assertEqual(set(result),{'A','B','C'})
+        self.assertEqual((result['A']['candidates'],result['B']['candidates']), (3,2))
+        self.assertEqual(result['C']['candidates'],1)
+        self.assertEqual(result['A']['both']['optimisticExample'],['a','c'])
+        self.assertEqual(result['B']['both']['upperBound'],1)
+        self.assertEqual(result['B']['full']['upperBound'],1)
+        read.side_effect = lambda d,_: None if d['id']=='B' else raw
+        result = pending_coexistence(jobs,[])['simulationPyramids']
+        self.assertEqual((result['B']['both']['upperBound'],result['B']['both']['unknown']), (2,1))
+
+    @patch('brain_idea_evidence.observed_curve')
     def test_pending_pairs_keep_their_own_dates_and_distinct_ends(self,read):
         jobs = [self.job(k,2) for k in 'abcd']
         raw = pd.Series(np.tile([1.,-1.],251),index=pd.bdate_range('2021-01-01',periods=502))
