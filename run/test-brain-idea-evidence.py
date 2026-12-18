@@ -286,6 +286,48 @@ class PortfolioIncrementTests(unittest.TestCase):
         [row] = basket_increments([self.pool], candidates, [['alternative', 'hedge']], '2023-12-31')
         self.assertIsNone(row['priorMarginal']['alternative'])
         self.assertIsNotNone(row['priorMarginal']['hedge'])
+        self.assertIsNone(row['sameRisk'])
+
+    def test_one_unit_does_not_reward_multiple_copies_or_scale_a_cancelled_mix(self):
+        candidates = dict(a=self.candidate, copy=3*self.candidate, opposite=-self.candidate)
+        one, pair, zero = basket_increments([self.pool], candidates,
+                                             [['a'], ['copy', 'a'], ['a', 'opposite']], '2023-12-31')
+        self.assertNotIn('sameRisk', one)
+        self.assertNotAlmostEqual(pair['priorVolatility'], one['priorVolatility'])
+        self.assertAlmostEqual(pair['sameRisk']['oneUnit'], one['priorVolatility'])
+        self.assertAlmostEqual(pair['sameRisk']['vsBetterSingle'], 0.)
+        self.assertAlmostEqual(zero['priorVolatility'], 0.)
+        self.assertIsNone(zero['sameRisk'])
+
+    def test_one_unit_uses_only_pre_year_joint_risk_and_the_same_calendar(self):
+        rng = np.random.default_rng(991)
+        frame = pd.DataFrame(rng.normal(size=(len(self.days), 3)), index=self.days, columns=list('abc'))
+        frame -= frame.groupby(frame.index.year).transform('mean')
+        frame += .1
+        frame.loc['2022', 'c'] += frame.loc['2022', 'b'] * 3
+        frame.loc['2020', 'a'] = np.nan
+        both, three = basket_increments([self.pool], frame, [['b', 'c'], ['c', 'b', 'a']], '2023-12-31')
+        self.assertGreater(both['priorDays'], three['priorDays'])
+        for row in (both, three):
+            panel = frame[row['versions']].dropna().assign(pool=self.pool)
+            plans = []
+            for year, part in list(panel.groupby(panel.index.year))[1:]:
+                past = panel.loc[panel.index.year < year]
+                risk = past.std()
+                scale = (past[row['versions']] / risk[row['versions']]).sum(axis=1).std()
+                values = part / risk
+                mix = values[row['versions']].sum(axis=1) / scale
+                plans.append(values[row['versions']].assign(mix=mix).add(values.pool, axis=0)
+                             .assign(before=values.pool))
+            choices = pd.concat(plans)
+            scores = choices.mean() / choices.std() * np.sqrt(252)
+            best = scores[row['versions']].idxmax()
+            control = row['sameRisk']
+            self.assertEqual(control['bestSingle'], best)
+            self.assertAlmostEqual(control['oneUnit'], scores.mix - scores.before, places=11)
+            self.assertAlmostEqual(control['bestSingleDelta'], scores[best] - scores.before, places=11)
+            self.assertAlmostEqual(control['vsBetterSingle'], scores.mix - scores[best], places=11)
+            self.assertGreater(control['vsBetterSingle'], 0.)
 
     def test_joint_additions_skip_zero_prior_risk_only_in_the_affected_basket(self):
         changed = self.candidate.copy()

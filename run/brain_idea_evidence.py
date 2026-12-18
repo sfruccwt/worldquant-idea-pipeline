@@ -1096,6 +1096,27 @@ def addition_risk(pool, candidate, size):
                 candidateRiskOverTotal=float(extra / total))
 
 
+def _same_risk_increment(old, additions, ids, names, valid, prior_correlations):
+    """Compare one unit of the basket to each member on the basket's dates."""
+    # Each member already has unit volatility in its own pre-year history.
+    variances = [corr[np.ix_(ids, ids)].sum() for _, corr in prior_correlations]
+    lengths = [length for length, _ in prior_correlations]
+    variance = np.repeat(variances, lengths)[valid]
+    if not np.isfinite(variance).all() or variance.min() <= np.finfo(float).eps * len(ids)**2:
+        return None
+    members = additions[:, ids][valid]
+    mix = members.sum(axis=1) / np.sqrt(variance)
+    options = old[:, None] + np.column_stack((mix, members))
+    risk = options.std(axis=0, ddof=1)
+    if not (risk > 0).all():
+        return None
+    changes = (options.mean(axis=0)/risk - old.mean()/old.std(ddof=1)) * sqrt(252)
+    best = int(np.argmax(changes[1:]))
+    return dict(oneUnit=float(changes[0]), bestSingle=names[best],
+                bestSingleDelta=float(changes[1 + best]),
+                vsBetterSingle=float(changes[0] - changes[1 + best]))
+
+
 def basket_increments(submitted, candidates, baskets, end_date):
     """Evaluate joint additions, sharing risk estimates only on identical trading dates."""
     selections = [list(group) for group in baskets]
@@ -1118,7 +1139,7 @@ def basket_increments(submitted, candidates, baskets, end_date):
         result.append(row)
         dates.setdefault(keep.tobytes(), (keep, []))[1].append((ids, row))
 
-    def compare(scaled, groups, metric, count):
+    def compare(scaled, groups, metric, count, prior_correlations=None):
         original = scaled[:, :len(submitted)].sum(axis=1)
         additions = scaled[:, len(submitted):]
         for ids,row in groups:
@@ -1126,6 +1147,9 @@ def basket_increments(submitted, candidates, baskets, end_date):
             valid = np.isfinite(updated) & np.isfinite(original)
             row[count] = int(valid.sum())
             row[metric] = None
+            joint = prior_correlations is not None and len(ids) > 1
+            if joint:
+                row['sameRisk'] = None
             if row[count] < 500:
                 continue
             old,new = original[valid],updated[valid]
@@ -1133,7 +1157,7 @@ def basket_increments(submitted, candidates, baskets, end_date):
             if min(a,b) > 0:
                 combined = new.mean()/b
                 row[metric] = float((combined - old.mean()/a) * sqrt(252))
-                if metric == 'priorVolatility' and len(ids) > 1:
+                if joint:
                     # A separately evaluated subset may include dates missing from this basket.
                     marginal = {}
                     for name,i in zip(row['versions'],ids):
@@ -1142,6 +1166,8 @@ def basket_increments(submitted, candidates, baskets, end_date):
                         risk = subset.std(ddof=1)
                         marginal[name] = float((combined - subset.mean()/risk) * sqrt(252)) if risk > 0 else None
                     row['priorMarginal'] = marginal
+                    row['sameRisk'] = _same_risk_increment(
+                        old, additions, ids, row['versions'], valid, prior_correlations)
 
     def scale(values, history):
         risk = history.std()
@@ -1153,10 +1179,16 @@ def basket_increments(submitted, candidates, baskets, end_date):
         compare(scale(panel, panel), groups, 'deltaSharpe', 'days')
         compare(scale(recent, recent), groups, 'recentFourYears', 'recentDays')
         years = panel.index.year
-        parts = [scale(panel.loc[years == year], panel.loc[years < year])
-                 for year in years.unique()[1:]]
+        parts, correlations = [], []
+        joint = any(len(ids) > 1 for ids, _ in groups)
+        for year in years.unique()[1:]:
+            history = panel.loc[years < year]
+            part = scale(panel.loc[years == year], history)
+            parts.append(part)
+            if joint:
+                correlations.append((len(part), history.iloc[:, len(submitted):].corr().to_numpy()))
         prior = np.vstack(parts) if parts else np.empty((0, panel.shape[1]))
-        compare(prior, groups, 'priorVolatility', 'priorDays')
+        compare(prior, groups, 'priorVolatility', 'priorDays', correlations)
     return result
 
 
