@@ -101,6 +101,13 @@ def progress(jobs, baseline, slots, active_idea=None):
             'enhancementTodos': enhancement_todos(jobs, load('enhancement-decisions.json', {}))}
 
 
+def due_admissions(jobs, now):
+    """Order checks by their due time so repeated retries cannot monopolize the queue."""
+    ready = [job for job in jobs if job.get('checkDue', now) <= now
+             and ((job.get('admission') or {}).get('status') == 'deferred' or admission_pending(job))]
+    return sorted(ready, key=lambda job: job.get('checkDue', now))
+
+
 def evaluate_admission(job, get, *, allow_platform_check=True):
     """Classify consultant simulations and keep slow checks outside the opening queue."""
     previous = job.get('admission') or {}
@@ -395,6 +402,9 @@ def run(batch=None):
                     job['reconcileDue'] = time.time() + 90
                 if job['state'] in {'running', 'awaiting_detail'}:
                     dispatch.receive(job, jobs)
+        for job in due_admissions(jobs, time.time()):
+            if login_check_at is not None or time.time() >= pause_at:
+                break
             if evaluate_admission(job, get, allow_platform_check=time.time() >= next_check):
                 if job['admission']['status'] == 'admitted':
                     print('ADMITTED', job['id'], job['alpha'], 'V4', flush=True)

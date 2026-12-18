@@ -21,6 +21,45 @@ def rejected(ident, family, *, state='complete'):
                           'failedChecks': ['LOW_SUB_UNIVERSE_SHARPE']}}
 
 
+class AdmissionQueueTests(unittest.TestCase):
+    def job(self, ident, status, due, attempts=0):
+        settings = campaign.v4.WINDOW | dict(instrumentType='EQUITY', region='USA', delay=1, simulationMode='FULL')
+        return {'id': ident, 'state': 'complete', 'checkDue': due, 'checkAttempts': attempts,
+                'detail': {'id': ident, 'type': 'REGULAR', 'settings': settings, 'is': {'sharpe': 2}},
+                'admission': {'status': status, 'coexistenceChecked': True}}
+
+    def test_oldest_due_first_without_reordering_simulations(self):
+        jobs = [self.job('retry', 'deferred', 70), self.job('future', 'pending', 101),
+                self.job('first', 'pending', 20), self.job('same', 'deferred', 20),
+                self.job('done', 'rejected', 0), self.job('new', None, 0)]
+        del jobs[-1]['checkDue'], jobs[-1]['admission']
+        original = jobs.copy()
+        self.assertEqual([job['id'] for job in campaign.due_admissions(jobs, 100)],
+                         ['first', 'same', 'retry', 'new'])
+        self.assertEqual(jobs, original)
+
+    def test_retries_cannot_starve_first_checks_or_bypass_cooldown(self):
+        jobs = [self.job(str(i), 'deferred', 0, 4) for i in range(24)]
+        jobs.append(self.job('first', 'pending', 1))
+        checked = []
+
+        def no_verdict(job, *args, **kwargs):
+            checked.append(job['id'])
+            return {'status': 'pending', 'coexistenceChecked': True, 'fullCheck': {'status': 200, 'body': ''}}
+
+        with patch.object(campaign.reserve, 'admit', side_effect=no_verdict):
+            for now in range(100, 1100, 40):
+                with patch.object(campaign.time, 'time', return_value=now):
+                    ready = campaign.due_admissions(jobs, now)
+                    self.assertFalse(campaign.evaluate_admission(ready[0], None, allow_platform_check=False))
+                    self.assertTrue(campaign.evaluate_admission(ready[0], None))
+            self.assertEqual(checked, [job['id'] for job in jobs])
+            self.assertEqual(jobs[0]['checkDue'], 1000)
+            self.assertEqual(jobs[-1]['checkDue'], 1090)
+            self.assertEqual(jobs[-1]['checkAttempts'], 1)
+            self.assertEqual(campaign.due_admissions(jobs, 1090)[0]['id'], '0')
+
+
 class OpeningTests(unittest.TestCase):
     def setUp(self):
         self.rng = random.Random(20261210)
