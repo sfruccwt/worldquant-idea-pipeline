@@ -326,6 +326,7 @@ def products(jobs, baseline, current, submitted):
 
 def stages(jobs):
     regular = Counter()
+    required = Counter()
     causes = Counter()
     labels = Counter()
     towers = Counter()
@@ -337,6 +338,7 @@ def stages(jobs):
         if not detail:
             continue
         checks = detail['is'].get('checks', [])
+        required[decision([r for r in checks if r['name'] in BASIC | TIME_TEST],simulation=True)] += 1
         names,only = warning_review(checks,simulation=True)
         warnings.update(names)
         if only:
@@ -347,6 +349,7 @@ def stages(jobs):
         failed.update(c['name'] for c in (job.get('admission') or {}).get('failedChecks', []))
         causes.update(sorted(failed - {'REGULAR_SUBMISSION'}))
     return dict(count=len(jobs), measured=sum(regular.values()), regular=dict(regular),
+                requiredSimulation=dict(required),
                 unclassifiedWarnings=dict(warnings),pendingOnlyWarnings=unresolved,
                 outcomes=dict(labels), failures=dict(causes), potentialCategories=dict(towers))
 

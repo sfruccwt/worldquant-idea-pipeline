@@ -125,6 +125,7 @@ class Observation(TestCase):
                      dict(name='POOL_ORTHOGONAL',result='WARNING')])
         r=report([job])
         self.assertEqual(r['accepted']['regular'],{'pending':1})
+        self.assertEqual(r['accepted']['requiredSimulation'],{'passed':1})
         self.assertEqual(r['accepted']['unclassifiedWarnings'],{'HT_AFTER_COST_SHARPE':1})
         self.assertEqual(r['accepted']['pendingOnlyWarnings'],['v1'])
         self.assertEqual(r['checks']['pendingOnlyWarnings'],{'v1':['HT_AFTER_COST_SHARPE']})
@@ -134,8 +135,10 @@ class Observation(TestCase):
         basic=next(c for c in rows if c['name']=='LOW_FITNESS')
         basic['result']='WARNING'
         self.assertFalse(stages([job])['pendingOnlyWarnings'])
+        self.assertEqual(stages([job])['requiredSimulation'],{'pending':1})
         basic['result']='FAIL'
         self.assertEqual(stages([job])['regular'],{'rejected':1})
+        self.assertEqual(stages([job])['requiredSimulation'],{'rejected':1})
         self.assertFalse(stages([job])['pendingOnlyWarnings'])
 
     def test_never_infer_http_from_local_wait(self):
