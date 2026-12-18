@@ -123,8 +123,21 @@ def simultaneous_bound(names, conflicts):
     def expand(chosen, available):
         if len(chosen) > len(best):
             best[:] = chosen
+        if len(chosen) + len(available) <= len(best):
+            return
+        # Each group consists of mutually conflicting versions. At most one can be
+        # added per group. Build suffix bounds so the search keeps its input order.
+        groups, bounds = [], []
+        for key in reversed(available):
+            for group in groups:
+                if group <= blocked[key]:
+                    group.add(key)
+                    break
+            else:
+                groups.append({key})
+            bounds.append(len(groups))
         for i,key in enumerate(available):
-            if len(chosen)+len(available)-i <= len(best):
+            if len(chosen) + bounds.pop() <= len(best):
                 break
             expand(chosen+[key],[k for k in available[i+1:] if k not in blocked[key]])
 

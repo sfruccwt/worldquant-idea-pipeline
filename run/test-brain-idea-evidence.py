@@ -1,5 +1,6 @@
 """Offline evidence and timing tests. No account or operator catalog needed."""
 from copy import deepcopy
+from itertools import combinations
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -42,6 +43,16 @@ class PendingCoexistenceTests(unittest.TestCase):
         self.assertEqual(simultaneous_bound([],[]),[])
         self.assertEqual(simultaneous_bound(list('abcd'),[('a','b'),('a','d')]),list('bcd'))
         self.assertEqual(simultaneous_bound(list('abc'),[('a','b'),('b','c'),('a','c')]),['a'])
+
+    def test_bound_returns_first_maximum_for_every_five_version_conflict_pattern(self):
+        names = list('cebad')
+        pairs = list(combinations(names, 2))
+        choices = [(list(group), set(combinations(group, 2)))
+                   for n in range(len(names), 0, -1) for group in combinations(names, n)]
+        for mask in range(1 << len(pairs)):
+            conflicts = {pair for i, pair in enumerate(pairs) if mask & (1 << i)}
+            expected = next(group for group, links in choices if conflicts.isdisjoint(links))
+            self.assertEqual(simultaneous_bound(names, conflicts), expected, mask)
 
     def test_pair_specific_windows_align_by_date_and_keep_missing_references_unknown(self):
         days = pd.bdate_range('2019-01-01',periods=1200)
