@@ -133,10 +133,25 @@ def timed_check(path):
 
 
 def next_correlation_check(jobs, now):
-    """Give a free check to the earliest due version that cleared local coexistence."""
-    ready = (row for row in jobs if (row.get('admission') or {}).get('coexistenceChecked')
-             and row['admission']['status'] in ('pending', 'deferred') and row.get('checkDue', 0) <= now)
-    return min(ready, key=lambda row: row.get('checkDue', 0), default=None)
+    """Reserve at least every other check for the oldest due version."""
+    ready = [row for row in jobs if (row.get('admission') or {}).get('coexistenceChecked')
+             and row['admission']['status'] in ('pending', 'deferred') and row.get('checkDue', 0) <= now]
+    oldest = min(ready, key=lambda row: row.get('checkDue', 0), default=None)
+    if len(ready) < 2 or sum(len(row.get('checkHistory') or []) for row in jobs) % 2 == 0:
+        return oldest
+
+    # Only a recent empty response that actually asked for another poll qualifies.
+    waiting = []
+    for row in ready:
+        receipt = row['admission'].get('fullCheck') or {}
+        history = row.get('checkHistory') or []
+        if (receipt.get('status') != 200 or receipt.get('body') != '' or dispatch.retry(receipt) <= 0
+                or not history or history[-1].get('status') != 200 or history[-1].get('verdicts')):
+            continue
+        at = datetime.fromisoformat(history[-1]['at']).timestamp()
+        if 900 <= now - at < 1800:
+            waiting.append((at, row))
+    return min(waiting, key=lambda pair: pair[0])[1] if waiting else oldest
 
 
 def admission_turns(jobs, check_available):
