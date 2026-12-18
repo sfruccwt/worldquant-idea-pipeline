@@ -132,7 +132,7 @@ def simultaneous_bound(names, conflicts):
     return best
 
 
-def pending_coexistence(jobs, folders):
+def pending_coexistence(jobs, folders, *, reference=None, output=None):
     """Bound simultaneous additions from pending checks. Unmeasured pairs remain possible."""
     from brain_consultant import pyramids
     from importlib import import_module
@@ -203,6 +203,29 @@ def pending_coexistence(jobs, folders):
             values[window] = dict(upperBound=len(selected),optimisticExample=selected,
                                   unknown=len(pairs & unknown[window]))
         report['simulationPyramids'][category] = values
+    if reference:
+        source = next((job for job in jobs if job['id'] == reference), {})
+        pairs = (source.get('admission') or {}).get('pairs') or []
+        roster = [p['against'] for p in pairs if p['group'] == 'submitted']
+        end = (actual(source) or {}).get('settings', {}).get('endDate')
+        if not end or output is None:
+            raise ValueError('Need a measured reference version and its output directory')
+        if not roster or len(set(roster)) != len(roster) or set(roster).intersection(unique):
+            raise ValueError('Need a recorded submitted roster distinct from pending versions')
+        pool = inventory_curves({}, set(roster), output, folders)
+        blocked = conflicts['both'] | unknown['both']
+
+        def baskets(available):
+            for i,key in enumerate(available):
+                yield [key]
+                remaining = [k for k in available[i+1:] if (key,k) not in blocked]
+                for rest in baskets(remaining):
+                    yield [key, *rest]
+
+        measurable = [k for k in names if k in found]
+        choices = basket_increments([pool[k] for k in roster], found, baskets(measurable), end)
+        report['basketChanges'] = dict(reference=reference, endDate=end, baseSize=len(pool),
+                                       excludedUnknownPairs=len(unknown['both']), rows=choices)
     return report
 
 
@@ -1068,6 +1091,60 @@ def addition_risk(pool, candidate, size):
                 candidateRiskOverTotal=float(extra / total))
 
 
+def basket_increments(submitted, candidates, baskets, end_date):
+    """Evaluate joint additions, sharing risk estimates only on identical trading dates."""
+    selections = [list(group) for group in baskets]
+    if not selections:
+        return []
+    if not submitted or any(not group or len(set(group)) != len(group) for group in selections):
+        raise ValueError('Need submitted references and distinct members in each nonempty basket')
+    names = list(dict.fromkeys(k for group in selections for k in group))
+    end = pd.Timestamp(end_date)
+    base = pd.concat(submitted, axis=1, join='inner').dropna().sort_index().loc[:end]
+    extra = pd.concat([candidates[k] for k in names], axis=1).reindex(base.index)
+    present = extra.notna().to_numpy()
+    columns = {k:i for i,k in enumerate(names)}
+    dates = {}
+    result = []
+    for group in selections:
+        ids = [columns[k] for k in group]
+        keep = present[:, ids].all(axis=1)
+        row = dict(versions=group)
+        result.append(row)
+        dates.setdefault(keep.tobytes(), (keep, []))[1].append((ids, row))
+
+    def compare(scaled, groups, metric, count):
+        original = scaled[:, :len(submitted)].sum(axis=1)
+        additions = scaled[:, len(submitted):]
+        for ids,row in groups:
+            updated = original + additions[:, ids].sum(axis=1)
+            valid = np.isfinite(updated) & np.isfinite(original)
+            row[count] = int(valid.sum())
+            row[metric] = None
+            if row[count] < 500:
+                continue
+            old,new = original[valid],updated[valid]
+            a,b = old.std(ddof=1),new.std(ddof=1)
+            if min(a,b) > 0:
+                row[metric] = float((new.mean()/b - old.mean()/a) * sqrt(252))
+
+    def scale(values, history):
+        risk = history.std()
+        return values.div(risk.where(risk > 0)).to_numpy()
+
+    for keep,groups in dates.values():
+        panel = pd.concat([base.loc[keep], extra.loc[keep]], axis=1, ignore_index=True)
+        recent = panel.loc[panel.index > end - pd.DateOffset(years=4)]
+        compare(scale(panel, panel), groups, 'deltaSharpe', 'days')
+        compare(scale(recent, recent), groups, 'recentFourYears', 'recentDays')
+        years = panel.index.year
+        parts = [scale(panel.loc[years == year], panel.loc[years < year])
+                 for year in years.unique()[1:]]
+        prior = np.vstack(parts) if parts else np.empty((0, panel.shape[1]))
+        compare(prior, groups, 'priorVolatility', 'priorDays')
+    return result
+
+
 def portfolio_increment(candidate, submitted, end_date):
     """Study sign changes on one fixed roster, re-estimating risk on each retained sample."""
     from brain_consultant import portfolio_panel_change
@@ -1184,7 +1261,7 @@ def main():
     parser.add_argument('--state', type=Path, required=True)
     diagnostics = parser.add_mutually_exclusive_group()
     diagnostics.add_argument('--pending-coexistence',action='store_true',
-                             help='Bound simultaneous additions conditional on the pending pair comparisons')
+                             help='Bound pending sets. Add --reference-of to measure sets verified in both windows')
     diagnostics.add_argument('--sensitivity', nargs='*', metavar='VERSION',
                              help='Omit one day or quarter for admissions or named versions with recorded pairs')
     diagnostics.add_argument('--increment', nargs='*', metavar='VERSION',
@@ -1197,7 +1274,9 @@ def main():
     parser.add_argument('--field-prefixes', nargs='+', help='Count field use by source, or split a reference portfolio')
     parser.add_argument('--pnl-dir', type=Path, action='append', default=[])
     args = parser.parse_args()
-    if (args.pending_coexistence or args.sensitivity is not None or args.increment is not None) and any(
+    if args.pending_coexistence and any((args.targets, args.controls, args.field_prefixes)):
+        parser.error('Pending comparisons accept --state, --pnl-dir and --reference-of')
+    if (args.sensitivity is not None or args.increment is not None) and any(
             (args.targets, args.controls, args.reference_of, args.field_prefixes)):
         parser.error('Use admission diagnostics with --state and optional --pnl-dir only')
     if args.field_prefixes and (args.targets or args.controls) and not args.reference_of:
@@ -1208,7 +1287,8 @@ def main():
         folders = [args.state.parent / 'daily-pnl', *args.pnl_dir]
         if args.pending_coexistence:
             jobs = json.loads(args.state.read_text(encoding='utf-8-sig'))
-            report = pending_coexistence(jobs,folders)
+            report = pending_coexistence(jobs, folders, reference=args.reference_of,
+                                         output=args.state.resolve().parents[1])
         elif args.increment is not None:
             jobs = json.loads(args.state.read_text(encoding='utf-8-sig'))
             report = personal_pool(jobs, args.increment, args.state.resolve().parents[1], folders)

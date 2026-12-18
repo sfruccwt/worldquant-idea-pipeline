@@ -15,7 +15,7 @@ from brain_idea_evidence import (compare_basket, compare_jobs, daily_bp, mean_sp
                                  paired, prior_exposure, prior_book, compare_inventory, concurrent_conflicts,
                                  field_usage, split_by_fields, swap_effect, admission_sensitivity,
                                  opposing_weights, decompose_change, admission_basis,
-                                 personal_pool, portfolio_increment, fitness_room, admission_stress)
+                                 personal_pool, portfolio_increment, basket_increments, fitness_room, admission_stress)
 from brain_idea_feedback import (brief, feedback_entry, missing_guard_hint, read_feedback,
                                  history_concentrations, recurring_guards, sign_comparisons, masked_event_hints,
                                  linked_sign_controls, opposite_group_hints)
@@ -103,6 +103,33 @@ class PendingCoexistenceTests(unittest.TestCase):
         self.assertEqual(result['both']['conflicts'],1)
         read.side_effect = lambda d,_: None
         self.assertEqual(pending_coexistence(jobs,[])['both']['unknown'],6)
+
+    @patch('brain_idea_evidence.inventory_curves')
+    @patch('brain_idea_evidence.observed_curve')
+    def test_basket_report_excludes_unknown_pairs_and_follows_the_frozen_roster(self,read,inventory):
+        jobs = [self.job(k, 2) for k in 'abcdef']
+        jobs[-1]['admission'] = dict(status='rejected', pairs=[dict(group='submitted', against='old'),
+                                                              dict(group='reserve', against='unused')])
+        dates = pd.bdate_range('2019-01-01','2023-12-31')
+        rng = np.random.default_rng(15)
+        a,b,pool = [pd.Series(rng.normal(size=len(dates)), index=dates) for _ in range(3)]
+        series = dict(A=a, B=a*2, C=b, D=None, E=b.iloc[-200:])
+        read.side_effect = lambda detail,_: series[detail['id']]
+        inventory.return_value = {'old':pool}
+        report = pending_coexistence(jobs, [], reference='f', output=Path('out'))
+        inventory.assert_called_once_with({}, {'old'}, Path('out'), [])
+        result = report['basketChanges']
+        baskets = {tuple(r['versions']):r for r in result['rows']}
+        self.assertEqual(set(baskets), {('a',), ('b',), ('c',), ('e',), ('a','c'), ('b','c')})
+        self.assertEqual(result['excludedUnknownPairs'], 7)
+        self.assertIsNone(baskets['e',]['priorVolatility'])
+        self.assertAlmostEqual(baskets['a','c']['deltaSharpe'], baskets['b','c']['deltaSharpe'])
+        self.assertGreater(report['both']['upperBound'], 2)
+        with self.assertRaises(ValueError):
+            pending_coexistence(jobs, [], reference='missing', output=Path('out'))
+        jobs[-1]['admission']['pairs'][0]['against'] = 'A'
+        with self.assertRaises(ValueError):
+            pending_coexistence(jobs, [], reference='f', output=Path('out'))
 
     @patch('brain_idea_evidence.observed_curve')
     def test_local_waiting_and_reuse_are_not_extra_candidates(self,read):
@@ -218,6 +245,44 @@ class PortfolioIncrementTests(unittest.TestCase):
         self.pool = centered[0] + .08
         self.candidate = centered[1].copy()
         self.candidate.loc['2019'] += .9
+
+    def test_joint_additions_preserve_member_dates_and_original_weights(self):
+        base = [self.pool, self.pool.shift(1) * 5]
+        extra = dict(a=self.candidate, b=self.pool.shift(2).iloc[40:] * 7, c=self.candidate.iloc[-270:])
+        groups = [['a'], ['b', 'a'], ['c'], ['b']]
+        end = '2023-09-15'
+        observed = basket_increments(base, extra, groups, end)
+        self.assertEqual([r['versions'] for r in observed], groups)
+        self.assertGreater(observed[0]['days'], observed[1]['days'])
+        self.assertIsNone(observed[2]['deltaSharpe'])
+        for row in (observed[0], observed[1], observed[3]):
+            frame = pd.concat(base + [extra[k] for k in row['versions']], axis=1).dropna().loc[:end]
+            recent = frame.loc[frame.index > pd.Timestamp(end) - pd.DateOffset(years=4)]
+            pieces = [part / frame.loc[frame.index.year < year].std()
+                      for year,part in list(frame.groupby(frame.index.year))[1:]]
+            for part,metric,count in [(frame/frame.std(), 'deltaSharpe', 'days'),
+                                      (recent/recent.std(), 'recentFourYears', 'recentDays'),
+                                      (pd.concat(pieces), 'priorVolatility', 'priorDays')]:
+                old = part.iloc[:, :len(base)].mean(axis=1)
+                new = part.mean(axis=1)
+                expected = (new.mean()/new.std() - old.mean()/old.std()) * np.sqrt(252)
+                self.assertAlmostEqual(row[metric], expected, places=11)
+                self.assertEqual(row[count], len(part))
+
+    def test_joint_additions_skip_zero_prior_risk_only_in_the_affected_basket(self):
+        changed = self.candidate.copy()
+        changed.loc['2019'] = 0
+        candidates = dict(stable=self.candidate, later=changed, flat=self.pool * 0)
+        first,second,empty = basket_increments([self.pool], candidates, [['stable'], ['later'], ['flat']],
+                                               '2023-12-31')
+        single = portfolio_increment(changed, [self.pool], '2023-12-31')
+        self.assertEqual(first['priorDays']-second['priorDays'], len(changed.loc['2020']))
+        self.assertAlmostEqual(second['priorVolatility'], single['priorVolatility']['deltaSharpe'])
+        self.assertIsNone(empty['deltaSharpe'])
+        self.assertIsNone(empty['priorVolatility'])
+        self.assertEqual(basket_increments([self.pool], {}, [], '2023-12-31'), [])
+        with self.assertRaises(ValueError):
+            basket_increments([self.pool], candidates, [['later', 'later']], '2023-12-31')
 
     def test_increment_uses_same_dates_and_flags_year_dependence(self):
         changed = self.candidate.drop(self.days[100])
