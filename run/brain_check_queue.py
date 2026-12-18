@@ -269,6 +269,15 @@ def choose(jobs, now, lanes=1):
                          (similarity(row['alpha'], other['alpha']) or 0) >= .90))
                        for other in running)
 
+    # Preserve coverage of different signals after earlier representatives leave the queue.
+    finished = {r['alpha'] for r in jobs if r.get('alpha') and r.get('prodEnded') is not None}
+
+    def coverage_priority(row):
+        alpha = row.get('alpha')
+        previous = sum(alpha == other or (similarity(alpha, other) or 0) >= .90
+                       for other in finished) if alpha else 0
+        return previous, priority(row)
+
     # A 429 must not inherit priority from an older empty 200 response.
     throttled = []
 
@@ -285,7 +294,7 @@ def choose(jobs, now, lanes=1):
         return min(eligible, key=key, default=None)
 
     return (pick(r for r in normal if blank(last_success(r) or {}))
-            or pick(representatives(normal))
+            or pick(representatives(normal), coverage_priority)
             or pick(samples)
             or pick(incomplete, lambda r: (not blank(last_success(r) or {}), r.get('checkDue', 0)))
             or revisit

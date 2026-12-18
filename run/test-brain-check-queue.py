@@ -84,6 +84,15 @@ class Checks(unittest.TestCase):
             best['admission']['status'] = 'rejected'
             self.assertIs(queue.choose([similar,best], 110),similar)
 
+    def test_unrepresented_group_precedes_new_variant_of_reviewed_signal(self):
+        previous = row('a')
+        previous.update(prodEnded=200, admission=dict(status='prod_review', prodMax=.84))
+        variant = row('b', sharpe=2.5)
+        fresh = row('c', sharpe=1.8, due=300)
+        with patch.object(queue, 'similarity', side_effect=lambda a,b: .99 if {a,b}=={'a','b'} else .2):
+            self.assertIs(queue.choose([previous,variant,fresh], 400), fresh)
+            self.assertIs(queue.choose([previous,variant], 400), variant)
+
     def test_three_distinct_representatives_and_terminal_recovery(self):
         jobs = [row(k,event(i,SELF_CORRELATION='ERROR',PROD_CORRELATION='PENDING'))
                 for i,k in enumerate('abc',10)]
