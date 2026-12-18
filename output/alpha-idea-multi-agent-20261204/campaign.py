@@ -3,6 +3,7 @@
 import importlib.util
 import argparse
 from datetime import datetime
+from heapq import nlargest
 import msvcrt
 import os
 from pathlib import Path
@@ -148,15 +149,31 @@ def empty_check_at(row):
     return None
 
 
-def awaiting_first_response(row):
-    """Full simulation verdict, with no check yet or only throttled requests."""
-    receipt = (row.get('admission') or {}).get('fullCheck')
-    if receipt and receipt.get('status') != 429:
-        return False
-    if any(h.get('status') != 429 for h in row.get('checkHistory') or []):
+def first_check_candidate(row, history):
+    if any(h.get('status') != 429 for h in history):
         return False
     detail = (row.get('detail') or {}).get('is') or {}
     return v4.decision(detail.get('checks') or [], simulation=True) == 'passed'
+
+
+def awaiting_first_response(row):
+    """Full simulation verdict, with no check yet or only throttled requests."""
+    receipt = (row.get('admission') or {}).get('fullCheck')
+    return (not receipt or receipt.get('status') == 429) and first_check_candidate(row, row.get('checkHistory') or [])
+
+
+def first_check_slot(jobs, position, candidate):
+    """Use a spare even turn only for a candidate already due at the last eighth turn."""
+    recent = nlargest(6, ((h, row, i) for row in jobs for i, h in enumerate(row.get('checkHistory') or [])),
+                      key=lambda item: item[0]['at'])
+    offset = position % 8
+    if offset:
+        previous = recent[offset - 1][0]
+        start = datetime.fromisoformat(previous['at']).timestamp() - (previous.get('elapsedSeconds') or 0)
+        if candidate.get('checkDue', 0) > start:
+            return False
+    # Only positions n-2, n-4 and n-6 could have used this opportunity.
+    return not any(first_check_candidate(row, row['checkHistory'][:i]) for _, row, i in recent[1::2])
 
 
 def next_correlation_check(jobs, now):
@@ -170,14 +187,14 @@ def next_correlation_check(jobs, now):
 
     waiting = [(at, row) for row in ready
                if (at := empty_check_at(row)) is not None and 900 <= now - at < 1800]
-    # Leave the next even turn free to retrieve a single nonurgent empty response.
-    if position % 8 == 0 and (not waiting or len(waiting) == 1 and now - waiting[0][0] < 1500):
+    # Only the regular eighth turn can postpone a nonurgent recheck.
+    if position >= 8 and (not waiting or position % 8 == 0 and len(waiting) == 1 and now - waiting[0][0] < 1500):
         first = min((row for row in ready if awaiting_first_response(row)),
                     key=lambda row: row.get('checkDue', 0), default=None)
         if first is not None and first is not oldest:
             recent = sum(1 for row in jobs
                          if (at := empty_check_at(row)) is not None and 0 <= now - at < 300)
-            if recent < 3:
+            if recent < 3 and first_check_slot(jobs, position, first):
                 return first
     return min(waiting, key=lambda pair: pair[0])[1] if waiting else oldest
 
