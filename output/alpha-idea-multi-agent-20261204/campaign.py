@@ -132,13 +132,26 @@ def timed_check(path):
     return response
 
 
-def evaluate_admission(job, get, *, allow_platform_check=True):
+def next_correlation_check(jobs, now):
+    """Give a free check to the earliest due version that cleared local coexistence."""
+    ready = (row for row in jobs if (row.get('admission') or {}).get('coexistenceChecked')
+             and row['admission']['status'] in ('pending', 'deferred') and row.get('checkDue', 0) <= now)
+    return min(ready, key=lambda row: row.get('checkDue', 0), default=None)
+
+
+def evaluate_admission(job, get, *, allow_platform_check=True, jobs=()):
     """Classify consultant simulations and keep slow checks outside the opening queue."""
     previous = job.get('admission') or {}
     deferred = previous.get('status') == 'deferred'
-    if not (admission_pending(job) or deferred) or time.time() < job.get('checkDue', 0):
+    if not (admission_pending(job) or deferred):
         return False
-    if not allow_platform_check and (job.get('admission') or {}).get('coexistenceChecked'):
+    now = time.time()
+    if now < job.get('checkDue', 0):
+        return False
+    if allow_platform_check:
+        turn = next_correlation_check(jobs, now)
+        allow_platform_check = turn is None or turn is job
+    if not allow_platform_check and previous.get('coexistenceChecked'):
         return False
     detail = measured_result(job)
     job.update(alpha=detail['id'], detail=detail, reserveByAlpha=True)
@@ -459,7 +472,7 @@ def run(batch=None):
                     job['reconcileDue'] = time.time() + 90
                 if job['state'] in {'running', 'awaiting_detail'}:
                     dispatch.receive(job, jobs)
-            if evaluate_admission(job, get, allow_platform_check=time.time() >= next_check):
+            if evaluate_admission(job, get, allow_platform_check=time.time() >= next_check, jobs=jobs):
                 if job['admission']['status'] == 'admitted':
                     print('ADMITTED', job['id'], job['alpha'], 'V4', flush=True)
                 dispatch.save(jobs)

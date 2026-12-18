@@ -446,6 +446,34 @@ class AutomaticAdmissionTests(unittest.TestCase):
             self.assertTrue(campaign.evaluate_admission(row, None))
             self.assertEqual(row['admission']['status'], 'admitted')
 
+    def test_earliest_due_check_precedes_recent_retry_without_stopping_local_review(self):
+        retry, first, later, fresh = [self.measured(k) for k in ('retry','first','later','fresh')]
+        jobs = [retry, first, later, fresh]
+        for row, due in zip(jobs, (99, 53, 122)):
+            row.update(admission=dict(status='pending',coexistenceChecked=True), checkDue=due)
+        later['admission']['status'] = 'deferred'
+        retry['checkAttempts'] = 1
+        queued = dict(status='pending',coexistenceChecked=True)
+        checked = dict(queued,fullCheck={'status':200})
+        with (patch.object(campaign.time, 'time', return_value=100),
+              patch.object(campaign.reserve, 'admit', side_effect=[queued,checked]) as admit):
+            self.assertFalse(campaign.evaluate_admission(retry, None, jobs=jobs))
+            self.assertFalse(campaign.evaluate_admission(later, None, jobs=jobs))
+            self.assertFalse(campaign.evaluate_admission(first, None, jobs=jobs, allow_platform_check=False))
+            self.assertTrue(campaign.evaluate_admission(fresh, None, jobs=jobs))
+            self.assertFalse(admit.call_args.kwargs['allow_platform_check'])
+            self.assertNotIn('checkAttempts', fresh)
+            self.assertTrue(campaign.evaluate_admission(first, None, jobs=jobs))
+            self.assertTrue(admit.call_args.kwargs['allow_platform_check'])
+            self.assertEqual(first['checkDue'], 130)
+            self.assertEqual(first['checkAttempts'], 1)
+            self.assertEqual(admit.call_count, 2)
+        self.assertIs(campaign.next_correlation_check(jobs, 131), retry)
+        retry['admission']['status'] = 'rejected'
+        self.assertIsNone(campaign.next_correlation_check(jobs, 121))
+        self.assertIs(campaign.next_correlation_check(jobs, 131), later)
+        self.assertEqual(jobs, [retry, first, later, fresh])
+
     def test_restart_honors_check_delay_across_versions(self):
         row = self.measured('slow')
         receipt = {'status': 429, 'headers': {'retry-after': '1200'}}
