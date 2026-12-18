@@ -201,6 +201,22 @@ def concentration_days(base, changed, x, y):
     return observations
 
 
+def fitness_room(metrics):
+    """One-variable break-even levels at the receipt's own Fitness threshold."""
+    rule = next((r for r in metrics.get('checks', []) if r['name']=='LOW_FITNESS'), {})
+    limit = rule.get('limit')
+    sharpe, annual, turn = (metrics.get(k) for k in ('sharpe','returns','turnover'))
+    if not (limit and limit>0 and sharpe and sharpe>0 and annual and annual>0
+            and turn is not None and turn>=0):
+        return None
+    base = max(turn,.125)
+    cap = annual*(sharpe/limit)**2
+    return dict(limit=limit, verdict=rule.get('result'), implied=sharpe*sqrt(annual/base),
+                effectiveTurnover=base, atTurnoverFloor=sharpe*sqrt(annual/.125),
+                turnoverAtLimit=cap if cap>=.125 else None,
+                sharpeAtLimit=limit*sqrt(base/annual), returnsAtLimit=base*(limit/sharpe)**2)
+
+
 def compare_jobs(base, changed, folders):
     """Keep the proposal and observed results separate. No network fallback."""
     a, b = actual(base), actual(changed)
@@ -217,9 +233,12 @@ def compare_jobs(base, changed, folders):
             'grade': detail.get('grade'), 'admission': (job.get('admission') or {}).get('status'),
             'regular': detail['regular']['code'],
             'metrics': {item: detail['is'].get(item)
-                        for item in ('sharpe', 'returns', 'turnover', 'drawdown', 'bookSize',
+                        for item in ('sharpe', 'fitness', 'returns', 'turnover', 'drawdown', 'bookSize',
                                      'longCount', 'shortCount')},
         }
+        room = fitness_room(detail['is'])
+        if room:
+            result[key]['fitnessRoom'] = room
         limit = next((c for c in detail['is'].get('checks', [])
                       if c.get('name') == 'CONCENTRATED_WEIGHT'), None)
         if limit:
@@ -236,6 +255,13 @@ def compare_jobs(base, changed, folders):
         return result
     if setting:
         result['singleSetting'] = setting
+    if all('fitnessRoom' in result[key] for key in ('base','new')):
+        old, new = (result[key]['fitnessRoom'] for key in ('base','new'))
+        result['fitnessRatio'] = dict(
+            sharpe=b['is']['sharpe']/a['is']['sharpe'],
+            returns=sqrt(b['is']['returns']/a['is']['returns']),
+            turnover=sqrt(old['effectiveTurnover']/new['effectiveTurnover']),
+            combined=new['implied']/old['implied'])
     windows = window_changes(a, b)
     if windows:
         result['windowChanges'] = windows

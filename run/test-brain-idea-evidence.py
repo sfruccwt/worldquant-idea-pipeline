@@ -14,7 +14,7 @@ from brain_idea_evidence import (compare_basket, compare_jobs, daily_bp, mean_sp
                                  paired, prior_exposure, prior_book, compare_inventory, concurrent_conflicts,
                                  field_usage, split_by_fields, swap_effect, admission_sensitivity,
                                  opposing_weights, decompose_change, admission_basis,
-                                 personal_pool, portfolio_increment)
+                                 personal_pool, portfolio_increment, fitness_room)
 from brain_idea_feedback import (brief, feedback_entry, missing_guard_hint, read_feedback,
                                  history_concentrations, recurring_guards, sign_comparisons)
 from brain_simulation_usage import in_flight_time
@@ -24,6 +24,35 @@ def version(name, returns, parent=None):
     return dict(id=name, family='idea', state='complete', parent=parent, prediction=name,
                 detail={'id': name.upper(), 'settings': {'decay': 4}, 'regular': {'code': name},
                         'is': {'returns': returns, 'sharpe': 1, 'bookSize': 20000}})
+
+
+class FitnessTests(unittest.TestCase):
+    def test_turnover_floor_and_missing_measurements(self):
+        m=dict(sharpe=2,returns=.08,turnover=.40,checks=[
+            dict(name='LOW_FITNESS',limit=1,result='FAIL')])
+        info=fitness_room(m)
+        self.assertAlmostEqual(info['turnoverAtLimit'],.32)
+        self.assertAlmostEqual(info['returnsAtLimit'],.1)
+        self.assertAlmostEqual(info['sharpeAtLimit'],np.sqrt(5))
+        self.assertAlmostEqual(info['atTurnoverFloor'],1.6)
+        self.assertEqual(info['verdict'],'FAIL')
+        floor=fitness_room(dict(m,turnover=.08,returns=.015))
+        self.assertIsNone(floor['turnoverAtLimit'])
+        self.assertEqual(floor['atTurnoverFloor'],floor['implied'])
+        for changes in [dict(checks=[]),dict(returns=-.03),dict(turnover=None),dict(sharpe=0)]:
+            self.assertIsNone(fitness_room({**m,**changes}))
+
+    def test_multiplicative_changes_even_without_daily_pnl(self):
+        a,b=version('a',.1),version('b',.08)
+        for job,s,t in [(a,1.8,.5),(b,1.6,.1)]:
+            job['detail']['is'].update(sharpe=s,turnover=t,checks=[dict(name='LOW_FITNESS',limit=1)])
+        result=compare_jobs(a,b,[])
+        ratio=result['fitnessRatio']
+        self.assertEqual(ratio['turnover'],2)
+        self.assertAlmostEqual(ratio['combined'],ratio['sharpe']*ratio['returns']*ratio['turnover'])
+        self.assertIn('missingDailyPnl',result)
+        b['detail']['settings']['decay']=1
+        self.assertNotIn('fitnessRatio',compare_jobs(a,b,[]))
 
 
 class PortfolioIncrementTests(unittest.TestCase):
