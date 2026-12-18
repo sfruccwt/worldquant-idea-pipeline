@@ -168,13 +168,17 @@ def admission_turns(jobs, check_available, *, refill=False):
     if refill:
         # One local review makes progress even if another simulation finishes every turn.
         local = local[:1]
-    for job in [*local, None]:
+    running = [row for row in jobs if row['state'] == 'running']
+    for index, job in enumerate([*local, None]):
         now = time.time()
         if check_available(now):
             turn = next_correlation_check(jobs, now)
             if turn is not None:
                 yield turn
         if job is not None:
+            # Do not let a long sequence of portfolio comparisons delay a due simulation poll.
+            if index and any(not research.brain.simulation_poll_wait(row) for row in running):
+                break
             yield job
 
 
@@ -419,6 +423,28 @@ def dispatch_queue(jobs, scoped, active_idea, now):
             and now >= job.get('dispatchDue', 0)]
 
 
+def fill_slots(jobs, scoped, active_idea, slots, drain_at):
+    """Fill vacant slots once and return the login recheck time on an authentication rejection."""
+    allocation = load('slot-allocation.json', {'slots': 0})
+    free = min(slots, allocation['slots']) - sum(job['state'] in ACTIVE for job in jobs)
+    if free <= 0:
+        return None
+    if allocation.get('shutdown'):
+        drain_at = min(drain_at, datetime.fromisoformat(allocation['shutdown']['drainAt']).timestamp())
+    ready = dispatch_queue(jobs, scoped, active_idea, time.time())
+    priority = set(allocation.get('priority', []))
+    ready.sort(key=lambda job: job['id'] not in priority)
+    for job in ready[:free]:
+        if time.time() >= drain_at or dispatch.stopped():
+            break
+        dispatch.send(job, jobs)
+        if authentication_rejection(job):
+            return time.time() + max(30, dispatch.retry(job['dispatch']))
+        if job['state'] in {'sending', 'uncertain', 'throttled'}:
+            break
+    return None
+
+
 def simulation_history(account):
     """Refresh tested requests from a complete simulation history, never an ACTIVE-only page."""
     cache = load('consultant-history.json', {})
@@ -538,9 +564,17 @@ def run(batch=None):
         refill = (can_open and not enough and not dispatch.stopped()
                   and sum(job['state'] in ACTIVE for job in jobs) < slots
                   and bool(dispatch_queue(jobs, scoped, active_idea, time.time())))
+        filled = False
         for job in admission_turns(jobs, lambda now: now >= next_check, refill=refill):
             if login_check_at is not None or time.time() >= pause_at:
                 break
+            # Leave a due /check first so a 401 still stops dispatch. An unlimited run can
+            # start the next simulations before the slow local review of a finished Alpha.
+            if refill and not filled and view['target'] is None and time.time() < next_check:
+                filled = True
+                login_check_at = fill_slots(jobs, scoped, active_idea, slots, drain_at)
+                if login_check_at is not None:
+                    break
             if evaluate_admission(job, get, allow_platform_check=time.time() >= next_check, jobs=jobs):
                 if job['admission']['status'] == 'admitted':
                     print('ADMITTED', job['id'], job['alpha'], 'V4', flush=True)
@@ -574,20 +608,8 @@ def run(batch=None):
         save('checkpoint.json', view)
         if draining:
             handoff_current_round(view)
-        if can_open and not enough and not draining and not dispatch.stopped():
-            free = max(0, slots - len(view['inflight']))
-            ready = dispatch_queue(jobs, scoped, active_idea, time.time())
-            priority = set(allocation.get('priority', []))
-            ready.sort(key=lambda job: job['id'] not in priority)
-            for job in ready[:free]:
-                if time.time() >= drain_at:
-                    break
-                dispatch.send(job, jobs)
-                if authentication_rejection(job):
-                    login_check_at = time.time() + max(30, dispatch.retry(job['dispatch']))
-                    break
-                if job['state'] in {'sending', 'uncertain', 'throttled'}:
-                    break
+        if not filled and can_open and not enough and not draining and not dispatch.stopped():
+            login_check_at = fill_slots(jobs, scoped, active_idea, slots, drain_at)
         time.sleep(3)
 
 

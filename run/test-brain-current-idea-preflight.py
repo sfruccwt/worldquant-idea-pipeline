@@ -580,6 +580,94 @@ class AutomaticAdmissionTests(unittest.TestCase):
         self.assertEqual(campaign.dispatch_queue(jobs, {'three'}, 'current', 150.), [later])
         self.assertEqual(campaign.dispatch_queue(jobs, None, None, 150.), jobs)
 
+    def test_poll_due_during_comparison_waits_only_for_the_due_check(self):
+        first, second, waiting = [self.measured(k) for k in ('first', 'second', 'waiting')]
+        waiting.update(admission=dict(status='pending', coexistenceChecked=True), checkDue=75.)
+        running = dict(id='running', state='running',
+                       dispatch={'at': '1970-01-01T00:00:00Z', 'headers': {'retry-after': '90'}})
+        jobs = [first, second, waiting, running]
+        with patch.object(campaign.time, 'time', return_value=70.) as clock:
+            turns = campaign.admission_turns(jobs, lambda now: now >= 75.)
+            self.assertIs(next(turns), first)
+            clock.return_value = 91.
+            self.assertIs(next(turns), waiting)
+            self.assertEqual(list(turns), [])
+            first['admission'] = {'status': 'rejected'}
+            self.assertEqual(list(campaign.admission_turns(jobs, lambda now: False)), [second])
+            clock.return_value = 80.
+            first.pop('admission')
+            self.assertEqual(list(campaign.admission_turns(jobs, lambda now: False)), [first, second])
+
+    def test_fill_slots_uses_current_allocation_and_stops_on_ambiguous_receipt(self):
+        allocation = {'slots': 2, 'priority': ['last']}
+        jobs = [dict(id=k, family='test', state='planned') for k in ('first', 'next', 'last')]
+        jobs.append(dict(id='live', state='running'))
+        sent = []
+
+        def send(job, _jobs):
+            sent.append(job['id'])
+            job['state'] = 'uncertain'
+
+        with (patch.object(campaign, 'load', return_value=allocation),
+              patch.object(campaign.dispatch, 'stopped', return_value=False),
+              patch.object(campaign.dispatch, 'send', side_effect=send)):
+            campaign.fill_slots(jobs, None, 'test', 8, float('inf'))
+            self.assertEqual(sent, ['last'])
+            campaign.fill_slots(jobs, None, 'test', 8, float('inf'))
+            self.assertEqual(sent, ['last'])
+            allocation['slots'] = 8
+            allocation['shutdown'] = {'drainAt': '1970-01-01T00:00:00Z'}
+            campaign.fill_slots(jobs, None, 'test', 8, float('inf'))
+            self.assertEqual(sent, ['last'])
+            allocation.pop('shutdown')
+            campaign.fill_slots(jobs, None, 'test', 8, float('inf'))
+            self.assertEqual(sent, ['last', 'first'])
+
+    def test_unlimited_run_refills_after_due_check_before_local_review(self):
+        for target in (None, 1):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                visits = []
+                waiting = self.measured('waiting')
+                waiting.update(admission=dict(status='pending', coexistenceChecked=True))
+                planned = [dict(proposal(k, 'rank(open)'), state='planned', request=request('rank(open)'))
+                           for k in ('one', 'two', 'three')]
+                campaign.research.write(root / 'results-state.json', [waiting, self.measured('local'), *planned])
+                campaign.research.write(root / 'slot-allocation.json', {'slots': 2})
+
+                def admit(job, get, *_args, **kwargs):
+                    visits.append(job['id'])
+                    self.assertEqual(kwargs['allow_platform_check'], job['id'] == 'waiting')
+                    if job['id'] == 'waiting':
+                        return dict(status='pending', coexistenceChecked=True, fullCheck=get('/alphas/waiting/check'))
+                    return dict(status='pending', coexistenceChecked=True)
+
+                def send(job, _jobs):
+                    visits.append(job['id'])
+                    job['state'] = 'running'
+
+                with (patch.object(campaign, 'HERE', root), patch.object(campaign, 'TARGET', target),
+                      patch.object(campaign, 'simulation_history', return_value={}),
+                      patch.object(campaign, 'sample_activity', return_value={'accountActivity': {'httpStatus': 200}}),
+                      patch.object(campaign, 'register', return_value=[]),
+                      patch.object(campaign.reserve, 'reference', return_value=([{'id': 'old', 'author': 'owner'}], [])),
+                      patch.object(campaign.reserve, 'refresh_submitted'),
+                      patch.object(campaign.reserve, 'admit', side_effect=admit),
+                      patch.object(campaign.research, 'get', return_value={'body': {'id': 'owner'}}),
+                      patch.object(campaign.research, 'api', return_value={'status': 200, 'body': ''}) as api,
+                      patch.object(campaign.dispatch, 'stopped', return_value=False),
+                      patch.object(campaign.dispatch, 'save'),
+                      patch.object(campaign.dispatch, 'send', side_effect=send),
+                      patch.object(campaign.time, 'time', return_value=1000),
+                      patch.object(campaign.time, 'sleep', side_effect=StopIteration)):
+                    with self.assertRaises(StopIteration):
+                        campaign.run()
+                    api.assert_called_once_with('/alphas/waiting/check')
+                if target is None:
+                    self.assertEqual(visits, ['waiting', 'one', 'two', 'local'])
+                else:
+                    self.assertEqual(visits, ['waiting', 'local', 'one', 'two'])
+
     def test_end_of_local_round_checks_due_time_again_and_honors_longer_wait(self):
         waiting, fresh = [self.measured(k) for k in ('waiting', 'fresh')]
         waiting.update(admission=dict(status='pending', coexistenceChecked=True), checkDue=31.)
