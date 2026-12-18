@@ -501,8 +501,13 @@ def allocation_time(jobs, changes, until):
             duration = (min(right,stamp(part['end'])) - max(left,stamp(part['start']))).total_seconds()
             if duration > 0:
                 part['gapSeconds'][kind] += duration
+    allocated = [s for s in segments if s['slots']]
     total.update(segments=segments,capacitySeconds=capacity,occupiedSeconds=busy,
-                 utilization=busy/capacity if capacity else None)
+                 utilization=busy/capacity if capacity else None,
+                 unallocatedSeconds=sum(s['seconds'] for s in segments if not s['slots']),
+                 allocatedSeconds=sum(s['seconds'] for s in allocated),
+                 allocatedEmptySeconds=sum(s['byConcurrencySeconds'].get(0,0) for s in allocated),
+                 allocatedGapSeconds=dict(sum((s['gapSeconds'] for s in allocated), Counter())))
     del total['slots']
     return total
 

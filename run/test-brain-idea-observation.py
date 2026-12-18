@@ -426,6 +426,23 @@ class Observation(TestCase):
         self.assertAlmostEqual(t['utilization'],.45)
         self.assertIsNone(new['firstFillSeconds'])
 
+    def test_paused_interval_is_not_idle_allocated_time(self):
+        a,b = sample('a'),sample('b')
+        b['dispatch']['at'] = '2026-12-18T02:03:15Z'
+        b['progress']['at'] = END
+        plan = [dict(asOf=START,slots=3),dict(asOf='2026-12-18T02:01:30Z',slots=0),
+                dict(asOf='2026-12-18T02:03:00Z',slots=8)]
+        timing = report([a,b],slots=plan)['timing']
+        self.assertEqual(timing['seconds'],240)
+        self.assertEqual(timing['unallocatedSeconds'],90)
+        self.assertEqual(timing['allocatedSeconds'],150)
+        self.assertEqual(timing['allocatedEmptySeconds'],25)
+        self.assertEqual(timing['gapSeconds'],{'sameFamily':115})
+        self.assertEqual(timing['allocatedGapSeconds'],{'sameFamily':25})
+        self.assertEqual(timing['capacitySeconds'],750)
+        self.assertIsNone(timing['segments'][1]['utilization'])
+        self.assertAlmostEqual(timing['utilization'],125/750)
+
     def test_empty_time_and_distinct_cohorts(self):
         a,b,c=sample(),sample('b'),sample('c')
         b['family']=c['family']='other'
