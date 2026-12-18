@@ -18,7 +18,7 @@ from brain_idea_evidence import (compare_basket, compare_jobs, daily_bp, mean_sp
                                  personal_pool, portfolio_increment, basket_increments, fitness_room, admission_stress)
 from brain_idea_feedback import (brief, feedback_entry, missing_guard_hint, read_feedback,
                                  history_concentrations, recurring_guards, sign_comparisons, masked_event_hints,
-                                 linked_sign_controls, opposite_group_hints, event_rank_hints)
+                                 linked_sign_controls, opposite_group_hints, event_rank_hints, hold_period_controls)
 from brain_simulation_usage import in_flight_time
 
 
@@ -263,6 +263,46 @@ class MaskedEventTests(unittest.TestCase):
                         ('a>=0.5','b>=0.5'),('a>=0.5','x*a>=0.5')]:
             version=code.replace(old,new)
             self.assertFalse(event_rank_hints([dict(id='v',formula=version)]), version)
+
+    def test_event_horizon_counts_nonzero_events_instead_of_weighted_values(self):
+        source = ('s = ts_decay_linear(v, 7); if_else(ts_count_nans(g, 33)==0, '
+                  'trade_when(or(v!=0,s==0),s,-1),NaN)')
+        draft = dict(id='v', formula=source)
+        [controls] = hold_period_controls([draft])
+        self.assertEqual(draft['formula'], source)
+        self.assertEqual(controls['days'], 7)
+        self.assertEqual(controls['eventOnly']['proposedFormula'],
+                         's=ts_decay_linear(v,7);held_event=v!=0;'
+                         'if_else(ts_count_nans(g,33)==0,trade_when(held_event,s,-1),NaN)')
+        self.assertIn('if_else(ts_sum(if_else(held_event,1,0),7)>0,trade_when(held_event,s,-1),0)',
+                      controls['eventWindow']['proposedFormula'])
+        for key in ('eventOnly','eventWindow'):
+            self.assertFalse(hold_period_controls([dict(draft,formula=controls[key]['proposedFormula'])]))
+        for old,new in [('or(v!=0','or(raw!=0'),('s==0','s<0'),('trade_when','if_else'),
+                        ('s =','held_event=g;s ='),(',NaN)',',0)'),('-1)','exit)'),
+                        ('-1),NaN)','-1)+v,NaN)')]:
+            self.assertFalse(hold_period_controls([dict(draft,formula=source.replace(old,new))]))
+
+    def test_explicit_event_window_precedes_grouping_and_removes_unused_mean(self):
+        code = ('a=ts_mean(flow,5);on=or(flow!=0,a==0);h=trade_when(on,flow,-1);'
+                'p=if_else(ts_count_nans(x,10)==0,h,NaN);group_mean(p,1,industry)')
+        [hint] = hold_period_controls([dict(id='v',formula=code)])
+        self.assertEqual(hint['eventWindow']['proposedFormula'],
+                         'on=flow!=0;h=trade_when(on,flow,-1);p=if_else(ts_count_nans(x,10)==0,'
+                         'if_else(ts_sum(if_else(on,1,0),5)>0,h,0),NaN);group_mean(p,1,industry)')
+        self.assertNotIn('ts_mean', hint['eventOnly']['proposedFormula'])
+
+    def test_nested_reduction_is_held_fixed_and_operator_headroom_is_reported(self):
+        from brain_formula_preflight import operator_count
+        nested = 'trade_when(or(on,h*t<0),if_else(on,a,0.5*h),-1)'
+        code = ('a=ts_mean(v,7);on=or(v!=0,a==0);h=trade_when(on,a,-1);'
+                f'if_else(ts_count_nans(g,33)==0,{nested},NaN)')
+        code += '+close' * (64 - operator_count(code))
+        [hint] = hold_period_controls([dict(id='v',formula=code)])
+        self.assertIn(nested, hint['eventWindow']['proposedFormula'])
+        self.assertTrue(hint['eventOnly']['withinLimit'])
+        self.assertFalse(hint['eventWindow']['withinLimit'])
+        self.assertEqual(hint['eventWindow']['operatorsAfter'], 66)
 
 
 class PortfolioIncrementTests(unittest.TestCase):

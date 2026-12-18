@@ -439,6 +439,68 @@ def opposite_group_hints(proposals):
     return hints
 
 
+def hold_period_controls(proposals):
+    """Separate a zero moving average from an entire lookback with no new event."""
+    from brain_formula_preflight import tokens, operator_count, LIMIT
+
+    def preview(code):
+        count = operator_count(code)
+        return dict(proposedFormula=code, operatorsAfter=count, withinLimit=count <= LIMIT)
+
+    controls = []
+    for row in proposals:
+        source = row.get('formula') or ''
+        if 'trade_when' not in source:
+            continue
+        code = ''.join(t[0] for t in tokens(source))
+        for match in re.finditer(r'\b(\w+)=(?:ts_decay_linear|ts_mean)\((\w+),(\d+)\);', code):
+            target, signal, days = match.groups()
+            test = f'or({signal}!=0,{target}==0)'
+            rest = code[match.end():]
+            if rest.count(test) != 1:
+                continue
+            alias = re.match(r'(\w+)=' + re.escape(test) + ';', rest)
+            if alias:
+                event = alias[1]
+                if f'trade_when({event},' not in rest:
+                    continue
+                rest = rest.replace(test, f'{signal}!=0')
+            else:
+                event = 'held_event'
+                if f'trade_when({test},' not in rest or re.search(r'\bheld_event\b', code):
+                    continue
+                rest = f'{event}={signal}!=0;' + rest.replace(test, event)
+            # Apply the zero before any later group transform, inside the existing coverage guard.
+            items = tokens(rest)
+            for i,t in enumerate(items):
+                if t[0] != 'if_else':
+                    continue
+                args,end = call_arguments(items, i)
+                if len(args) != 3 or args[2].lower() != 'nan' or not args[0].startswith('ts_count_nans('):
+                    continue
+                guard, value, missing = args
+                if value.startswith('trade_when('):
+                    trade, stop = call_arguments(tokens(value), 0)
+                    if stop != len(value) or len(trade) != 3 or trade[2] != '-1':
+                        continue
+                    if trade[0] != event and not (trade[0].startswith(f'or({event},') and
+                                                  trade[1].startswith(f'if_else({event},')):
+                        continue
+                elif not re.fullmatch(r'\w+', value) or not re.search(
+                        rf'\b{value}=trade_when\({event},\w+,-1\);', rest[:t.start()]):
+                    continue
+                # A last-event-only rule can use the moving average solely as a reset test.
+                used = re.search(r'\b' + re.escape(target) + r'\b', rest)
+                head = code[:match.end() if used else match.start()]
+                active = f'ts_sum(if_else({event},1,0),{days})>0'
+                capped = f'if_else({guard},if_else({active},{value},0),{missing})'
+                controls.append(dict(id=row['id'], signal=signal, days=int(days), zeroTest=test,
+                                     eventOnly=preview(head+rest),
+                                     eventWindow=preview(head+rest[:t.start()]+capped+rest[end:])))
+                break
+    return controls
+
+
 def event_rank_hints(proposals):
     """Keep the rank population fixed and preview zero on days without an event."""
     from brain_formula_preflight import tokens, operator_count, LIMIT
@@ -689,6 +751,7 @@ def main():
                         'linkedSignControls': linked_sign_controls(proposals),
                         'maskedEventHints': masked_event_hints(proposals),
                         'eventRankHints': event_rank_hints(proposals),
+                        'holdPeriodControls': hold_period_controls(proposals),
                         'oppositeGroupHints': opposite_group_hints(proposals),
                         'historyConcentrations': history_concentrations(jobs, proposals)}
         else:
