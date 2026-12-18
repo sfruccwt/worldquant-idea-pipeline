@@ -406,7 +406,7 @@ def check_flow(jobs, until, minutes):
 
 
 def check_contention(jobs, until):
-    """Compare due-order estimates with the odd turns reserved for the oldest due version."""
+    """Report the historical alternate-turn schedule as a comparison only."""
     end = datetime.fromisoformat(until).timestamp()
     events = []
     recent = []
@@ -452,7 +452,7 @@ def check_contention(jobs, until):
             step = max(30, cadence)
             estimate = max(next_allowed, recent[-1]+step) - end + ahead*step
         rows.append(dict(version=k, nextAttempt=n, pastDue=end-due, **opportunities(due,k),
-                         position=ahead+1, oldestByRequest=first_odd+2*ahead,
+                         position=ahead+1, alternateTurnEstimate=first_odd+2*ahead,
                          spacingSeconds=next_allowed-end+ahead*30,
                          estimatedSeconds=estimate))
     return dict(last15Minutes=opportunities(end-900), overdue=rows, recordedRequests=recorded,
@@ -488,6 +488,21 @@ def correlation_paths(rows):
     return paths
 
 
+def warning_records(jobs):
+    """Preserve both the platform wording and the numeric fields for each warning."""
+    def warnings(rows):
+        return [r for r in rows if r.get('result') == 'WARNING']
+    result = {}
+    for job in jobs:
+        data = job.get('detail') or job.get('returnedDetail') or {}
+        simulation = warnings((data.get('is') or {}).get('checks', []))
+        receipts = [{'at': h.get('at'), 'warnings': items} for h in job.get('checkHistory', [])
+                    if (items := warnings(checks_from(h.get('response') or {})))]
+        if simulation or receipts:
+            result[job['id']] = dict(alpha=job.get('alpha'), simulation=simulation, checks=receipts)
+    return result
+
+
 def check_report(jobs, until):
     rows = [item for job in jobs if (item := check_observation(job, until))]
     attempts = [record for row in rows for record in row['verdicts']]
@@ -511,7 +526,7 @@ def check_report(jobs, until):
                            openSeconds=distribution(r.get('openSeconds') for r in group),
                            pastDue=distribution(x for x in elapsed if x >= 0),
                            untilDue=distribution(-x for x in elapsed if x < 0))
-    return dict(requests=sum(r['attempts'] for r in rows), versions=sum(r['attempts']>0 for r in rows),
+    return dict(warnings=warning_records(jobs), requests=sum(r['attempts'] for r in rows), versions=sum(r['attempts']>0 for r in rows),
                 throttled=check_throttles(jobs), windows=check_windows(jobs, until),
                 emptyRechecks=empty_rechecks(jobs), afterThreeEmpty=after_three_empty(jobs),
                 flow=[check_flow(jobs, until, m) for m in (15,30,60)],

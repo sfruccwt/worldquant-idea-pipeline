@@ -3,7 +3,6 @@
 import importlib.util
 import argparse
 from datetime import datetime, timezone
-from heapq import nlargest
 import msvcrt
 import os
 from pathlib import Path
@@ -16,6 +15,8 @@ RUN = HERE.parents[1] / 'run'
 sys.path.insert(0, str(RUN))
 from brain_data import OUTPUT as OUT
 import brain_consultant as v4
+import brain_check_queue as checks
+import brain_idea_opening as scheduler
 import brain_parallel_reserve as reserve
 from brain_idea_feedback import enhancement_todos, feedback_entry
 from brain_idea_opening import (DEFAULT_STATE, active_assignment, admission_pending, campaign_results,
@@ -88,7 +89,8 @@ def progress(jobs, baseline, slots, active_idea=None):
     return {'at': research.now(), 'target': target, 'admitted': admitted, 'sharedAdmitted': shared,
             'targetReached': target is not None and len(shared) >= target, 'removedCombinations': len(removed),
             'netCampaignIncrease': len(admitted) - len(removed), 'slots': slots,
-            'activeIdea': active_idea,
+            'activeIdea': active_idea, 'pipeline': 'V4.1',
+            'checkQueue': checks.health(jobs, time.time()),
             **({'roundFeedback': feedback_entry(HERE / 'results-state.json', active_idea, jobs)} if active_idea else {}),
             **result_counts(jobs),
             'completed': sum(job['state'] == 'complete' for job in jobs),
@@ -114,6 +116,8 @@ def resume_check_time(jobs):
     due = 0
     for job in jobs:
         receipt = (job.get('admission') or {}).get('fullCheck') or {}
+        for probe in job.get('correlationProbes', []):
+            due = max(due, checks.seconds(probe['at']) + max(30, probe.get('retryAfter') or 0))
         history = job.get('checkHistory') or []
         last = history[-1] if history else {}
         at = last.get('at') or receipt.get('at')
@@ -140,63 +144,8 @@ def timed_check(path):
     return response
 
 
-def empty_check_at(row):
-    receipt = (row.get('admission') or {}).get('fullCheck') or {}
-    history = row.get('checkHistory') or []
-    if (receipt.get('status') == 200 and receipt.get('body') == '' and dispatch.retry(receipt) > 0
-            and history and history[-1].get('status') == 200 and not history[-1].get('verdicts')):
-        return datetime.fromisoformat(history[-1]['at']).timestamp()
-    return None
-
-
-def first_check_candidate(row, history):
-    if any(h.get('status') != 429 for h in history):
-        return False
-    detail = (row.get('detail') or {}).get('is') or {}
-    return v4.decision(detail.get('checks') or [], simulation=True) == 'passed'
-
-
-def awaiting_first_response(row):
-    """Full simulation verdict, with no check yet or only throttled requests."""
-    receipt = (row.get('admission') or {}).get('fullCheck')
-    return (not receipt or receipt.get('status') == 429) and first_check_candidate(row, row.get('checkHistory') or [])
-
-
-def first_check_slot(jobs, position, candidate):
-    """Use a spare even turn only for a candidate already due at the last eighth turn."""
-    recent = nlargest(6, ((h, row, i) for row in jobs for i, h in enumerate(row.get('checkHistory') or [])),
-                      key=lambda item: item[0]['at'])
-    offset = position % 8
-    if offset:
-        previous = recent[offset - 1][0]
-        start = datetime.fromisoformat(previous['at']).timestamp() - (previous.get('elapsedSeconds') or 0)
-        if candidate.get('checkDue', 0) > start:
-            return False
-    # Only positions n-2, n-4 and n-6 could have used this opportunity.
-    return not any(first_check_candidate(row, row['checkHistory'][:i]) for _, row, i in recent[1::2])
-
-
 def next_correlation_check(jobs, now):
-    """Reserve at least every other check for the oldest due version."""
-    ready = [row for row in jobs if (row.get('admission') or {}).get('coexistenceChecked')
-             and row['admission']['status'] in ('pending', 'deferred') and row.get('checkDue', 0) <= now]
-    oldest = min(ready, key=lambda row: row.get('checkDue', 0), default=None)
-    position = 1 + sum(len(row.get('checkHistory') or []) for row in jobs)
-    if len(ready) < 2 or position % 2:
-        return oldest
-
-    waiting = [(at, row) for row in ready
-               if (at := empty_check_at(row)) is not None and 900 <= now - at < 1800]
-    # Only the regular eighth turn can postpone a nonurgent recheck.
-    if position >= 8 and (not waiting or position % 8 == 0 and len(waiting) == 1 and now - waiting[0][0] < 1500):
-        first = min((row for row in ready if awaiting_first_response(row)),
-                    key=lambda row: row.get('checkDue', 0), default=None)
-        if first is not None and first is not oldest:
-            recent = sum(1 for row in jobs
-                         if (at := empty_check_at(row)) is not None and 0 <= now - at < 300)
-            if recent < 3 and first_check_slot(jobs, position, first):
-                return first
-    return min(waiting, key=lambda pair: pair[0])[1] if waiting else oldest
+    return checks.choose(jobs, now)
 
 
 def admission_turns(jobs, check_available, *, refill=False):
@@ -243,7 +192,7 @@ def evaluate_admission(job, get, *, allow_platform_check=True, jobs=()):
         return False
     if allow_platform_check:
         turn = next_correlation_check(jobs, now)
-        allow_platform_check = turn is None or turn is job
+        allow_platform_check = not jobs or turn is job
     if not allow_platform_check and previous.get('coexistenceChecked'):
         return False
     history = job.get('checkHistory')
@@ -263,6 +212,8 @@ def evaluate_admission(job, get, *, allow_platform_check=True, jobs=()):
     if receipt:
         attempt = check_attempt(receipt, research.now())
         # Refreshing submitted references and comparing curves can cross a recheck boundary.
+        attempt['representative'] = (not checks.warning_names(job)
+                                     and v4.decision(detail['is'].get('checks', []), simulation=True) == 'passed')
         attempt['selectedAt'] = datetime.fromtimestamp(now, timezone.utc).isoformat()
         job.setdefault('checkHistory', []).append(attempt)
     job['consultantProfile'] = outcome.get('consultantProfile') or v4.profile(
@@ -273,6 +224,8 @@ def evaluate_admission(job, get, *, allow_platform_check=True, jobs=()):
         if job['checkAttempts'] >= 4:
             outcome['status'] = 'deferred'
             delay = 900
+        if receipt and job['checkAttempts'] <= len(job['checkHistory']):
+            delay = checks.delay(job['checkHistory'])
     job['checkDue'] = time.time() + max(delay, dispatch.retry(receipt))
     return True
 
@@ -465,10 +418,14 @@ def dispatch_queue(jobs, scoped, active_idea, now):
 
 
 def fill_slots(jobs, scoped, active_idea, slots, drain_at):
-    """Fill vacant slots once and return the login recheck time on an authentication rejection."""
     allocation = load('slot-allocation.json', {'slots': 0})
     free = min(slots, allocation['slots']) - sum(job['state'] in ACTIVE for job in jobs)
-    if free <= 0:
+    if OPENING_STATE is not None:
+        current = active_assignment(OPENING_STATE, HERE)
+        if not current or current['family'] != active_idea:
+            return None
+        free = min(free, scheduler.budget(current, jobs)['remaining'])
+    if free <= 0 or checks.health(jobs, time.time())['pauseSimulations']:
         return None
     if allocation.get('shutdown'):
         drain_at = min(drain_at, datetime.fromisoformat(allocation['shutdown']['drainAt']).timestamp())
@@ -484,6 +441,22 @@ def fill_slots(jobs, scoped, active_idea, slots, drain_at):
         if job['state'] in {'sending', 'uncertain', 'throttled'}:
             break
     return None
+
+
+def finish_capped(opening, jobs):
+    own = [r for r in jobs if r['family'] == opening['family']]
+    if any(admission_pending(r) and not (r.get('admission') or {}).get('coexistenceChecked') for r in own):
+        return False
+    with scheduler.transaction(OPENING_STATE) as state:
+        current = scheduler.current(state, HERE)
+        if not current or current['id'] != opening['id']:
+            return False
+        for row in own:
+            if row['state'] in {'planned', 'throttled'}:
+                row.update(state='superseded', disposition='单题有效回测预算已用完')
+        dispatch.save(jobs)
+        scheduler.close(state, HERE, '达到单题有效回测上限，保留已完成回执与待核验版本')
+    return True
 
 
 def simulation_history(account):
@@ -550,7 +523,7 @@ def run(batch=None):
 
     def get(path):
         nonlocal next_check, login_check_at
-        if path.endswith('/check'):
+        if path.endswith('/check') or '/correlations/' in path:
             response = timed_check(path)
             next_check = time.time() + max(30, dispatch.retry(response))
             if response.get('status') == 401:
@@ -558,6 +531,7 @@ def run(batch=None):
             return response
         return research.get(path)
 
+    last_opening = object()
     while True:
         allocation = load('slot-allocation.json', {'slots': 0})
         opening = active_assignment(OPENING_STATE, HERE) if OPENING_STATE is not None else None
@@ -583,6 +557,19 @@ def run(batch=None):
             can_open = False
         view = progress(jobs, baseline, slots, active_idea)
         enough = view['targetReached']
+        if OPENING_STATE is not None and last_opening != active_idea and not draining:
+            last_opening = active_idea
+            closed = {x.get('family') for x in scheduler.read(OPENING_STATE, scheduler.empty_state())['openings']
+                      if x['phase'] == 'closed' and x.get('closedBudget')
+                      and workdir_key(x['workdir']) == workdir_key(HERE)}
+            stale = [r for r in jobs if r['state'] in {'planned', 'throttled'} and r['family'] in closed]
+            if stale:
+                for row in stale:
+                    row.update(state='superseded', disposition='本题已收口')
+                dispatch.save(jobs)
+            waiting_parents = [w for w in waiting_parents if w['family'] not in closed]
+        if opening and not scheduler.budget(opening, jobs)['remaining']:
+            can_open = False
         if can_open and not enough and not draining and not dispatch.stopped():
             batches = [batch] if batch else sorted(HERE.glob('batch-*.json'))
             if opening:
@@ -602,11 +589,26 @@ def run(batch=None):
                     job['reconcileDue'] = time.time() + 90
                 if job['state'] in {'running', 'awaiting_detail'}:
                     dispatch.receive(job, jobs)
+        health = checks.health(jobs, time.time())
+        if health['pauseSimulations']:
+            slots = 0
+        if (health['unresolvedSince'] is not None and not draining and login_check_at is None
+                and time.time() >= next_check and not dispatch.stopped()
+                and (health['pauseSimulations'] or next_correlation_check(jobs, time.time()) is None)):
+            probe = checks.diagnostic(jobs, health, time.time())
+            if probe:
+                row, kind = probe
+                receipt = get(f"/alphas/{row['alpha']}/correlations/{kind}")
+                record = check_attempt(receipt, research.now())
+                record.update(kind=kind, since=health['unresolvedSince'])
+                row.setdefault('correlationProbes', []).append(record)
+                dispatch.save(jobs)
         refill = (can_open and not enough and not dispatch.stopped()
                   and sum(job['state'] in ACTIVE for job in jobs) < slots
                   and bool(dispatch_queue(jobs, scoped, active_idea, time.time())))
         filled = False
-        for job in admission_turns(jobs, lambda now: now >= next_check, refill=refill):
+        checking = not draining and not dispatch.stopped()
+        for job in admission_turns(jobs, lambda now: checking and now >= next_check, refill=refill):
             if login_check_at is not None or time.time() >= pause_at:
                 break
             # Leave a due /check first so a 401 still stops dispatch. An unlimited run can
@@ -616,20 +618,22 @@ def run(batch=None):
                 login_check_at = fill_slots(jobs, scoped, active_idea, slots, drain_at)
                 if login_check_at is not None:
                     break
-            if evaluate_admission(job, get, allow_platform_check=time.time() >= next_check, jobs=jobs):
+            if evaluate_admission(job, get, allow_platform_check=checking and time.time() >= next_check, jobs=jobs):
                 if job['admission']['status'] == 'admitted':
                     print('ADMITTED', job['id'], job['alpha'], 'V4', flush=True)
                 dispatch.save(jobs)
         view = progress(jobs, baseline, slots, active_idea)
         enough = view['targetReached']
-        settled = not view['inflight'] and not view['pendingAdmissions']
+        settled = not view['inflight'] and not any(
+            admission_pending(row) and not (row.get('admission') or {}).get('coexistenceChecked')
+            for row in jobs)
         if (enough or draining or dispatch.stopped()) and (settled or time.time() >= pause_at):
             if not draining and not view['inflight'] and login_check_at is None:
                 reserve.refresh_submitted(research.get)
             save('reserve-readback.json', snapshot(*reserve.reference()))
             view = progress(jobs, baseline, slots, active_idea)
             view['waitingParents'] = waiting_parents
-            complete = view['targetReached'] and not view['inflight'] and not view['pendingAdmissions']
+            complete = view['targetReached'] and settled
             if draining or dispatch.stopped() or complete:
                 view['phase'] = 'completed' if complete else 'paused'
                 if not complete:
@@ -640,6 +644,18 @@ def run(batch=None):
                 research.api(None)
                 return
         view['phase'] = 'draining' if draining else 'running'
+        if opening and not draining and not dispatch.stopped():
+            info = view['budget'] = scheduler.budget(opening, jobs)
+            if info['reviewDue']:
+                view['phase'] = 'awaiting_research_review'
+            if info['exhausted'] and not info['inflight'] and login_check_at is None:
+                if finish_capped(opening, jobs):
+                    waiting_parents = []
+                    view['phase'] = 'research_closed'
+                    view['queued'] = [r['id'] for r in jobs if r['state'] in {'planned', 'throttled'}]
+                    can_open = False
+        if not draining and view['checkQueue']['pauseSimulations']:
+            view.update(phase='waiting_for_correlations', slots=0)
         if login_check_at is not None:
             view['phase'] = 'waiting_for_login'
             can_open = False
@@ -662,6 +678,8 @@ if __name__ == '__main__':
     parser.add_argument('--finish-batch', type=Path)
     args = parser.parse_args()
     configure_workdir(args.workdir, args.opening_state)
+    if (HERE / 'STOP').exists() and not load('checkpoint.json', {}).get('inflight'):
+        parser.exit(0, '生产已人工暂停，未连接平台。\n')
     batch = (HERE / args.finish_batch).resolve() if args.finish_batch else None
     if batch and (batch.parent != HERE or not batch.match('batch-*.json') or not batch.is_file()):
         parser.error('--finish-batch requires an existing batch in this run directory')

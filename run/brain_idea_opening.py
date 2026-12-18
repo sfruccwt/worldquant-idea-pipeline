@@ -202,17 +202,46 @@ def admission_pending(job):
             or previous.get('status') == 'ineligible')
 
 
-def unfinished(workdir, family=None):
+REVIEW_AT = 30
+HARD_LIMIT = 60
+
+
+def budget(opening, jobs):
+    family = opening['family']
+    own = [r for r in jobs if r.get('family') == family]
+    used = opening.get('carried', 0) + sum(r['state'] == 'complete' for r in own)
+    live = sum(r['state'] in UNSETTLED - {'planned', 'throttled'} for r in own)
+    reviewed = bool(opening.get('review'))
+    boundary = HARD_LIMIT if reviewed else REVIEW_AT
+    return dict(used=used, inflight=live, remaining=max(0, boundary - used - live),
+                reviewDue=not reviewed and REVIEW_AT <= used < HARD_LIMIT,
+                exhausted=used >= HARD_LIMIT, limit=HARD_LIMIT)
+
+
+def review(state, workdir, reason):
+    item = current(state, workdir)
+    if not item or item['phase'] != 'researching' or not reason.strip():
+        raise ValueError('记录继续研究的假说与可改变决策的对照')
+    info = budget(item, campaign_results(workdir))
+    if not info['reviewDue'] or info['inflight']:
+        raise ValueError('只在中期复核点且在途已结清时允许续题')
+    item['review'] = dict(at=now(), reason=reason.strip(), used=info['used'])
+    return item
+
+
+def unfinished(workdir, family=None, *, discard_queue=False, closed=()):
     jobs = campaign_results(workdir)
     if family is not None:
         jobs = [job for job in jobs if job['family'] == family]
     checkpoint = read(Path(workdir) / 'checkpoint.json', {})
-    completed = checkpoint.get('phase') == 'completed'
+    completed = discard_queue or checkpoint.get('phase') == 'completed'
     unsettled_states = UNSETTLED - {'planned', 'throttled'} if completed else UNSETTLED
-    active = [job['id'] for job in jobs if job.get('state') in unsettled_states]
-    pending = [job['id'] for job in jobs if admission_pending(job)]
+    active = [job['id'] for job in jobs if job.get('state') in unsettled_states
+              and not (job.get('family') in closed and job['state'] in {'planned', 'throttled'})]
+    pending = [job['id'] for job in jobs if admission_pending(job)
+               and not (job.get('admission') or {}).get('coexistenceChecked')]
     waiting = [] if completed else checkpoint.get('waitingParents', [])
-    waiting = [item['id'] for item in waiting if family is None or item['family'] == family]
+    waiting = [item['id'] for item in waiting if item['family'] not in closed and (family is None or item['family'] == family)]
     unregistered = []
     if family is not None and not completed:
         registered = {job['id'] for job in jobs}
@@ -237,7 +266,21 @@ def deferred_queue(state, preferred_workdir):
             keys.add(('request', research.request_key(job['request'])))
         return keys
 
+    spent, active_roots = {}, set()
+    roots = {}
+    for item in state['openings']:
+        root = item.get('budgetRoot', item['id'])
+        if item['phase'] != 'closed':
+            active_roots.add(root)
+        if not item.get('family'):
+            continue
+        roots[workdir_key(item['workdir']), item['family']] = root
     for path, jobs in by_path.items():
+        key = workdir_key(path)
+        for job in jobs:
+            root = roots.get((key, job['family']))
+            if root is not None and job['state'] == 'complete':
+                spent[root] = spent.get(root, 0) + 1
         decisions = read(Path(path) / 'enhancement-decisions.json', {})
         for job in jobs:
             if ((job.get('admission') or {}).get('status') == 'admitted'
@@ -256,6 +299,14 @@ def deferred_queue(state, preferred_workdir):
     for path, todo, keys in candidates:
         if keys & (seen | done):
             continue
+        root = roots.get((workdir_key(path), todo['family']))
+        if root is not None:
+            if spent.get(root, 0) >= HARD_LIMIT:
+                continue
+            todo = dict(todo, budgetRoot=root, carried=spent.get(root, 0))
+            if root in active_roots:
+                outstanding.append((path, todo))
+                continue
         seen.update(keys)
         outstanding.append((path, todo))
         active = current(state, path)
@@ -280,7 +331,9 @@ def claim(state, workdir, pools, rng=random):
     checkpoint = read(workdir / 'checkpoint.json', {})
     if checkpoint.get('phase') == 'completed':
         return {'phase': 'completed', 'workdir': str(workdir)}
-    if pending := unfinished(workdir):
+    closed = {x.get('family') for x in state['openings'] if x['phase'] == 'closed'
+              and x.get('closedBudget') and workdir_key(x['workdir']) == workdir_key(workdir)}
+    if pending := unfinished(workdir, closed=closed):
         return {'phase': 'waitingForResults', 'versions': pending}
     opening = {'id': len(state['openings']) + 1, 'workdir': str(workdir),
                'phase': 'offered', 'offeredAt': now()}
@@ -288,6 +341,12 @@ def claim(state, workdir, pools, rng=random):
     if available:
         source_dir, todo = available[0]
         opening.update(source='enhancementTodo', todo=todo, todoWorkdir=source_dir)
+        if 'budgetRoot' in todo:
+            root = todo['budgetRoot']
+            opening.update(budgetRoot=root, carried=todo['carried'])
+            for prior in state['openings']:
+                if prior.get('budgetRoot', prior['id']) == root and prior.get('review'):
+                    opening['review'] = prior['review']
     else:
         if outstanding:
             return {'phase': 'waitingForEnhancementTodos', 'workdirs': list(dict.fromkeys(path for path, _ in outstanding))}
@@ -341,7 +400,9 @@ def close(state, workdir, reason):
         raise ValueError('There is no opening to close')
     if not reason.strip():
         raise ValueError('Record a concrete reason for closing this research')
-    if pending := unfinished(workdir, opening.get('family')):
+    info = budget(opening, campaign_results(workdir)) if opening.get('family') else {}
+    capped = info.get('exhausted') or info.get('reviewDue')
+    if pending := unfinished(workdir, opening.get('family'), discard_queue=capped):
         raise ValueError(f'Settle the active research first: {pending}')
     if opening['source'] == 'enhancementTodo':
         path = Path(opening.get('todoWorkdir', opening['workdir'])) / 'enhancement-decisions.json'
@@ -350,6 +411,8 @@ def close(state, workdir, reason):
                                            'researchWorkdir': opening['workdir'], 'family': opening.get('family'),
                                            'openingId': opening['id']}
         write(path, decisions)
+    if info:
+        opening['closedBudget'] = info
     opening.update(phase='closed', closedAt=now(), reason=reason.strip())
     return opening
 
@@ -360,6 +423,8 @@ def card(material):
 
 def describe(opening, materials):
     result = dict(opening)
+    if opening.get('phase') == 'researching':
+        result['budget'] = budget(opening, campaign_results(opening['workdir']))
     if opening.get('theme'):
         config = read(THEMES)
         result['themeDefinition'] = next(theme for theme in config['themes'] if theme['id'] == opening['theme'])
@@ -437,6 +502,7 @@ def main():
     start = commands.add_parser('begin')
     start.add_argument('--family', required=True)
     start.add_argument('--alpha')
+    commands.add_parser('review').add_argument('--reason', required=True)
     finish = commands.add_parser('close')
     finish.add_argument('--reason', required=True)
     args = parser.parse_args()
@@ -451,6 +517,8 @@ def main():
                     opening = claim(state, args.workdir, pools)
                 elif args.action == 'begin':
                     opening = begin(state, args.workdir, args.family, args.alpha, materials)
+                elif args.action == 'review':
+                    opening = review(state, args.workdir, args.reason)
                 else:
                     opening = close(state, args.workdir, args.reason)
                 result = describe(opening, materials)

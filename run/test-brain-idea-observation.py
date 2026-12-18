@@ -305,10 +305,10 @@ class Observation(TestCase):
         self.assertEqual((info['recentIntervals'],info['medianIntervalSeconds']), (4,60))
         self.assertEqual(info['overdue'],[
             dict(version=k,nextAttempt=n,pastDue=160,attempts=2,versions=1,first=0,fifthOrLater=1,
-                 position=n,oldestByRequest=5+2*n,spacingSeconds=n*30,estimatedSeconds=n*60)
+                 position=n,alternateTurnEstimate=5+2*n,spacingSeconds=n*30,estimatedSeconds=n*60)
             for n,k in enumerate('ab',1)])
 
-    def test_odd_turn_bound_uses_persisted_calls_including_throttles_and_excludes_future_rows(self):
+    def test_alternate_turn_estimate_uses_persisted_calls_including_throttles_and_excludes_future_rows(self):
         jobs = [sample(k,k) for k in ('z','a','b')]
         for j in jobs:
             j.update(checkDue=datetime.fromisoformat(DONE).timestamp(),
@@ -316,7 +316,7 @@ class Observation(TestCase):
         old = sample('old','old')
         def bounds():
             r = check_report(jobs+[old],END)['contention']
-            return r['recordedRequests'],[(e['version'],e['oldestByRequest']) for e in r['overdue']]
+            return r['recordedRequests'],[(e['version'],e['alternateTurnEstimate']) for e in r['overdue']]
         # The admission-only fallback supplies evidence but no checkHistory position.
         self.assertEqual(bounds(), (0,[('z',1),('a',3),('b',5)]))
         old['checkHistory'] = [dict(at=DONE,status=429),

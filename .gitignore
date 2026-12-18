@@ -53,4 +53,6 @@
 !/run/test-brain-consultant.py
 !/docs/Idea管线v4顾问验收.md
 !/run/brain_idea_observation.py
+!/run/brain_check_queue.py
+!/run/test-brain-check-queue.py
 !/run/test-brain-idea-observation.py
