@@ -2,7 +2,7 @@
 
 import importlib.util
 import argparse
-from datetime import datetime
+from datetime import datetime, timezone
 from heapq import nlargest
 import msvcrt
 import os
@@ -254,7 +254,10 @@ def evaluate_admission(job, get, *, allow_platform_check=True, jobs=()):
     body = receipt.get('body')
     rows = ((body.get('is') or {}).get('checks') or []) if isinstance(body, dict) else []
     if receipt:
-        job.setdefault('checkHistory', []).append(check_attempt(receipt, research.now()))
+        attempt = check_attempt(receipt, research.now())
+        # Refreshing submitted references and comparing curves can cross a recheck boundary.
+        attempt['selectedAt'] = datetime.fromtimestamp(now, timezone.utc).isoformat()
+        job.setdefault('checkHistory', []).append(attempt)
     job['consultantProfile'] = outcome.get('consultantProfile') or v4.profile(
         detail['is'], rows or detail['is'].get('checks', []), {})
     delay = 30
