@@ -199,6 +199,21 @@ class Observation(TestCase):
             self.assertEqual(post['throttled'],[dict(at=START,retryAfter='60',toNextReceipt=80)])
             self.assertEqual([s['postStatus'] for s in parts],[{'429':1},{'201':1}])
 
+    def test_poll_throttle_is_counted_in_the_period_received(self):
+        job=sample()
+        job['pollReceipts']=[
+            dict(at='2026-12-18T02:00:40Z',status=429,headers={'retry-after':'30'}),
+            {**job['progress'],'status':200}]
+        job['progress']=job['pollReceipts'][-1]
+        slots=[dict(asOf=START,slots=1),dict(asOf='2026-12-18T02:01:00Z',slots=8)]
+        stats=report([job],slots=slots)
+        self.assertEqual(stats['polls']['httpStatuses'],{'429':1,'200':1})
+        self.assertEqual(stats['polls']['throttled'][0]['retryAfter'],'30')
+        self.assertEqual(stats['polls']['toFirstPoll']['total'],40)
+        self.assertEqual([s['pollStatus'] for s in stats['timing']['segments']],[{'429':1},{'200':1}])
+        self.assertEqual(stats['accepted']['count'],1)
+        self.assertEqual(stats['checks']['status'],{'200':1})
+
     def test_paused_snapshot_matches_current_files_without_creating_locks(self):
         with TemporaryDirectory() as tmp:
             directory=Path(tmp)

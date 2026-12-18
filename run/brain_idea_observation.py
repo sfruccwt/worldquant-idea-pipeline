@@ -241,6 +241,40 @@ def dispatch_report(directory, until, segments):
     return dict(httpStatuses=dict(Counter(str(r.get('status')) for r in responses)),throttled=limits)
 
 
+def poll_report(jobs, until, segments):
+    """Assign each progress GET by receipt time and separate it from simulation POSTs."""
+    stamp = datetime.fromisoformat
+    cutoff = stamp(until)
+    starts = [stamp(s['start']) for s in segments]
+    for segment in segments:
+        segment['pollStatus'] = Counter()
+    codes = Counter()
+    waits = []
+    throttles = []
+    unavailable = 0
+    for job in jobs:
+        polls = job.get('pollReceipts') or []
+        if not polls and job.get('progress'):
+            unavailable += 1
+            polls = [job['progress']]
+        for i,receipt in enumerate(polls):
+            at = stamp(receipt['at'])
+            if at > cutoff:
+                continue
+            code = str(receipt.get('status'))
+            codes[code] += 1
+            part = bisect_right(starts,at)-1
+            if part >= 0:
+                segments[part]['pollStatus'][code] += 1
+            if receipt.get('status') == 429:
+                throttles.append(dict(version=job['id'],at=receipt['at'],
+                    retryAfter=(receipt.get('headers') or {}).get('retry-after')))
+            if not i and job.get('pollReceipts') and job['dispatch'].get('at'):
+                waits.append(seconds(job['dispatch']['at'],receipt['at']))
+    return dict(httpStatuses=dict(codes),throttled=throttles,onlyLastAvailable=unavailable,
+                toFirstPoll=distribution(waits))
+
+
 def products(jobs, baseline, current, submitted):
     """Keep historical admissions distinct from those still held or already submitted."""
     original = set(baseline['reserve']) | set(baseline['submitted'])
@@ -323,11 +357,13 @@ def snapshot(jobs, baseline, checkpoint, current, submitted, until, slots=None):
         else:
             report['timing'] = clock
             report['admittedPerHour'] = 3600*len(entries)/clock['seconds']
+    report['polls'] = poll_report(accepted,until,report.get('timing',{}).get('segments',[]))
     return report
 
 
-def observe(directory, bank, slots=None):
-    jobs = read(directory/'results-state.json', [])
+def observe(directory, bank, slots=None, *, jobs=None):
+    if jobs is None:
+        jobs = read(directory/'results-state.json', [])
     baseline = read(directory/'baseline.json', None)
     checkpoint = read(directory/'checkpoint.json', {})
     if baseline is None:
