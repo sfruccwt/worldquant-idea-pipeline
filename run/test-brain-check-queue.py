@@ -34,6 +34,21 @@ def row(key, *history, warning=None, sharpe=2, due=0):
 
 
 class Checks(unittest.TestCase):
+    def test_validation_claim_reads_only_trial_bank_and_requires_own_state(self):
+        import brain_parallel_reserve as reserve
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            opening.write(d/'slot-allocation.json', {'validationOnly': True})
+            with self.assertRaises(ValueError):
+                opening.opening_bank(d, d.parent/'shared.json')
+            bank = opening.opening_bank(d, d/'openings.json')
+            bank.mkdir()
+            opening.write(bank/'submitted-current.json', {'body': {'results': []}})
+            opening.write(bank/'representatives.json', [])
+            with patch.object(reserve, 'BANK', d/'missing'):
+                self.assertEqual(opening.research_priorities(bank)['reserveByCategory'], {})
+            self.assertTrue((bank/'reserve.lock').exists())
+
     def test_empty_retries_use_elapsed_time(self):
         self.assertEqual(queue.delay([event(10)]), 30)
         self.assertEqual(queue.delay([event(10), event(50)]), 290)

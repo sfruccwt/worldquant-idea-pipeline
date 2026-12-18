@@ -30,8 +30,8 @@ def policy():
 
 
 @contextmanager
-def reserve_transaction():
-    with (BANK / 'reserve.lock').open('a+b') as lock:
+def reserve_transaction(bank=None):
+    with ((bank or BANK) / 'reserve.lock').open('a+b') as lock:
         lock.seek(0)
         while True:
             try:
@@ -47,12 +47,13 @@ def reserve_transaction():
             msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
 
 
-def reference(*, current_idea=False):
+def reference(*, current_idea=False, bank=None):
     rules = policy()
-    with reserve_transaction():
-        submitted = rules.read(BANK / 'submitted-current.json')['body']['results']
+    bank = bank or BANK
+    with reserve_transaction(bank):
+        submitted = rules.read(bank / 'submitted-current.json')['body']['results']
         ids = {row['id'] for row in submitted}
-        reserve = [row for row in rules.read(BANK / 'representatives.json')
+        reserve = [row for row in rules.read(bank / 'representatives.json')
                    if row['alpha'] not in ids and (not current_idea or category(row) == CURRENT_IDEA_FILE)]
     return submitted, reserve
 

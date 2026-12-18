@@ -462,10 +462,18 @@ def validate_proposal(opening, proposal, jobs):
     return metadata
 
 
-def research_priorities():
+def opening_bank(workdir, state):
+    if read(workdir / 'slot-allocation.json', {}).get('validationOnly'):
+        if state.resolve().parent != workdir.resolve():
+            raise ValueError('Validation needs an independent opening state in the run directory')
+        return workdir / 'validation-bank'
+    return None
+
+
+def research_priorities(bank_path=None):
     from brain_parallel_reserve import reference
     from brain_consultant import pyramids, decision
-    submitted, reserve = reference(current_idea=True)
+    submitted, reserve = reference(current_idea=True, bank=bank_path)
     counts = coverage(submitted)
     bank = {}
     examples = {}
@@ -487,7 +495,7 @@ def research_priorities():
     return {'submittedThisQuarter': dict(counts), 'oneShort': sorted(k for k,v in counts.items() if v == 2),
             'reserveByCategory': bank, 'latestThemeCheck': next(
                 (x for x in recent if x['name'] == 'MATCHES_THEMES'), None),
-            'focus': '同题优先一至两类数据，先补差一条的塔。主题条件和倍数按当日平台核对。'}
+            'focus': '按经济预测和直接对照选字段。金字塔统计仅供参考，类别数不限制研究入库。'}
 
 
 def main():
@@ -507,6 +515,7 @@ def main():
     finish.add_argument('--reason', required=True)
     args = parser.parse_args()
     try:
+        bank = opening_bank(args.workdir, args.state)
         materials, pools = load_catalog(args.inventory, args.theme_index)
         if args.action == 'status':
             result = current(read(args.state, empty_state()), args.workdir)
@@ -523,7 +532,7 @@ def main():
                     opening = close(state, args.workdir, args.reason)
                 result = describe(opening, materials)
                 if args.action == 'claim':
-                    result['consultant'] = research_priorities()
+                    result['consultant'] = research_priorities(bank)
     except (ValueError, FileNotFoundError) as error:
         parser.exit(1, f'{error}\n')
     print(json.dumps(result, ensure_ascii=False, indent=2))
