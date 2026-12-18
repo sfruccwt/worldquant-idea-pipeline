@@ -108,14 +108,90 @@ def due_admissions(jobs, now):
     return sorted(ready, key=lambda job: job.get('checkDue', now))
 
 
-def evaluate_admission(job, get, *, allow_platform_check=True):
+def resume_check_time(jobs):
+    """Restore the worker-wide /check delay separately from per-Alpha deferrals."""
+    due = 0
+    for job in jobs:
+        receipt = (job.get('admission') or {}).get('fullCheck') or {}
+        history = job.get('checkHistory') or []
+        last = history[-1] if history else {}
+        at = last.get('at') or receipt.get('at')
+        if at:
+            delay = last.get('retryAfter') or dispatch.retry(receipt)
+            due = max(due, datetime.fromisoformat(at).timestamp() + max(30, delay))
+    return due
+
+
+def timed_check(path):
+    """Leave unavailable GET responses undecided and retry through the normal queue."""
+    started = time.monotonic()
+    try:
+        response = research.api(path)
+    except RuntimeError as error:
+        if 'Browser response unavailable' in str(error):
+            reason = 'responseTimeout'
+        elif 'Failed to fetch' in str(error):
+            reason = 'fetchFailed'
+        else:
+            raise
+        response = {'at': research.now(), 'status': None, 'transportError': reason}
+    response['elapsedSeconds'] = round(time.monotonic() - started, 3)
+    return response
+
+
+def next_correlation_check(jobs, now):
+    """Give a free check to the earliest due version that cleared local coexistence."""
+    ready = (row for row in jobs if (row.get('admission') or {}).get('coexistenceChecked')
+             and row['admission']['status'] in ('pending', 'deferred') and row.get('checkDue', 0) <= now)
+    return min(ready, key=lambda row: row.get('checkDue', 0), default=None)
+
+
+def admission_turns(jobs, check_available):
+    """Revisit the oldest eligible check between local reviews and after the last one."""
+    local = [job for job in due_admissions(jobs, time.time())
+             if not (job.get('admission') or {}).get('coexistenceChecked')]
+    for job in [*local, None]:
+        now = time.time()
+        if check_available(now):
+            turn = next_correlation_check(jobs, now)
+            if turn is not None:
+                yield turn
+        if job is not None:
+            yield job
+
+
+def check_attempt(receipt, at):
+    """Keep the actual response, including empty bodies and failed attempts."""
+    body = receipt.get('body')
+    rows = ((body.get('is') or {}).get('checks') or []) if isinstance(body, dict) else []
+    correlations = [r for r in rows if r['name'] in ('SELF_CORRELATION', 'PROD_CORRELATION')]
+    return {'at': at, 'status': receipt.get('status'), 'elapsedSeconds': receipt.get('elapsedSeconds'),
+            'retryAfter': dispatch.retry(receipt), 'response': receipt,
+            **({'transportError': receipt['transportError']} if 'transportError' in receipt else {}),
+            'verdicts': {r['name']: r['result'] for r in correlations},
+            'values': {r['name']: r['value'] for r in correlations if r.get('value') is not None}}
+
+
+def evaluate_admission(job, get, *, allow_platform_check=True, jobs=()):
     """Classify consultant simulations and keep slow checks outside the opening queue."""
     previous = job.get('admission') or {}
     deferred = previous.get('status') == 'deferred'
-    if not (admission_pending(job) or deferred) or time.time() < job.get('checkDue', 0):
+    if not (admission_pending(job) or deferred):
         return False
-    if not allow_platform_check and (job.get('admission') or {}).get('coexistenceChecked'):
+    now = time.time()
+    if now < job.get('checkDue', 0):
         return False
+    if allow_platform_check:
+        turn = next_correlation_check(jobs, now)
+        allow_platform_check = turn is None or turn is job
+    if not allow_platform_check and previous.get('coexistenceChecked'):
+        return False
+    history = job.get('checkHistory')
+    if history and previous.get('fullCheck') and 'response' not in history[-1]:
+        last = history[-1]
+        saved = check_attempt(previous['fullCheck'], last['at'])
+        if all(last.get(k) == saved[k] for k in ('status', 'elapsedSeconds', 'verdicts')):
+            history[-1] = {**saved, **last}
     detail = measured_result(job)
     job.update(alpha=detail['id'], detail=detail, reserveByAlpha=True)
     job['admission'] = reserve.admit({**job, 'state': 'complete'}, get, HERE,
@@ -125,9 +201,7 @@ def evaluate_admission(job, get, *, allow_platform_check=True):
     body = receipt.get('body')
     rows = ((body.get('is') or {}).get('checks') or []) if isinstance(body, dict) else []
     if receipt:
-        job.setdefault('checkHistory', []).append({
-            'at': research.now(), 'status': receipt.get('status'), 'elapsedSeconds': receipt.get('elapsedSeconds'),
-            'verdicts': {x['name']: x['result'] for x in rows if x['name'] in ('PROD_CORRELATION', 'SELF_CORRELATION')}})
+        job.setdefault('checkHistory', []).append(check_attempt(receipt, research.now()))
     job['consultantProfile'] = outcome.get('consultantProfile') or v4.profile(
         detail['is'], rows or detail['is'].get('checks', []), {})
     delay = 30
@@ -136,7 +210,7 @@ def evaluate_admission(job, get, *, allow_platform_check=True):
         if job['checkAttempts'] >= 4:
             outcome['status'] = 'deferred'
             delay = 900
-    job['checkDue'] = time.time() + delay
+    job['checkDue'] = time.time() + max(delay, dispatch.retry(receipt))
     return True
 
 
@@ -343,18 +417,17 @@ def run(batch=None):
     account_details = {row['id']: row for row in [*past, *latest.values()] if row.get('is')}
     history = {research.actual_key(row): row['id'] for row in account_details.values()}
     waiting_parents = load('checkpoint.json', {}).get('waitingParents', [])
-    next_check = 0
+    next_check = resume_check_time(jobs)
     next_activity_check = 0
     login_check_at = None
 
     def get(path):
-        nonlocal next_check
+        nonlocal next_check, login_check_at
         if path.endswith('/check'):
-            started = time.monotonic()
-            response = research.api(path)
-            response['elapsedSeconds'] = round(time.monotonic() - started, 3)
-            retry_after = float(response.get('headers', {}).get('retry-after') or 0)
-            next_check = time.time() + max(30, retry_after)
+            response = timed_check(path)
+            next_check = time.time() + max(30, dispatch.retry(response))
+            if response.get('status') == 401:
+                login_check_at = next_check
             return response
         return research.get(path)
 
@@ -402,10 +475,10 @@ def run(batch=None):
                     job['reconcileDue'] = time.time() + 90
                 if job['state'] in {'running', 'awaiting_detail'}:
                     dispatch.receive(job, jobs)
-        for job in due_admissions(jobs, time.time()):
+        for job in admission_turns(jobs, lambda now: now >= next_check):
             if login_check_at is not None or time.time() >= pause_at:
                 break
-            if evaluate_admission(job, get, allow_platform_check=time.time() >= next_check):
+            if evaluate_admission(job, get, allow_platform_check=time.time() >= next_check, jobs=jobs):
                 if job['admission']['status'] == 'admitted':
                     print('ADMITTED', job['id'], job['alpha'], 'V4', flush=True)
                 dispatch.save(jobs)
@@ -431,6 +504,7 @@ def run(batch=None):
         view['phase'] = 'draining' if draining else 'running'
         if login_check_at is not None:
             view['phase'] = 'waiting_for_login'
+            can_open = False
         view['waitingParents'] = waiting_parents
         if scoped is not None:
             view['scope'] = sorted(scoped)

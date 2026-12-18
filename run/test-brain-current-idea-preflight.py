@@ -396,6 +396,226 @@ class AutomaticAdmissionTests(unittest.TestCase):
             self.assertTrue(campaign.evaluate_admission(row, None))
             self.assertEqual(row['admission']['status'], 'admitted')
 
+    def test_earliest_due_check_precedes_recent_retry_without_stopping_local_review(self):
+        retry, first, later, fresh = [self.measured(k) for k in ('retry','first','later','fresh')]
+        jobs = [retry, first, later, fresh]
+        for row, due in zip(jobs, (99, 53, 122)):
+            row.update(admission=dict(status='pending',coexistenceChecked=True), checkDue=due)
+        later['admission']['status'] = 'deferred'
+        retry['checkAttempts'] = 1
+        queued = dict(status='pending',coexistenceChecked=True)
+        checked = dict(queued,fullCheck={'status':200})
+        with (patch.object(campaign.time, 'time', return_value=100),
+              patch.object(campaign.reserve, 'admit', side_effect=[queued,checked]) as admit):
+            self.assertFalse(campaign.evaluate_admission(retry, None, jobs=jobs))
+            self.assertFalse(campaign.evaluate_admission(later, None, jobs=jobs))
+            self.assertFalse(campaign.evaluate_admission(first, None, jobs=jobs, allow_platform_check=False))
+            self.assertTrue(campaign.evaluate_admission(fresh, None, jobs=jobs))
+            self.assertFalse(admit.call_args.kwargs['allow_platform_check'])
+            self.assertNotIn('checkAttempts', fresh)
+            self.assertTrue(campaign.evaluate_admission(first, None, jobs=jobs))
+            self.assertTrue(admit.call_args.kwargs['allow_platform_check'])
+            self.assertEqual(first['checkDue'], 130)
+            self.assertEqual(first['checkAttempts'], 1)
+            self.assertEqual(admit.call_count, 2)
+        self.assertIs(campaign.next_correlation_check(jobs, 131), retry)
+        retry['admission']['status'] = 'rejected'
+        self.assertIsNone(campaign.next_correlation_check(jobs, 121))
+        self.assertIs(campaign.next_correlation_check(jobs, 131), later)
+        self.assertEqual(jobs, [retry, first, later, fresh])
+
+    def test_global_delay_expires_during_local_reviews_without_advancing_a_new_arrival(self):
+        first, rejected, fresh = jobs = [self.measured(k) for k in ('waiting','failed','new')]
+        first.update(admission=dict(status='pending',coexistenceChecked=True), checkDue=1.)
+        queued = dict(status='pending',coexistenceChecked=True)
+        outcomes = [dict(status='rejected'), queued, dict(queued,fullCheck={'status':200})]
+        with (patch.object(campaign.time,'time',return_value=29.7) as clock,
+              patch.object(campaign.reserve,'admit',side_effect=outcomes) as admit):
+            for row in (first,rejected):
+                campaign.evaluate_admission(row,None,allow_platform_check=False,jobs=jobs)
+            self.assertEqual(admit.call_count,1)
+            clock.return_value = 30.1
+            campaign.evaluate_admission(fresh,None,allow_platform_check=True,jobs=jobs)
+            self.assertFalse(admit.call_args.kwargs['allow_platform_check'])
+            self.assertNotIn('checkHistory',fresh)
+            self.assertIs(campaign.next_correlation_check(jobs,clock.return_value),first)
+            clock.return_value = 31.
+            campaign.evaluate_admission(first,None,allow_platform_check=True,jobs=jobs)
+            self.assertTrue(admit.call_args.kwargs['allow_platform_check'])
+            self.assertEqual(first['checkAttempts'],1)
+            self.assertEqual(admit.call_count,3)
+
+    def test_wait_expires_while_loading_daily_pnl_and_oldest_check_gets_the_same_round(self):
+        first, second, before, after = [self.measured(k) for k in ('first', 'second', 'before', 'after')]
+        jobs = [second, first, before, after]
+        first.update(admission=dict(status='deferred', coexistenceChecked=True), checkDue=2.)
+        second.update(admission=dict(status='pending', coexistenceChecked=True), checkDue=5.)
+        until = 30.
+        visited = []
+        queued = dict(status='pending', coexistenceChecked=True)
+        with patch.object(campaign.time, 'time', return_value=22.) as clock:
+            def classify(job, get, here, *, current_idea, allow_platform_check):
+                nonlocal until
+                visited.append((job['id'],allow_platform_check))
+                clock.return_value += 11.
+                if allow_platform_check:
+                    until = clock.return_value + 30.
+                    return dict(queued,fullCheck=dict(status=429))
+                return dict(queued)
+
+            with patch.object(campaign.reserve, 'admit', side_effect=classify):
+                for job in campaign.admission_turns(jobs, lambda now: now >= until):
+                    campaign.evaluate_admission(job, None, allow_platform_check=clock.return_value >= until, jobs=jobs)
+        self.assertEqual(visited, [('before', False), ('first', True), ('after', False)])
+        self.assertNotIn('checkHistory', after)
+        self.assertNotIn('checkHistory', second)
+
+    def test_end_of_local_round_checks_due_time_again_and_honors_longer_wait(self):
+        waiting, fresh = [self.measured(k) for k in ('waiting', 'fresh')]
+        waiting.update(admission=dict(status='pending', coexistenceChecked=True), checkDue=31.)
+        with patch.object(campaign.time, 'time', return_value=29.) as clock:
+            turns = campaign.admission_turns([waiting, fresh], lambda now: now >= 30.)
+            self.assertIs(next(turns), fresh)
+            clock.return_value = 32.
+            self.assertEqual(list(turns), [waiting])
+            self.assertEqual(list(campaign.admission_turns([waiting], lambda now: now >= 1200.)), [])
+            self.assertEqual(list(campaign.admission_turns([waiting], lambda now: True)), [waiting])
+
+    def test_restart_honors_check_delay_across_versions(self):
+        row = self.measured('slow')
+        receipt = {'status': 429, 'headers': {'retry-after': '1200'}}
+        pending = {'status': 'pending', 'coexistenceChecked': True, 'fullCheck': receipt}
+        row['checkAttempts'] = 3
+        with (patch.object(campaign.time, 'time', return_value=1000),
+              patch.object(campaign.research, 'now', return_value='1970-01-01T00:16:40Z'),
+              patch.object(campaign.reserve, 'admit', return_value=pending)):
+            campaign.evaluate_admission(row, None)
+        self.assertEqual(row['admission']['status'], 'deferred')
+        self.assertEqual(row['checkDue'], 2200)
+        other = {'checkHistory': [{'at': '1970-01-01T00:20:00Z', 'status': 200}]}
+        self.assertEqual(campaign.resume_check_time([row, other]), 2200)
+        row['checkHistory'][-1].pop('retryAfter')
+        self.assertEqual(campaign.resume_check_time([row, other]), 2200)
+        receipt['headers'].clear()
+        self.assertEqual(campaign.resume_check_time([row, other]), 1230)
+        self.assertEqual(campaign.resume_check_time([{'checkDue': 5000}]), 0)
+
+    def test_partial_correlation_value_remains_after_empty_retry(self):
+        row = self.measured('partial')
+        checks = [dict(name='SELF_CORRELATION',result='PASS',value=0.6563),
+                  dict(name='PROD_CORRELATION',result='ERROR',limit=0.7)]
+        replies = [dict(status=200,body={'is':{'checks':checks}}),dict(status=200,body=None)]
+        with patch.object(campaign.reserve, 'admit', side_effect=[
+                dict(status='pending',coexistenceChecked=True,fullCheck=response) for response in replies]):
+            for _ in replies:
+                row['checkDue'] = 0
+                self.assertTrue(campaign.evaluate_admission(row, None))
+        self.assertEqual(row['checkHistory'][0]['values'], {'SELF_CORRELATION':0.6563})
+        self.assertEqual(row['checkHistory'][1]['values'], {})
+        self.assertEqual(row['admission']['status'], 'pending')
+
+    def test_last_structured_receipt_survives_throttled_and_empty_retries(self):
+        row = self.measured('old')
+        checks = [dict(name='SELF_CORRELATION', result='PASS', value=.4989),
+                  dict(name='PROD_CORRELATION', result='ERROR'),
+                  dict(name='HT_AFTER_COST_SHARPE', result='WARNING')]
+        first = dict(status=200, elapsedSeconds=.7, body={'is': {'checks': checks}})
+        row['admission'] = dict(status='pending', coexistenceChecked=True, fullCheck=first)
+        row['checkHistory'] = [dict(at='2026-12-18T10:20:30Z', status=200, elapsedSeconds=.7,
+                                    verdicts={'SELF_CORRELATION': 'PASS', 'PROD_CORRELATION': 'ERROR'})]
+        row['checkAttempts'] = 1
+        throttle = dict(status=429, headers={'retry-after': None}, body={'detail': 'THROTTLED'})
+        empty = dict(status=200, headers={'retry-after': '1.0'}, body='')
+        replies = [dict(status='pending', coexistenceChecked=True, fullCheck=x) for x in (throttle, empty)]
+        with patch.object(campaign.reserve, 'admit', side_effect=replies):
+            for _ in replies:
+                row['checkDue'] = 0
+                campaign.evaluate_admission(row, None)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'results-state.json'
+            campaign.research.write(path, [row])
+            saved, = campaign.research.read(path)
+        history = saved['checkHistory']
+        self.assertEqual([h['response'] for h in history], [first, throttle, empty])
+        self.assertEqual(history[0]['values'], {'SELF_CORRELATION': .4989})
+        self.assertEqual([h['retryAfter'] for h in history], [0, 0, 1])
+        self.assertEqual([h['verdicts'] for h in history[1:]], [{}, {}])
+        self.assertEqual(saved['checkAttempts'], 3)
+        self.assertEqual(saved['admission'], replies[-1])
+
+    def test_unavailable_check_remains_pending_with_a_timed_attempt(self):
+        for error, category in [('Browser response unavailable for /check', 'responseTimeout'),
+                                ('Failed to fetch', 'fetchFailed')]:
+            row = self.measured('slow')
+            def admit(candidate, get, *args, **kwargs):
+                return {'status': 'pending', 'coexistenceChecked': True,
+                        'fullCheck': get('/alphas/slow/check')}
+            with (patch.object(campaign.research, 'api', side_effect=RuntimeError(error)) as api,
+                  patch.object(campaign.time, 'monotonic', side_effect=[5,145]),
+                  patch.object(campaign.reserve, 'admit', side_effect=admit)):
+                campaign.evaluate_admission(row, campaign.timed_check)
+            api.assert_called_once_with('/alphas/slow/check')
+            self.assertTrue(campaign.admission_pending(row))
+            attempt = row['checkHistory'][-1]
+            self.assertEqual(attempt['elapsedSeconds'], 140)
+            self.assertEqual(attempt['transportError'], category)
+            self.assertIsNone(attempt['status'])
+            self.assertNotIn(error, str(row))
+        with (patch.object(campaign.research, 'api', side_effect=RuntimeError('Protocol mismatch')),
+              self.assertRaisesRegex(RuntimeError, 'Protocol mismatch')):
+            campaign.timed_check('/alphas/slow/check')
+
+    def test_check_401_blocks_dispatch_until_owner_is_verified(self):
+        waiting = self.measured('waiting')
+        waiting['detail'].update(author='owner', dateCreated='2026-01-01')
+        waiting['admission'] = dict(status='pending', coexistenceChecked=True)
+        planned = dict(proposal('planned', 'rank(open)'), state='planned', request=request('rank(open)'))
+        issued = []
+
+        def check(job, get, *args, **kwargs):
+            response = get('/alphas/waiting/check')
+            return dict(status='pending', coexistenceChecked=True, fullCheck=response)
+
+        def api(path):
+            issued.append((clock.return_value, path))
+            if path == '/users/self':
+                return {'status': 200, 'body': {'id': 'owner'}}
+            return {'status': 401, 'headers': {'retry-after': '60'}}
+
+        def advance(seconds):
+            if clock.return_value == 1060:
+                raise StopIteration
+            self.assertEqual(campaign.load('checkpoint.json', {})['phase'], 'waiting_for_login')
+            clock.return_value += 30
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive = root / 'brain-daily-submission' / 'day'
+            archive.mkdir(parents=True)
+            campaign.research.write(archive / 'account-latest.json', [waiting['detail']])
+            campaign.research.write(root / 'results-state.json', [waiting, planned])
+            campaign.research.write(root / 'slot-allocation.json', {'slots': 8})
+            with (patch.object(campaign, 'HERE', root), patch.object(campaign, 'OUT', root),
+                  patch.object(campaign.time, 'time', return_value=1000) as clock,
+                  patch.object(campaign.time, 'sleep', side_effect=advance),
+                  patch.object(campaign.reserve, 'reference', return_value=([waiting['detail']], [])),
+                  patch.object(campaign.reserve, 'refresh_submitted'),
+                  patch.object(campaign.reserve, 'admit', side_effect=check),
+                  patch.object(campaign.research, 'get', return_value={'body': {'id': 'owner'}}),
+                  patch.object(campaign.research, 'account', return_value={}),
+                  patch.object(campaign.research, 'api', side_effect=api),
+                  patch.object(campaign, 'sample_activity', return_value={'accountActivity': {'httpStatus': 200}}),
+                  patch.object(campaign, 'register', return_value=[]),
+                  patch.object(campaign.dispatch, 'STATE', root / 'results-state.json'),
+                  patch.object(campaign.dispatch, 'stopped', return_value=False),
+                  patch.object(campaign.dispatch, 'send') as send):
+                with self.assertRaises(StopIteration):
+                    campaign.run()
+                self.assertEqual(issued, [(1000, '/alphas/waiting/check'), (1060, '/users/self'),
+                                          (1060, '/alphas/waiting/check')])
+                send.assert_not_called()
+                self.assertEqual(campaign.load('checkpoint.json', {})['queued'], ['planned'])
+
     def test_pending_and_duplicate_do_not_create_enhancement_todos(self):
         pending = self.measured('pending')
         duplicate = self.measured('duplicate')
