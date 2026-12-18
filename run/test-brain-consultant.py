@@ -72,6 +72,16 @@ class Consultant(TestCase):
         self.assertEqual(v4.portfolio_change(s[:150], [s]), {})
         self.assertAlmostEqual(v4.portfolio_change(s, [s])['deltaSharpe'], 0)
 
+    def test_unseen_pyramids_in_pending_and_rejected_results(self):
+        for verdict in ('PENDING', 'FAIL'):
+            rows = checks(PROD_CORRELATION=verdict) + [tower(2)]
+            info = v4.profile({}, rows, {})
+            self.assertEqual(info['advances'], ['A', 'B'])
+            self.assertEqual(info['fills'], [])
+            partial = v4.profile({}, rows, {'A': 2})
+            self.assertEqual(partial['fills'], ['A'])
+            self.assertEqual(partial['advances'], ['A', 'B'])
+
     def test_real_admission_path(self):
         rules = reserve.policy()
         with TemporaryDirectory() as tmp:
