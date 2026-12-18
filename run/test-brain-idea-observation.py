@@ -43,6 +43,41 @@ class Observation(TestCase):
         self.assertEqual(summary['accepted']['count'], 0)
         self.assertEqual(summary['checks']['elapsedSeconds'], {'n':0})
 
+    def test_registered_waiting_is_limited_to_available_slots(self):
+        first = sample()
+        first.update(registeredAt='2026-12-18T01:59:56Z', requestStartedAt='2026-12-18T01:59:59Z',
+                     completedAt='2026-12-18T02:01:30Z')
+        second = dict(id='b', state='running', registeredAt='2026-12-18T02:00:45Z',
+                      requestStartedAt='2026-12-18T02:01:10Z', simulation='b',
+                      dispatch=dict(at='2026-12-18T02:01:15Z', status=201))
+        planned = dict(id='c', state='planned', registeredAt='2026-12-18T02:00:50Z')
+        jobs = [first,second,planned,deepcopy(first)]
+        slots = [dict(asOf=START,slots=1),dict(asOf='2026-12-18T02:01:00Z',slots=3)]
+        old,new = report(jobs,slots=slots)['timing']['segments']
+        self.assertEqual(old['slotSeconds']['active'],60)
+        self.assertEqual(old['slotSeconds']['registeredWaiting'],0)
+        self.assertEqual(new['slotSeconds'],dict(active=185,sending=5,detail=10,
+            registeredWaiting=190,insufficientQueue=150,overAllocation=0))
+        self.assertEqual(sum(new['slotSeconds'].values()),new['capacitySeconds'])
+        self.assertEqual(new['slotSeconds']['active'],new['occupiedSeconds'])
+        second.pop('requestStartedAt')
+        timing = report(jobs,slots=slots)['timing']
+        self.assertIn('b:',timing['capacityUnavailable'])
+        self.assertEqual(timing['occupiedSeconds'],245)
+
+    def test_cut_in_allocation_keeps_excess_in_flight(self):
+        first = sample()
+        first.update(registeredAt=START, requestStartedAt=START)
+        slots = [dict(asOf=START,slots=1),dict(asOf='2026-12-18T02:01:00Z',slots=0)]
+        old,drain = report([first],slots=slots)['timing']['segments']
+        self.assertEqual(drain['slotSeconds']['overAllocation'],20)
+        self.assertEqual(drain['slotSeconds']['active'],20)
+        self.assertEqual(drain['slotSeconds']['registeredWaiting'],0)
+        self.assertEqual(drain['slotSeconds']['insufficientQueue'],0)
+        fixed = report([first],slots=1)['timing']['slotSeconds']
+        self.assertEqual(fixed['active'],80)
+        self.assertEqual(fixed['insufficientQueue'],160)
+
     def test_accepted_including_failure_and_excluding_other_traffic(self):
         first = sample()
         jobs = [first, deepcopy(first),

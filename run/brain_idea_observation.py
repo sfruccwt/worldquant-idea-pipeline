@@ -195,6 +195,68 @@ def accepted_jobs(jobs):
             yield job
 
 
+def capacity_breakdown(jobs, timing):
+    """Partition nominal slot seconds using the worker's own registration and request times."""
+    stamp = datetime.fromisoformat
+    parts = timing.get('segments', [timing])
+    cutoff = stamp(timing['end'])
+    change = defaultdict(Counter)
+
+    def add(first, last, key):
+        start = stamp(first)
+        end = min(stamp(last), cutoff) if last else cutoff
+        if end > start:
+            change[start][key] += 1
+            change[end][key] -= 1
+
+    pool = list(accepted_jobs(jobs))
+    pool.extend(j for j in jobs if (j.get('dispatch') or {}).get('status') != 201
+                and j['state'] in ('planned', 'throttled', 'sending', 'uncertain', 'unresolved'))
+    for j in pool:
+        dispatch = j.get('dispatch') or {}
+        registered = j.get('registeredAt')
+        queued = j['state'] in ('planned', 'throttled')
+        sent = None if queued else j.get('requestStartedAt')
+        if not registered or (not queued and not sent):
+            timing['capacityUnavailable'] = f"{j['id']}: missing registration or send time"
+            return
+        add(registered, sent, 'queue')
+        if queued:
+            continue
+        accepted = dispatch.get('at') if dispatch.get('status') == 201 else None
+        add(sent, accepted, 'sending')
+        if not accepted:
+            continue
+        terminal = None
+        if j['state'] not in ('running', 'sending', 'uncertain', 'unresolved'):
+            terminal = (j.get('progress') or {}).get('at')
+        add(accepted, terminal, 'active')
+        detail = j.get('completedAt') or (j.get('detailResponse') or {}).get('at')
+        if terminal and (detail or j['state'] == 'awaiting_detail'):
+            add(terminal, detail, 'detail')
+
+    starts = [stamp(part['start']) for part in parts]
+    counts = Counter()
+    times = sorted(set(change) | set(starts) | {cutoff})
+    for part in parts:
+        part['slotSeconds'] = Counter()
+    for left, right in zip(times, times[1:]):
+        counts.update(change[left])
+        if left < starts[0]:
+            continue
+        current = parts[bisect_right(starts, left)-1]
+        totals = current['slotSeconds']
+        width = (right - left).total_seconds()
+        engaged = counts['active'] + counts['sending'] + counts['detail']
+        room = max(0, current['slots'] - engaged)
+        offered = min(room, counts['queue'])
+        for key in ('active', 'sending', 'detail'):
+            totals[key] += width * counts[key]
+        totals['registeredWaiting'] += width * offered
+        totals['insufficientQueue'] += width * (room - offered)
+        totals['overAllocation'] += width * max(0, engaged - current['slots'])
+
+
 def allocation_time(jobs, changes, until):
     """Split occupied seconds at each actual capacity change, including running jobs."""
     jobs = list(accepted_jobs(jobs))
@@ -417,6 +479,7 @@ def snapshot(jobs, baseline, checkpoint, current, submitted, until, slots=None):
         except ValueError as error:
             report['timingUnavailable'] = str(error)
         else:
+            capacity_breakdown(jobs, clock)
             report['timing'] = clock
             report['admittedPerHour'] = 3600*len(entries)/clock['seconds']
     report['polls'] = poll_report(accepted,until,report.get('timing',{}).get('segments',[]))
