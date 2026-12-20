@@ -99,6 +99,37 @@ class HistoryTest(TestCase):
             j["detail"]["is"]["checks"] = [dict(ref, **updates)]
             self.assertEqual(history.comparison(j, base)["checks"], [])
 
+    def test_diagnostic_windows(self):
+        from datetime import date, timedelta
+        left = {}
+        for year in (2014, 2015, 2019, 2020):
+            for i in range(270):
+                left[str(date(year,1,1)+timedelta(days=i))] = i-113
+        right = {k: -v for k,v in left.items() if k >= "2014-04-01"}
+        right["2027-01-01"] = 9
+        stats = history.paired_windows(left, right, "2014-01-01", "2023-12-31")
+        self.assertEqual(stats["early"], {"days": 450})
+        self.assertEqual(stats["late"]["days"], 540)
+        self.assertEqual(stats["full"]["days"], 990)
+        self.assertAlmostEqual(stats["full"]["r"], -1)
+        self.assertEqual(stats["yearsObserved"], 4)
+        self.assertEqual(stats["yearsAhead"], 4)
+
+    def test_pair_scope(self):
+        self.job["detail"]["is"]["bookSize"] = 1000
+        records = self.measurements()
+        records["b"] = copy.deepcopy(records["a"])
+        item = dict(left="a", right="b", question="Same exposure?")
+        self.assertEqual(history.pair_study(item, records, lambda a:{})["status"], "missing_curve")
+        both = history.pair_study(item, records, lambda a:{"2015-01-04": 1.0})
+        self.assertEqual(both["windows"]["full"], dict(days=1))
+        for other in ("a", "unmeasured"):
+            with self.assertRaises(ValueError):
+                history.pair_study(dict(item,right=other), records, self.fail)
+        records["b"]["settings"]["region"] = "BBB"
+        with self.assertRaises(ValueError):
+            history.pair_study(item, records, self.fail)
+
     def test_local_parser(self):
         job = copy.deepcopy(self.job)
         job["request"]["settings"]["language"] = "FASTEXPR"

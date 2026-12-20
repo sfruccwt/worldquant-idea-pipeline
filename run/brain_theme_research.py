@@ -81,7 +81,9 @@ def better(a, b):
 
 def pnl(receipt, alpha, *, archived_daily=False):
     path = "/alphas/" + alpha + "/recordsets/daily-pnl"
-    body = receipt.get("body") or {}
+    body = receipt.get("body")
+    if not isinstance(body, dict) or not isinstance(body.get("records"), list):
+        return {}
     identified = (receipt.get("path") == path and (body.get("schema") or {}).get("name") == "daily-pnl")
     if receipt.get("status") != 200 or not (identified or archived_daily):
         return {}

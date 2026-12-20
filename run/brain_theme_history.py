@@ -1,4 +1,8 @@
-"""Measured Theme controls from closed releases, including unsuccessful predictions."""
+"""Measured Theme controls, including unsuccessful predictions."""
+from collections import defaultdict
+from math import sqrt
+from statistics import correlation, mean, stdev
+
 from brain_theme import ET, instant
 from brain_theme_research import formula_key, same_run
 
@@ -26,19 +30,27 @@ def controls(runs, history, account, output, read):
                     or proposal["request"] != job["request"]
                     or not same_run(job, d, run["start"], run["end"], account)):
                 continue
-            metrics = d["is"]
-            records[d["id"]] = dict(
-                folder=folder, id=job["id"], role=job["role"], completedAt=job["completedAt"],
-                title=proposal.get("title"), prediction=proposal["prediction"],
-                comparison=proposal["thesis"]["comparison"], rejectIf=proposal["thesis"]["rejectIf"],
-                binding=proposal["binding"], request=job["request"], settings=d["settings"],
-                outcome=job["state"], quality=job.get("quality"),
-                warnings=job["progress"]["body"].get("message"),
-                sharpe=metrics.get("sharpe"), fitness=metrics.get("fitness"),
-                checks=[c for c in metrics["checks"] if c["name"] in
-                        ("LOW_SHARPE", "LOW_FITNESS", "LOW_SUB_UNIVERSE_SHARPE",
-                         "LOW_2Y_SHARPE", "IS_LADDER_SHARPE")])
+            records[d["id"]] = observation(folder, job, proposal)
     return records
+
+
+def observation(folder, job, proposal):
+    d = job["detail"]
+    metrics = d["is"]
+    return dict(
+        folder=folder, id=job["id"], role=job["role"], completedAt=job["completedAt"],
+        title=proposal.get("title"), prediction=proposal["prediction"],
+        comparison=proposal["thesis"]["comparison"], rejectIf=proposal["thesis"]["rejectIf"],
+        binding=proposal["binding"], request=job["request"], settings=d["settings"],
+        outcome=job["state"], quality=job.get("quality"),
+        warnings=job["progress"]["body"].get("message"),
+        sharpe=metrics.get("sharpe"), fitness=metrics.get("fitness"),
+        longCount=metrics.get("longCount"), shortCount=metrics.get("shortCount"),
+        turnover=metrics.get("turnover"), bookSize=metrics.get("bookSize"),
+        checks=[c for c in metrics["checks"] if c["name"] in
+                ("LOW_SHARPE", "LOW_FITNESS", "LOW_SUB_UNIVERSE_SHARPE",
+                 "LOW_2Y_SHARPE", "IS_LADDER_SHARPE")])
+
 
 
 def recent_requests(records, when):
@@ -87,4 +99,47 @@ def comparison(proposal, records):
                        delta=diff(new[k], prior[k])) for k in new if k in prior]
     return dict(controlAlpha=alpha, changedSetting=proposal.get("changedSetting"),
                 sharpe=diff(observed.get("sharpe"), base.get("sharpe")),
-                fitness=diff(observed.get("fitness"), base.get("fitness")), checks=comparable)
+                fitness=diff(observed.get("fitness"), base.get("fitness")),
+                turnover=diff(observed.get("turnover"), base.get("turnover")),
+                longCount=diff(observed.get("longCount"), base.get("longCount")),
+                shortCount=diff(observed.get("shortCount"), base.get("shortCount")),
+                checks=comparable)
+
+
+def paired_windows(x, y, start, end):
+    """Adapt the V5 paired study to local daily PnL, using common dates only."""
+    dates = sorted(d for d in x.keys() & y.keys() if start <= d <= end)
+    def segment(days):
+        row = dict(days=len(days))
+        if len(days) < 500:
+            return row
+        a, b = [x[d] for d in days], [y[d] for d in days]
+        sx, sy = stdev(a), stdev(b)
+        row.update(r=correlation(a, b) if sx and sy else None,
+                   annualized=[sqrt(252)*mean(a)/sx if sx else None,
+                               sqrt(252)*mean(b)/sy if sy else None])
+        return row
+
+    annual = defaultdict(float)
+    for d in dates:
+        annual[d[:4]] += x[d] - y[d]
+    split = (int(start[:4]) + int(end[:4])) // 2
+    return dict(full=segment(dates), early=segment([d for d in dates if int(d[:4]) <= split]),
+                late=segment([d for d in dates if int(d[:4]) > split]),
+                yearsAhead=sum(v > 0 for v in annual.values()), yearsObserved=len(annual))
+
+
+def pair_study(item, records, curve):
+    left, right = item["left"], item["right"]
+    if not item["question"].strip() or left == right or left not in records or right not in records:
+        raise ValueError("Specify two measured Alphas and a research question")
+    a, b = records[left], records[right]
+    keys = ("region", "universe", "delay", "startDate", "endDate", "simulationMode", "testPeriod")
+    if (any(a["settings"][k] != b["settings"][k] for k in keys) or not a.get("bookSize")
+            or a["bookSize"] != b.get("bookSize")):
+        raise ValueError("Compare the same market, window, universe and book size")
+    x, y = curve(left), curve(right)
+    if not x or not y:
+        return dict(left=left, right=right, status="missing_curve")
+    return dict(left=left, right=right, status="measured",
+                windows=paired_windows(x, y, a["settings"]["startDate"], a["settings"]["endDate"]))

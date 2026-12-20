@@ -145,6 +145,10 @@ class RuntimeTest(unittest.TestCase):
             with patch.object(worker.lib,"simulation_poll_wait",return_value=0):
                 w.poll()
             j=w.jobs[0]
+            self.assertNotIn(j["alpha"], w.controls)
+            current=w.measurements()
+            self.assertIn(j["alpha"], current)
+            self.assertEqual(current[j["alpha"]]["request"],j["request"])
             w.assess(j)
             self.assertEqual(j["state"],"review_pending")
             self.who="analyst"

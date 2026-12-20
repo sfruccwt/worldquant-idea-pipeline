@@ -9,8 +9,9 @@ from urllib.parse import urlsplit
 
 import brain_theme as theme
 import brain_theme_runtime as rt
-from brain_theme_history import controls, comparison, check_comparison, recent_requests, request_key
-from brain_theme_research import prod, simulation, pnl
+from brain_theme_history import (controls, comparison, check_comparison, observation,
+                                 pair_study, recent_requests, request_key)
+from brain_theme_research import prod, simulation, pnl, same_run
 from brain_theme_transport import Transport
 from brain_theme_trial import Trials, curves, lib, references, write
 
@@ -41,7 +42,7 @@ def queue(folder, kind, body, target=None):
         if not all(urlsplit(p).path.startswith(("/data-fields", "/data-sets", "/operators"))
                    for p in body):
             raise PermissionError("Use the field or operator catalog")
-    elif kind != "review":
+    elif kind not in ("review","pair"):
         raise ValueError(kind)
     target_file = folder / f"input-{time.time_ns()}.json"
     write(target_file, dict(kind=kind, created=now(), origin=marker, researcher=rt.actor(),
@@ -212,17 +213,29 @@ class Worker:
                 j["state"]="uncertain"
         self.save()
 
+    def measurements(self):
+        records=self.controls.copy()
+        registered=self.trials.current()["proposals"]
+        for job in self.jobs:
+            d=job.get("detail")
+            if (d and job["origin"]==self.marker and job["id"] in registered
+                    and registered[job["id"]]["request"]==job["request"]
+                    and same_run(job,d,self.grant["start"],now(),self.account)):
+                records[d["id"]]=observation(self.folder.name,job,registered[job["id"]])
+        return records
+
     def batch(self, data):
         items=data["items"]
         if any("registeredAt" in p for p in items):
             raise ValueError("Proposals need fresh registration")
+        records=self.measurements()
         for p in items:
             p.update(researcher=data["researcher"],origin=self.marker)
             if set(p)-{"id","family","title","role","request","thesis","prediction",
                        "researcher","origin","source","test","designReview","formulaReview","parent",
                        "controlAlpha","changedSetting"}:
                 raise ValueError("Unknown proposal fields")
-            check_comparison(p,self.controls)
+            check_comparison(p,records)
         keys = [request_key(p["request"]) for p in items]
         if len(set(keys))!=len(keys) or set(keys).intersection(request_key(j["request"]) for j in self.jobs):
             raise ValueError("Repeated formula with the same settings")
@@ -267,6 +280,9 @@ class Worker:
                     result=self.batch(data)
                 elif data["kind"]=="lookup":
                     result=[self.get(p) for p in data["items"]]
+                elif data["kind"]=="pair":
+                    records=self.measurements()
+                    result=[pair_study(i,records,self.series) for i in data["items"]]
                 else:
                     raise ValueError(data["kind"])
                 self.save()
@@ -353,7 +369,7 @@ class Worker:
                     j["match"]=theme.evidence(detail,self.catalog["body"],j["completedAt"])
                     j["quality"],j["failures"]=simulation(detail)
                     if j.get("controlAlpha"):
-                        j["comparison"]=comparison(j,self.controls)
+                        j["comparison"]=comparison(j,self.measurements())
                 else:
                     j["detailDue"]=time.time()+max(15,retry(response))
                 self.save()
@@ -464,7 +480,7 @@ def main():
     cli=argparse.ArgumentParser()
     cmds=cli.add_subparsers(dest="command",required=True)
     cmds.add_parser("run")
-    for action in ("batch","lookup","review"):
+    for action in ("batch","lookup","review","pair"):
         sub=cmds.add_parser(action)
         sub.add_argument("input",type=Path)
         if action=="batch":
