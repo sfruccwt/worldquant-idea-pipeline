@@ -13,6 +13,7 @@ from brain_v5_research import read
 
 
 HOME = OUTPUT / 'v5-improvement-runtime'
+SLOT_LIMIT = 4
 NEXT = {
     'design': '依据实测瓶颈登记要改变的方法、比较对象和验收指标。',
     'develop': '实现并离线检查改动。诊断只收集只读证据，生产验证须交给独立会话。',
@@ -67,7 +68,7 @@ def view(s):
         return dict(role='unbound',production=False,next='尚未绑定改进会话。生产入口关闭。')
     r=role(s)
     active=s.get('release')
-    data=dict(role=r, boundary=BOUNDARY, goal=s['goal'], cycle=s['cycle'], phase=s['phase'],
+    data=dict(role=r, boundary=BOUNDARY, goal=s['goal'], slotLimit=SLOT_LIMIT, cycle=s['cycle'], phase=s['phase'],
               agreement=s.get('agreement'),
               next=NEXT[s['phase']], hypothesis=s.get('hypothesis'), criterion=s.get('criterion'),
               kind=s.get('kind'), evidence=s.get('evidence'), conclusion=s.get('conclusion'),
@@ -186,7 +187,7 @@ def bind_transport(research):
 
 
 def in_scope(alloc,grant):
-    return (alloc.get('pipeline')=='V5' and 0<=alloc.get('slots',-1)<=grant['slots']
+    return (alloc.get('pipeline')=='V5' and 0<=alloc.get('slots',-1)<=min(SLOT_LIMIT,grant['slots'])
             and set(alloc.get('recoverTrials',[])).issubset(grant['recover'])
             and alloc.get('reviewFolder') in (None,grant['review']))
 
@@ -221,9 +222,9 @@ def release(s, folder, executor):
     p=Path(folder).resolve()
     alloc=read(p/'slot-allocation.json',{})
     if (p.parent!=OUTPUT or not p.name.startswith('alpha-idea-v5-') or alloc.get('pipeline')!='V5'
-            or not 0<alloc.get('slots',0)<=8 or (p/'trial-start.json').exists()
+            or not 0<alloc.get('slots',0)<=SLOT_LIMIT or (p/'trial-start.json').exists()
             or (p/'results-state.json').exists() or (p/'STOP').exists() or any(p.glob('batch-*.json'))):
-        raise ValueError('需要已协调名额的独立空白 V5 实验目录。')
+        raise ValueError(f'需要独立空白 V5 实验目录，名额须已协调且不超过 {SLOT_LIMIT} 路。')
     timer=alloc['shutdown']
     start=datetime.now(timezone.utc)
     if not start<datetime.fromisoformat(timer['drainAt'])<=datetime.fromisoformat(timer['pauseAt']):

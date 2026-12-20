@@ -186,6 +186,24 @@ class Controller(unittest.TestCase):
             module.dispatch.send(queue[0],queue)
         self.assertNotIn('dispatchCommand',queue[0])
 
+    def test_v5_reserves_four_account_slots_for_the_other_session(self):
+        self.design()
+        self.assertEqual(rt.apply('status')['slotLimit'],4)
+        path=self.folder/'slot-allocation.json'
+        for slots in (5,8):
+            rt.persist(path,dict(self.allocation,slots=slots))
+            with self.assertRaisesRegex(ValueError,'4 路'):
+                self.release()
+        self.assertEqual(rt.state()['phase'],'develop')
+        rt.persist(path,dict(self.allocation,slots=4))
+        self.release()
+        os.environ['CODEX_THREAD_ID']='worker'
+        self.assertTrue(rt.apply('status')['production'])
+        rt.persist(path,dict(self.allocation,slots=5))
+        self.assertFalse(rt.apply('status')['production'])
+        with self.assertRaises(PermissionError):
+            rt.require_executor(self.folder,'dispatch')
+
     def test_worker_scope_and_release_are_rechecked_at_each_operation(self):
         self.running()
         self.assertTrue(rt.execution_window(self.folder,self.allocation))

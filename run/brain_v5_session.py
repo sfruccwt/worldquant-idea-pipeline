@@ -103,13 +103,13 @@ def recovered_queue(jobs):
 
 
 def run(folder, cache, review_timeouts=False):
-    from brain_v5_runtime import require_executor
+    from brain_v5_runtime import SLOT_LIMIT, require_executor
     if folder.parent != OUTPUT or not folder.name.startswith('alpha-idea-v5-'):
         raise ValueError('Use a dedicated V5 output directory')
     binding = require_executor(folder, 'run')
     mod = worker(folder)
     allocation = mod.load('slot-allocation.json', {})
-    if (allocation.get('pipeline') != 'V5' or not 0 <= allocation['slots'] <= 8
+    if (allocation.get('pipeline') != 'V5' or not 0 <= allocation['slots'] <= SLOT_LIMIT
             or (not allocation['slots'] and not (folder/'results-state.json').is_file())):
         raise ValueError('Set the V5 slot allocation after checking other active work')
     if (folder / 'STOP').exists() and not mod.load('checkpoint.json', {}).get('inflight'):
