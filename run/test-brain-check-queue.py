@@ -184,6 +184,36 @@ class Checks(unittest.TestCase):
             self.assertIs(queue.choose([a,b,c], 2900), a)
             self.assertEqual(queue.delay([dict(event(2900, 429), retryAfter=700)]), 700)
 
+    def test_unreviewed_candidate_does_not_block_its_own_control(self):
+        old = row('old', *[dict(event(t),kind='advisor') for t in (0,500,1000)])
+        old['admission']['status']='advisor_deferred'
+        x = dict(row('x'),thesis=dict(rejectIf='needs paired evidence',higherSharpeThan='c'))
+        c = dict(id='c',state='planned',role='control')
+        jobs = [old,x,c]
+        self.assertFalse(queue.can_probe(x))
+        self.assertTrue(queue.health(jobs,1299)['pauseSimulations'])
+        self.assertFalse(queue.health(jobs,1300)['pauseSimulations'])
+        self.assertFalse(queue.health(jobs,9000)['pauseSimulations'])
+        self.assertEqual(campaign.dispatch_queue(jobs,None,None,1300),[c])
+        # The economic review is still required, and a reviewed forecast is a real probe.
+        x['completedAt']=event(1100)['at']
+        x['economicReview']=dict(alpha='x',retain=True,reviewedAt=event(1299)['at'],
+                                 rejectIf=x['thesis']['rejectIf'],finding='measured')
+        self.assertTrue(queue.can_probe(x))
+        self.assertTrue(queue.health(jobs,1300)['pauseSimulations'])
+        x['economicReview']['retain']=False
+        self.assertFalse(queue.can_probe(x))
+        self.assertTrue(queue.health([*jobs,row('other')],1300)['pauseSimulations'])
+
+    def test_control_wait_observes_longer_retry_after(self):
+        old = row('old', *[dict(event(t),kind='advisor') for t in (0,500,1000)])
+        old['checkHistory'][-1].update(status=429,retryAfter=620)
+        old['admission']['status']='advisor_deferred'
+        jobs=[old,dict(row('x'),thesis=dict(rejectIf='awaiting control'))]
+        self.assertTrue(queue.health(jobs,1619)['pauseSimulations'])
+        self.assertEqual(queue.health(jobs,1619)['nextProbeAt'],1620)
+        self.assertFalse(queue.health(jobs,1620)['pauseSimulations'])
+
     def test_prod_lanes_survive_restart_and_release_at_deadline(self):
         import brain_prod_check as prod
         a, b, c = row('a', due=450), row('b'), row('c')

@@ -81,6 +81,16 @@ def history_events(jobs):
     return sorted(events, key=lambda e: e[0])
 
 
+def can_probe(row):
+    """A forecast awaiting its comparison cannot send an advisor request."""
+    if not queued(row):
+        return False
+    if not row.get('thesis'):
+        return True
+    from brain_v5_selection import reviewed
+    return reviewed(row)
+
+
 def health(jobs, now):
     """A rolling five-minute start limit and a separate stop on new simulations."""
     events = history_events(jobs)
@@ -129,16 +139,20 @@ def health(jobs, now):
     reasons = []
     if len(unresolved) >= 3 and now - since >= 1800:
         reasons.append('correlation_pending')
+    next_probe = 0
     if len(unavailable) >= 3 and now - unavailable[0] >= 900:
         # With no ID to probe after the last timeout, allow a new candidate after the quiet period.
-        exhausted = (events[-1][2].get('kind') in ('prod', 'advisor') and now >= unavailable[-1] + 300
-                     and not any(queued(row) for row in jobs))
+        retry = max(t + (h.get('retryAfter') or 0) for t, _, h, _ in events if t >= unavailable[0])
+        due = max(unavailable[-1] + 300, retry)
+        exhausted = (events[-1][2].get('kind') in ('prod', 'advisor') and now >= due
+                     and not any(can_probe(row) for row in jobs))
         if not exhausted:
             reasons.append('check_unavailable')
+            next_probe = max(events[-1][0] + 300, due)
     return dict(newLimit=limit, recentStarts=len(starts), unresolvedRepresentatives=len(unresolved),
                 unresolvedSince=since, unavailableSince=unavailable[0] if unavailable else None,
                 unavailableCount=len(unavailable), pauseReasons=reasons,
-                nextProbeAt=events[-1][0] + 300 if 'check_unavailable' in reasons else 0,
+                nextProbeAt=next_probe,
                 pauseSimulations=bool(reasons))
 
 

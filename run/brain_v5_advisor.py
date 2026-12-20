@@ -485,7 +485,7 @@ def remaining_correlation(row):
 def due_choice(jobs, now, previous=()):
     """One request at a time, shared start limits for current and earlier cohorts."""
     import brain_check_queue as checks
-    ready = [r for r in jobs if checks.queued(r) and (not r.get('thesis') or reviewed(r))]
+    ready = [r for r in jobs if checks.can_probe(r)]
     if not ready:
         return None
     rows = [*previous, *jobs]
