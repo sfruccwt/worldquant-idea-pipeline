@@ -84,6 +84,27 @@ class Research(unittest.TestCase):
 
 
 
+class Pairs(unittest.TestCase):
+    def test_matched(self):
+        from brain_v5_pairs import matched
+        spec = dict(parent('A'), variant='A1', legs=['x','y'], weight=.5, context='g', mode='concentrate')
+        data = dict(signals={'x': {'formula':'rank(close)'}, 'y': {'formula':'q=rank(open);q'}},
+                    contexts={'g': CONTEXT})
+        a, b, d, c = matched([spec, dict(spec, id='C', family='C', variant='C1')], data)
+        self.assertEqual([a['id'], b['id'], d['id'], c['id']], ['A','A1','C1','C'])
+        self.assertEqual(b['pairedWith'], a['id'])
+        self.assertNotIn('parent', b)
+        self.assertEqual(b['settings'], a['settings'])
+        self.assertEqual(b['formula'].split('cx=')[0], a['formula'].rsplit(';', 1)[0]+';')
+        self.assertTrue(b['formula'].endswith('outv*(0.12+cx*cx*cx)'))
+        self.assertEqual(b['formula'].split('outv=')[1].split(';')[0], a['formula'].rsplit(';',1)[1])
+
+    def test_names(self):
+        from brain_v5_pairs import build
+        with self.assertRaisesRegex(ValueError, 'collision'):
+            build({'legs': ['x','y'], 'id': 'T'}, {'x': {'formula':'d=close;d'},'y':{'formula':'d=open;d'}})
+
+
 class Ledger(unittest.TestCase):
     def test_hourly_count(self):
         from datetime import datetime, timezone, timedelta
