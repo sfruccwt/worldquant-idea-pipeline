@@ -40,6 +40,8 @@ def observation(folder, job, proposal):
     return dict(
         folder=folder, id=job["id"], role=job["role"], completedAt=job["completedAt"],
         title=proposal.get("title"), prediction=proposal["prediction"],
+        thesis=proposal["thesis"], controlAlpha=proposal.get("controlAlpha"),
+        changedSetting=proposal.get("changedSetting"),
         comparison=proposal["thesis"]["comparison"], rejectIf=proposal["thesis"]["rejectIf"],
         binding=proposal["binding"], request=job["request"], settings=d["settings"],
         outcome=job["state"], quality=job.get("quality"),
@@ -71,7 +73,15 @@ def check_comparison(proposal, records):
     old, new = ref["request"], proposal["request"]
     a, b = old["settings"], new["settings"]
     same_code = request_key(old)[0] == request_key(new)[0]
-    if change is not None:
+    if change == "market":
+        case = proposal["thesis"].get("marketCase")
+        if not isinstance(case, str) or not case.strip():
+            raise ValueError("Explain when the original mechanism should apply in this market")
+        if (not same_code or old["type"] != new["type"] or a.keys() != b.keys()
+                or a["region"] == b["region"]
+                or any(a[k] != b[k] for k in a if k not in {"region", "universe"})):
+            raise ValueError("Keep the original formula and trading settings for a new region")
+    elif change is not None:
         if (change not in {"neutralization", "truncation", "decay"} or not same_code
                 or a.keys() != b.keys() or {k for k in a if a[k] != b[k]} != {change}):
             raise ValueError("Keep the formula and change only the declared trading setting")
@@ -97,6 +107,17 @@ def comparison(proposal, records):
     prior = checks(base["checks"])
     comparable = [dict(name=k[0], year=k[1], startDate=k[2], endDate=k[3],
                        delta=diff(new[k], prior[k])) for k in new if k in prior]
+    if proposal.get("changedSetting") == "market":
+        def market(settings, row):
+            return dict(region=settings["region"], universe=settings["universe"],
+                        sharpe=row.get("sharpe"), fitness=row.get("fitness"),
+                        checks=[c for c in row["checks"] if c["name"] in {
+                            "LOW_SHARPE", "LOW_FITNESS", "LOW_SUB_UNIVERSE_SHARPE",
+                            "LOW_2Y_SHARPE", "IS_LADDER_SHARPE"}])
+
+        return dict(controlAlpha=alpha, changedSetting="market",
+                    source=market(base["settings"], base),
+                    local=market(proposal["detail"]["settings"], observed))
     return dict(controlAlpha=alpha, changedSetting=proposal.get("changedSetting"),
                 sharpe=diff(observed.get("sharpe"), base.get("sharpe")),
                 fitness=diff(observed.get("fitness"), base.get("fitness")),
@@ -126,10 +147,13 @@ def paired_windows(x, y, start, end):
     annual = defaultdict(float)
     for d in dates:
         annual[d[:4]] += x[d] - y[d]
+    def trailing(years):
+        return segment([d for d in dates if int(d[:4]) >= int(end[:4])-years+1])
+
     split = (int(start[:4]) + int(end[:4])) // 2
     return dict(full=segment(dates), early=segment([d for d in dates if int(d[:4]) <= split]),
                 late=segment([d for d in dates if int(d[:4]) > split]),
-                lastTwoYears=segment([d for d in dates if int(d[:4]) >= int(end[:4])-1]),
+                lastTwoYears=trailing(2), lastThreeYears=trailing(3), lastFourYears=trailing(4),
                 yearsAhead=sum(v > 0 for v in annual.values()), yearsObserved=len(annual))
 
 

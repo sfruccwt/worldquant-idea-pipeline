@@ -16,9 +16,8 @@ OPERATORS = OUTPUT / "base-factor-catalog-20261115/is-baseline-20261116/operator
 FIELDS = OUTPUT / "level1-expansion-20261129/field-inventory.json"
 FIELD_SCOPE = {"instrumentType": "EQUITY", "region": "USA", "universe": "TOP3000", "delay": 1}
 LIMIT = 64
-# These names were rejected as reserved by the platform even though they are
-# absent from the current field directory (12-05 independent Idea receipts).
-EXTRA_RESERVED = {"acquired_goodwill", "keep", "tail", "delta", "step"}
+# Reserved names observed outside the scope of the local field directory.
+EXTRA_RESERVED = {"acquired_goodwill", "cash", "keep", "tail", "delta", "step"}
 LITERALS = {"true", "false", "True", "False", "NaN", "nan"}
 NUMBER = r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
 IDENT = r"[A-Za-z_]\w*"
