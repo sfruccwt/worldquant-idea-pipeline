@@ -627,7 +627,11 @@ def due_choice(jobs, now, previous=()):
                     priority = -1
                 elif key == 'check' and started and not any(
                         rows_of(r['alpha'], h['response']) for h in history):
-                    priority = -1
+                    first = next(h for h in history if h['status']==200 and h['response']['path']==target)
+                    # Early full retries yield to ordinary work, including an unstarted self check.
+                    early = (not state['nextProbeAt'] and checks.blank(first)
+                             and now < checks.seconds(first['at']) + FULL_RETRY)
+                    priority = 2 if early else -1
                 elif key in ('check','prod') and not history and not state['nextProbeAt']:
                     # Order a first request against due retries by actual time waiting.
                     approval = (r.get('economicReview') or {}).get('reviewedAt')
@@ -635,10 +639,11 @@ def due_choice(jobs, now, previous=()):
                         priority, due = 0, max(due, checks.seconds(approval))
             choices.append((priority, due, r['id'], target or '', r))
     if choices:
-        priority, _, _, url, row = min(choices)
+        priority, due, _, url, row = min(choices)
         if imminent and priority >= 0:
             return None
         row['advisorPath'] = url
+        row['advisorSchedule'] = dict(route=url, due=due or None, priority=priority, selected=now)
         return row
     return None
 
@@ -687,10 +692,16 @@ def evaluate(job, get, port, allow):
     conflict = blocked_measurement(alpha, job.get('checkHistory', []), require_report=True)
     if conflict:
         return finish('correlation_review','单项相关性达到限值，未确认平台例外',conflict=conflict)
+    schedule=job.pop('advisorSchedule',None)
     start=time.time()
     proof,receipt=next_review(job,get)
     if receipt:
         event=check_event(alpha,receipt,port,start)
+        if schedule and schedule['route']==receipt.get('path'):
+            barrier=getattr(get,'checkAfter',None)
+            if type(barrier) in (int,float):
+                schedule['accountAfter']=barrier or None
+            event['schedule']=schedule
         job.setdefault('checkHistory',[]).append(event)
         job.setdefault('advisorStarted',start)
     if proof['state']=='rejected':

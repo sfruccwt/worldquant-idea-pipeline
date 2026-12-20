@@ -645,6 +645,7 @@ def run(batch=None):
     def get(path):
         nonlocal next_check, login_check_at
         if path.endswith('/check') or '/correlations/' in path:
+            get.checkAfter = next_check
             response = timed_check(path)
             gap = 60 if response.get('status') == 429 else prod.GAP
             next_check = time.time() + max(gap, dispatch.retry(response))
@@ -765,6 +766,9 @@ def run(batch=None):
             if backlog:
                 extra.extend(backlog.data.values())
             late.step(get, extra, time.time(), current=jobs)
+        elif (late and checking and login_check_at is None and not refill
+              and 0 < next_check - time.time() <= prod.GAP):
+            late.refresh_portfolio(get, time.time())
         if backlog and checking and login_check_at is None and time.time() >= next_check:
             now = time.time()
             review = backlog.choose([*prior, *jobs], now)

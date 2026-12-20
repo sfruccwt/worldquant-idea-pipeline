@@ -6,6 +6,15 @@ from brain_v5_research import read
 from brain_v5_selection import reviewed
 
 
+def waiting_for_first(row):
+    """Only a completed and economically reviewed candidate can still need a first check."""
+    end = row.get('admission') or {}
+    return (end.get('status') == 'window_pending' and end.get('coexistenceChecked')
+            and end.get('expiredAt') is not None and not row.get('checkHistory')
+            and row.get('advisorStarted') is None and row.get('role') == 'candidate'
+            and bool(row.get('thesis')) and reviewed(row))
+
+
 def still_open(row, now):
     """An experimental cutoff can precede the original advisor deadline."""
     end = row.get('admission') or {}
@@ -23,7 +32,10 @@ def recovered(folder, source):
     originals = {r.get('alpha'): r for r in source}
     for alpha, row in updated.items():
         old = originals[alpha]
-        before = old['checkHistory']
+        before = old.get('checkHistory', [])
+        first = row.get('firstQueueAt')
+        if first and (not waiting_for_first(old) or first < old['admission']['expiredAt']):
+            raise ValueError('Unmatched first check: ' + alpha)
         carried = row.get('continuedAt')
         if carried:
             start = (row.get('advisorTimeout') or {}).get('start', row.get('advisorStarted'))
@@ -33,7 +45,7 @@ def recovered(folder, source):
         if obs:
             i = obs['index']
             prior = old
-            if carried and i >= len(before):
+            if (carried or first) and i >= len(before):
                 prior = dict(old, checkHistory=row['checkHistory'][:i],selfAfter=row.get('selfAfter'))
                 if advisor.blocked_measurement(alpha, prior['checkHistory']):
                     prior['admission'] = dict(status='correlation_review')
@@ -42,7 +54,7 @@ def recovered(folder, source):
                     or row['checkHistory'][i]['at'] != obs['at']
                     or obs['path'] != delayed_path(prior)):
                 raise ValueError('Inconsistent delayed measurement: ' + alpha)
-        if (not eligible(old) or not (row.get('advisorTimeout') or obs or carried)
+        if (not eligible(old) or not (row.get('advisorTimeout') or obs or carried or first)
                 or row['checkHistory'][:len(before)] != before
                 or any(row.get(k) != old.get(k) for k in (
                     'id','alpha','request','dispatch','simulation','detail','role','thesis','economicReview'))):
@@ -68,7 +80,7 @@ def delayed_path(row):
 def eligible(row):
     return (row.get('role') == 'candidate' and row.get('thesis') and reviewed(row)
             and ((row.get('admission') or {}).get('status') == 'advisor_deferred'
-                 or advisor.screened_only(row)
+                 or waiting_for_first(row) or advisor.screened_only(row)
                  or ((row.get('admission') or {}).get('status') == 'correlation_review' and delayed_path(row) is not None))
             and (not row.get('advisorTimeout') or (not row.get('finalRecovery')
                  and (advisor.remaining_correlation(row) is not None or advisor.waiting_for_both(row))))
@@ -87,7 +99,7 @@ def withdrawals(folder, source, updates):
         if (decision['alpha'] != alpha or not decision.get('finding','').strip()
                 or not reviewed(row) or row.get('role') != 'candidate'
                 or datetime.fromisoformat(decision['at']) < datetime.fromisoformat(row['economicReview']['reviewedAt'])
-                or latest['admission']['status'] not in ('advisor_deferred','correlation_review')):
+                or latest['admission']['status'] not in ('advisor_deferred','correlation_review','window_pending')):
             raise ValueError('Unmatched withdrawal of a closed candidate: ' + ident)
     return entries
 
@@ -194,7 +206,7 @@ class LateReviews:
             withdrawn = withdrawals(folder,source,updates)
             read_control_curves(folder, source, port.research)
             for original in source:
-                if not original.get('checkHistory'):
+                if not original.get('checkHistory') and not waiting_for_first(original):
                     continue
                 alpha = original['alpha']
                 if original['id'] in withdrawn or not eligible(original):
@@ -212,7 +224,7 @@ class LateReviews:
         target = directory / 'reviews.json'
         records = read(target,{})
         records.update({j['alpha']: j for j in self.rows
-                        if (j.get('advisorTimeout') or j.get('delayedRead') or j.get('continuedAt'))
+                        if (j.get('advisorTimeout') or j.get('delayedRead') or j.get('continuedAt') or j.get('firstQueueAt'))
                         and self.owners[j['alpha']] == directory})
         self.port.research.write(target,records)
 
@@ -261,13 +273,33 @@ class LateReviews:
         self.save(self.owners[job['alpha']])
         print('Delayed observation', job['id'], h['status'], h['values'], flush=True)
 
-    def step(self, get, extra, now, current=()):
+    def resume_window(self, now):
         # Continue a short trial's outstanding calculations on the original 25-minute clock.
         for row in self.rows:
-            if still_open(row, now):
+            if waiting_for_first(row) and now >= row['admission']['expiredAt']:
+                row['firstQueueAt'] = now
+                row['checkHistory'] = []
+            elif still_open(row, now):
                 row['continuedAt'] = now
-                row['admission'] = dict(status='pending', alpha=row['alpha'], reason='复核当前名单')
-                self.save(self.owners[row['alpha']])
+            else:
+                continue
+            row['admission'] = dict(status='pending', alpha=row['alpha'], reason='复核当前名单')
+            self.save(self.owners[row['alpha']])
+
+    def local_due(self, now):
+        waiting = (r for r in self.pending() if not r['admission'].get('coexistenceChecked')
+                   and r.get('checkDue',0) <= now)
+        return min(waiting, key=lambda r:(r.get('advisorStarted',float('inf')), r['id']), default=None)
+
+    def refresh_portfolio(self, get, now):
+        """During a gap, refresh one portfolio and never request a check or correlation."""
+        self.resume_window(now)
+        target = self.local_due(now)
+        if target:
+            self.evaluate(target,get,False)
+
+    def step(self, get, extra, now, current=()):
+        self.resume_window(now)
         # Allocate each independent result once, regardless of which trial owns the candidate.
         reopened = advisor.resume_after_recovery([*current, *self.rows], extra)
         if reopened:
@@ -277,16 +309,23 @@ class LateReviews:
                 self.port.dispatch.save(current)
             print('Review after service recovery', reopened, flush=True)
         target = advisor.due_choice([*current, *self.rows], now, extra)
-        if not any(target is row for row in self.rows):
-            target = next((r for r in self.pending() if not r['admission'].get('coexistenceChecked')
-                           and r.get('checkDue', 0) <= now), None)
+        if target is not None and not any(target is row for row in self.rows):
+            return
+        if target is None:
+            target = self.local_due(now)
         if not target:
             if not self.pending():
                 self.observe(get, [*extra, *current], now)
             return
+        self.evaluate(target,get,bool(target['admission'].get('coexistenceChecked')))
+
+    def evaluate(self, target, get, allow):
         directory = self.owners[target['alpha']]
         port = SimpleNamespace(**vars(self.port), HERE=directory,
                                save=lambda name, data: self.port.research.write(directory/name, data))
-        if advisor.evaluate(target, get, port, True):
+        if advisor.evaluate(target, get, port, allow):
+            if not allow and target['admission'].get('coexistenceChecked'):
+                from time import time
+                target['portfolioCheckedAt'] = time()
             self.save(directory)
             print('Late consultant review', target['id'], target['admission']['status'], flush=True)

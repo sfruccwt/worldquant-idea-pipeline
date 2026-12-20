@@ -1076,6 +1076,190 @@ class Advisor(unittest.TestCase):
         row['checkHistory'][-1]['response']=self.single('prod',.74)
         self.assertFalse(still_open(row,start+350))
 
+    def test_only_reviewed_candidates_can_receive_a_first_check_after_close(self):
+        import json
+        from types import SimpleNamespace
+        from brain_v5_late import LateReviews, waiting_for_first
+        from brain_check_queue import seconds
+        from brain_v5_advisor import due_choice
+        from copy import deepcopy
+        sample=self.final_sample()
+        t=seconds(sample['completedAt'])+60
+        del sample['checkHistory'],sample['advisorStarted']
+        sample.update(admission=dict(status='window_pending',coexistenceChecked=True,expiredAt=t))
+        self.assertTrue(waiting_for_first(sample))
+        for changes in (dict(economicReview={}),dict(checkHistory=[{}]),dict(role='control'),
+                        dict(economicReview=dict(sample['economicReview'],retain=False)),dict(advisorStarted=t),
+                        dict(admission=dict(status='window_pending',expiredAt=t))):
+            self.assertFalse(waiting_for_first(dict(sample,**changes)))
+        def write(p,r):
+            p.write_text(json.dumps(r),encoding='utf8')
+        port=SimpleNamespace(research=SimpleNamespace(write=write))
+        with TemporaryDirectory() as temp,patch('brain_v5_advisor.validate_new',return_value=True):
+            folder=Path(temp)
+            write(folder/'checkpoint.json',dict(phase='paused',inflight=[],pendingAdmissions=[]))
+            write(folder/'trial-end.json',dict(endedAt='2026-03-01T00:06:00Z'))
+            write(folder/'results-state.json',[sample])
+            q=LateReviews([folder],port)
+            q.resume_window(t-1)
+            self.assertFalse(q.pending())
+            q.resume_window(t+12)
+            q=LateReviews([folder],port)
+            winner,=q.pending()
+            self.assertEqual(winner['firstQueueAt'],t+12)
+            self.assertNotIn('advisorStarted',winner)
+            self.assertIsNone(due_choice(q.rows,t+100))
+            self.assertIs(q.local_due(t+100),winner)
+            winner['admission']['coexistenceChecked']=True
+            self.assertIs(due_choice(q.rows,t+100),winner)
+            readback=research.read(folder/'results-state.json')
+            self.assertEqual(readback,[sample])
+            changed=deepcopy(readback[0])
+            changed['economicReview']['retain']=False
+            write(folder/'results-state.json',[changed])
+            with self.assertRaisesRegex(ValueError,'Unmatched first check'):
+                LateReviews([folder],port)
+
+    def test_portfolio_gap_uses_one_oldest_trial_without_a_cloud_check(self):
+        from brain_v5_late import LateReviews
+        from brain_check_queue import seconds
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from copy import deepcopy
+        t=seconds(self.full()['at'])
+        def sample(k,start):
+            row=deepcopy(self.final_sample())
+            row.update(id=k,alpha=k,advisorStarted=start,admission=dict(status='pending'))
+            return row
+        later=sample('A',t+300)
+        early=sample('B',t+20)
+        backoff=sample('C',t)
+        backoff['checkDue']=t+900
+        ready=sample('R',t+10)
+        ready['admission']['coexistenceChecked']=True
+        new=sample('Z',t)
+        del new['advisorStarted']
+        pending=[new,later,early,backoff,ready]
+        q=LateReviews([],SimpleNamespace(research=None))
+        q.rows=pending
+        q.owners={j['alpha']:Path('closed') for j in pending}
+        q.save=Mock()
+        get=Mock()
+        def refresh(row,get,port,allow):
+            self.assertFalse(allow)
+            row['admission']['coexistenceChecked']=True
+            return True
+        with patch('brain_v5_advisor.evaluate',side_effect=refresh) as check:
+            q.refresh_portfolio(get,t+600)
+            self.assertEqual(check.call_count,1)
+            self.assertIs(check.call_args.args[0],early)
+            self.assertGreater(early['portfolioCheckedAt'],0)
+            self.assertEqual(early['advisorStarted'],t+20)
+            q.save.assert_called_once()
+            q.refresh_portfolio(get,t+610)
+            self.assertIs(check.call_args.args[0],later)
+            self.assertEqual(check.call_count,2)
+            q.refresh_portfolio(get,t+620)
+            self.assertIs(check.call_args.args[0],new)
+            q.refresh_portfolio(get,t+630)
+            self.assertEqual(check.call_count,3)
+            q.refresh_portfolio(get,t+900)
+            self.assertIs(check.call_args.args[0],backoff)
+            get.assert_not_called()
+
+    def test_current_due_check_has_priority_over_unchecked_older_portfolio(self):
+        from brain_v5_late import LateReviews
+        from unittest.mock import Mock
+        q=LateReviews([],None)
+        older=self.final_sample()
+        older['admission']=dict(status='pending')
+        q.rows=[older]
+        current=dict(id='fresh',alpha='Y',admission=dict(status='pending',coexistenceChecked=True))
+        q.evaluate=Mock()
+        q.step(None,[],1,current=[current])
+        q.evaluate.assert_not_called()
+        q.refresh_portfolio(None,2)
+        q.evaluate.assert_called_once_with(older,None,False)
+
+    def test_window_recheck_in_a_gap_preserves_first_measurement_and_eligibility(self):
+        from brain_v5_late import LateReviews
+        from brain_check_queue import seconds
+        from unittest.mock import Mock
+        from copy import deepcopy
+        row=self.final_sample()
+        t=seconds(self.full()['at'])
+        row['advisorStarted']=t
+        row['admission'].update(expiredAt=t+310,coexistenceChecked=True)
+        raw=deepcopy(row['checkHistory'])
+        q=LateReviews([],None)
+        q.rows=[row]
+        q.owners={'X':Path('closed')}
+        q.save=Mock()
+        q.evaluate=Mock()
+        q.refresh_portfolio(None,t+320)
+        q.evaluate.assert_called_once_with(row,None,False)
+        self.assertNotIn('coexistenceChecked',row['admission'])
+        self.assertEqual(row['advisorStarted'],t)
+        self.assertEqual(row['continuedAt'],t+320)
+        self.assertEqual(row['checkHistory'],raw)
+        q.save.assert_called_once()
+        row['admission']['status']='rejected'
+        q.refresh_portfolio(None,t+330)
+        q.evaluate.assert_called_once()
+
+    def test_due_first_self_precedes_only_early_full_retries(self):
+        import brain_v5_advisor as a
+        from brain_check_queue import seconds
+        def event(raw,**more):
+            return dict(at=raw['at'],status=200,response=raw,kind='advisor',**more)
+        raw=self.full(SELF_CORRELATION='ERROR',PROD_CORRELATION='PENDING')
+        t=seconds(raw['at'])
+        base=dict(status='pending',coexistenceChecked=True)
+        pc=[event(dict(self.single('prod'),at=d,body='')) for d in (
+             '2026-02-28T23:59:25Z','2026-03-01T00:00:30Z','2026-03-01T00:01:01Z')]
+        delayed=dict(id='X',alpha='X',admission=base,checkDue=t+91,checkHistory=[pc[0],event(raw),*pc[1:]])
+        empty=dict(self.full(),path=a.path('Y'),body='')
+        early=dict(id='Y',alpha='Y',admission=base,checkHistory=[event(empty)])
+        evidence=dict(self.full(),path=a.path('Z'))
+        prior=[dict(alpha='Z',checkHistory=[event(evidence,values={a.PC:.3})])]
+        self.assertIs(a.due_choice([early],t+95,prior),early)
+        self.assertEqual(early['advisorPath'],a.path('Y'))
+        self.assertIs(a.due_choice([early,delayed],t+95,prior),delayed)
+        self.assertEqual(delayed['advisorPath'],a.path('X',a.SC))
+        self.assertEqual(delayed['advisorSchedule']['due'],t+91)
+        self.assertIs(a.due_choice([early,delayed],t+310,prior),early)
+        self.assertEqual(early['advisorSchedule']['priority'],-1)
+        delayed['checkDue']=t+140
+        self.assertIs(a.due_choice([delayed,early],t+95,prior),early)
+
+    def test_advisor_clock_is_separate_from_platform_receipt(self):
+        import brain_v5_advisor as a
+        from brain_check_queue import seconds
+        from unittest.mock import Mock
+        from types import SimpleNamespace
+        raw=self.full(SELF_CORRELATION='ERROR')
+        t=seconds(raw['at'])
+        job=self.final_sample()
+        job.update(state='complete',advisorStarted=t,simulation='s',dispatch={'status':201},
+                   admission=dict(status='pending',coexistenceChecked=True),
+                   checkDue=t+30,checkHistory=[dict(at=raw['at'],status=200,response=raw)])
+        self.assertIs(a.due_choice([job],t+42),job)
+        at='2026-03-01T00:00:45Z'
+        empty=dict(self.single(),body='',at=at)
+        get=Mock(return_value=empty,checkAfter=t+38)
+        port=SimpleNamespace(research=SimpleNamespace(now=lambda:at),save=Mock(),
+                    dispatch=SimpleNamespace(retry=lambda _:1),
+                    check_attempt=lambda r,when:dict(at=when,status=200,response=r,verdicts={},values={}))
+        with patch('time.time',return_value=t+43):
+            self.assertTrue(a.evaluate(job,get,port,True))
+        last=job['checkHistory'][-1]
+        self.assertEqual(last['schedule']['accountAfter'],t+38)
+        self.assertEqual(last['schedule']['selected'],t+42)
+        self.assertEqual(seconds(last['selectedAt']),t+43)
+        self.assertIs(last['response'],empty)
+        self.assertNotIn('schedule',empty)
+        self.assertNotIn('advisorSchedule',job)
+
     def test_continuation_rechecks_the_live_portfolio_before_any_network_poll(self):
         import json
         from types import SimpleNamespace
