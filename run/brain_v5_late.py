@@ -119,8 +119,13 @@ def final_read(rows, others, now):
                     or advisor.blocked_measurement(row['alpha'], history)):
                 continue
         if obs:
-            if (state == 'correlation_review' and obs['index'] == len(history)-1
-                    and checks.blank(history[-1]) and now - last >= advisor.FULL_RETRY):
+            elapsed = now - last
+            # Consume the current computation. A later standalone poll would start a new one.
+            follow = (state == 'correlation_review' or
+                      (state == 'advisor_deferred' and elapsed < 1800
+                       and obs['path'] == delayed_path(row)))
+            if (follow and obs['index'] == len(history)-1
+                    and checks.blank(history[-1]) and elapsed >= advisor.FULL_RETRY):
                 options.append((0, row['id'], row, obs['path']))
             continue
         if now - last < 3600:
