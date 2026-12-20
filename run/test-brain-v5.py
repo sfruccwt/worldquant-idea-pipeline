@@ -682,6 +682,19 @@ class HistoricalComparisons(unittest.TestCase):
                 topics(t,d,9,'B','X')
             self.assertEqual(topics(t,d,9),board)
 
+    def test_precedents_present_refutations_as_well_as_support(self):
+        from brain_v5_catalog import precedents
+        a=dict(alpha='A',referenceId='P',rejectIf='opposite',retain=False,review='disproved')
+        rows=[a,dict(a,alpha='B',referenceId='A',retain=True,review='supported'),
+              dict(a,alpha='C'),dict(a,alpha='D',referenceId='Q'),
+              dict(alpha='E',referenceId='A')]
+        reports=list(precedents(rows,'A'))
+        self.assertEqual([(r['relation'],r['alpha'],r['retain']) for r in reports],
+                         [('基准','A',False),('直接对照','B',True),('同源','C',False)])
+        self.assertEqual(reports[0]['rejectIf'],'opposite')
+        self.assertEqual(reports[0]['review'],'disproved')
+        self.assertEqual([r['alpha'] for r in precedents(rows,'P')],['A','C'])
+
     def test_topics_distinguish_drafts_and_unreviewed_measurements(self):
         from brain_v5_catalog import topics
         import json
@@ -707,6 +720,63 @@ class HistoricalComparisons(unittest.TestCase):
             self.assertEqual([(r['id'],r['controls'],r['registered']) for r in board['drafts']],
                              [('A',['K'],True),('B',[],False)])
 
+
+    def test_review_bundle_keeps_contrasts_and_does_not_register(self):
+        from brain_v5_catalog import incoming
+        import json
+        with TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            home, trial = d/'desk-A', d/'trial'
+            home.mkdir()
+            trial.mkdir()
+            a = dict(Selection().idea(),referenceId='R')
+            k = dict(a,id='K',role='control',formula='x=rank(close);-x')
+            def write(path,rows):
+                path.write_text(json.dumps(rows),encoding='utf8')
+                return path
+            reference = dict(alpha='R',formula=k['formula'],settings=k['settings'],comparedBy=['prior'],
+                             historicalProduction=dict(value=.8),review='opposite direction')
+            write(d/'controls.json',[reference])
+            first = write(home/'draft-11-a.json',[a,k])
+            second = write(home/'draft-11-b.json',[dict(a,id='B')])
+            write(home/'draft-12-c.json',[dict(a,id='C')])
+            rows = list(incoming(trial,d,11))
+            self.assertEqual([r['id'] for r in rows[0]['rows']],['A','K'])
+            report, contrast = rows[0]['rows']
+            self.assertEqual(report['formula'],a['formula'])
+            self.assertEqual(report['changes'],['- -x','+ x'])
+            self.assertEqual(report['reference']['comparedBy'],['prior'])
+            self.assertEqual(report['reference']['historicalProduction'],dict(value=.8))
+            self.assertFalse(report['issues'])
+            self.assertTrue(contrast['issues'])
+            self.assertEqual(report['thesis'],a['thesis'])
+            self.assertFalse(list(trial.iterdir()))
+            self.assertEqual(research.read_wave([first]),[a,k])
+            self.assertEqual(research.read_wave([second,first]),[dict(a,id='B'),a,k])
+            write(trial/'batch-01.json',[a])
+            remaining = list(incoming(trial,d,11))
+            self.assertEqual(remaining[0]['registered'],['A'])
+            write(trial/'batch-02.json',[k])
+            self.assertEqual([r['rows'][0]['id'] for r in incoming(trial,d,11)],['B'])
+
+    def test_review_bundle_exposes_unknown_reference_and_forecast_errors(self):
+        from brain_v5_catalog import inspect_draft
+        a = dict(Selection().idea(), referenceId='unknown',formula='x=rank(volume);x')
+        preview = inspect_draft(a,{})
+        self.assertEqual(preview['formula'],a['formula'])
+        self.assertIn('Reference not in this catalog',str(preview['issues']))
+        self.assertIn('economic field mapping',str(preview['issues']))
+        self.assertGreater(preview['operatorCount'],0)
+        self.assertNotIn('plannedAt',a['thesis'])
+
+    def test_combined_files_still_reject_duplicate_versions(self):
+        import json
+        with TemporaryDirectory() as tmp:
+            paths = [Path(tmp)/name for name in ('a.json','b.json')]
+            for path in paths:
+                path.write_text(json.dumps([Selection().idea()]),encoding='utf8')
+            with self.assertRaisesRegex(ValueError,'Existing version'):
+                research.precheck(research.read_wave(paths),[],{})
 
     def test_earlier_production_reads_are_scoped_to_the_measured_id(self):
         from tempfile import TemporaryDirectory
@@ -912,6 +982,34 @@ class Advisor(unittest.TestCase):
     def single(self, kind='self', n=.61):
         return dict(status=200, path='/alphas/X/correlations/'+kind, at='2026-03-01T00:05:00Z',
                     body={'schema':{'name':kind+'Correlation'},'max':n})
+
+    def test_last_self_read_gets_one_slot_before_the_cutoff(self):
+        from datetime import datetime, timezone
+        from brain_check_queue import seconds
+        import brain_v5_advisor as a
+        t = seconds(self.full()['at'])
+        def event(raw, offset):
+            at = datetime.fromtimestamp(t+offset,timezone.utc).isoformat()
+            return dict(at=at,response=dict(raw,at=at),status=200,kind='advisor')
+        hist = [event(self.full(SELF_CORRELATION='ERROR',PROD_CORRELATION='PENDING'),300),
+                event(dict(self.single(),body=''),971),
+                event(dict(self.single(),body=''),1197.5),
+                event(self.single('prod',.6486),1407)]
+        row = dict(id='X',alpha='X',advisorStarted=t,checkHistory=hist,checkDue=t+1437,
+                   admission=dict(status='pending',coexistenceChecked=True))
+        self.assertFalse(a.route_options(row,t+1439))
+        self.assertEqual(a.route_options(row,t+1440),[(0,t+1440,a.path('X',a.SC))])
+        self.assertIs(a.due_choice([row],t+1440),row)
+        self.assertEqual(row['advisorSchedule']['priority'],-2)
+        hist[2]['retryAfter'] = 290
+        self.assertFalse(a.route_options(row,t+1487))
+        self.assertTrue(a.route_options(row,t+1488))
+        hist[2] = event(dict(self.single(),body=''),1317)
+        self.assertFalse(a.route_options(row,t+1481))
+        self.assertTrue(a.route_options(row,t+1482))
+        hist.pop()
+        self.assertNotIn(a.path('X',a.SC),[url for _,_,url in a.route_options(row,t+1482)])
+        self.assertEqual(a.expire_checks([row],t+1500),[row])
 
     def test_must_have_diversity(self):
         import brain_v5_advisor as a
@@ -1275,6 +1373,95 @@ class Advisor(unittest.TestCase):
         self.assertTrue(a.wait_to_start(row,t+599,{'A','B'}))
         self.assertFalse(a.wait_to_start(row,t+600,{'A','B'}))
         self.assertFalse(a.wait_to_start(row,t+330,{'A','B','X'}))
+
+    def bad_sequence(self):
+        import brain_v5_advisor as a
+        from brain_check_queue import seconds
+        from datetime import datetime,timezone
+        t=seconds(self.full()['at'])
+        def sample(key,offset,form):
+            at=datetime.fromtimestamp(t+offset,timezone.utc).isoformat()
+            if form:
+                raw=dict(self.full(SELF_CORRELATION='ERROR',PROD_CORRELATION='PENDING'),
+                         at=at,path=a.path(key))
+            else:
+                raw=dict(self.single('prod'),at=at,path=a.path(key,a.PC),body='')
+            return dict(response=raw,at=at,status=200,kind='advisor')
+        rows=[dict(id=k,alpha=k,checkHistory=[sample(k,offset,True),sample(k,offset+120,False)])
+              for k,offset in zip('ABC',(0,260,520))]
+        rows.append(dict(id='D',alpha='D',checkHistory=[sample('D',900,True)]))
+        return t+900, rows, sample
+
+    def test_tables_without_either_correlation_do_not_reset_the_pause(self):
+        import brain_v5_advisor as a
+        t,prior,sample=self.bad_sequence()
+        self.assertEqual(a.correlation_pause(prior,t+35),t+300)
+        self.assertEqual(a.correlation_pause(prior,t+300),t+300)
+        self.assertFalse(a.correlation_pause(prior[:-1],t+60))
+        self.assertFalse(a.correlation_pause([prior[0],prior[0],prior[0],prior[-1]],t+60))
+        prior[-1]['checkHistory'].append(sample('D',1200,False))
+        self.assertFalse(a.correlation_pause(prior,t+1201))
+
+    def test_a_direct_or_official_decision_ends_the_pause(self):
+        import brain_v5_advisor as a
+        t,prior,sample=self.bad_sequence()
+        for receipt in (self.single(),self.single('prod'),self.full(PROD_CORRELATION='FAIL'),
+                        self.full(PROD_CORRELATION='PENDING')):
+            event=sample('X',931,False)
+            event['response']=dict(receipt,at=event['at'])
+            ready=dict(id='X',alpha='X',checkHistory=[event])
+            self.assertFalse(a.correlation_pause([*prior,ready],t+40))
+        wrong=sample('X',931,False)
+        wrong['response']=dict(self.single('prod'),at=wrong['at'],path=a.path('Q',a.PC))
+        self.assertTrue(a.correlation_pause([*prior,dict(alpha='X',checkHistory=[wrong])],t+40))
+
+    def test_pause_lets_an_outstanding_full_report_and_last_item_finish(self):
+        import brain_v5_advisor as a
+        t,prior,sample=self.bad_sequence()
+        fresh=dict(id='X',alpha='X',admission=dict(status='pending',coexistenceChecked=True))
+        self.assertIsNone(a.due_choice([fresh],t+299,prior))
+        self.assertIs(a.due_choice([fresh],t+300,prior),fresh)
+        self.assertEqual(fresh['advisorPath'],a.path('X',a.PC))
+        self.assertEqual(fresh['advisorSchedule']['pauseUntil'],t+300)
+        full=sample('X',640,True)
+        full['response']['body']=''
+        active=dict(fresh,checkHistory=[full])
+        self.assertIs(a.due_choice([active],t+51,prior),active)
+        self.assertEqual(active['advisorPath'],a.path('X'))
+        c=sample('X',0,True)
+        c['response']['body']=self.full(SELF_CORRELATION='ERROR')['body']
+        current=dict(fresh,checkHistory=[c])
+        self.assertIs(a.due_choice([current],t+50,prior),current)
+        self.assertEqual(current['advisorPath'],a.path('X',a.SC))
+
+    def test_preserve_only_due_single_lookups_while_cooling(self):
+        import brain_v5_advisor as a
+        t,prior,sample=self.bad_sequence()
+        pc=a.path('X',a.PC)
+        history=[]
+        self.assertFalse(a.keep_poll(history,pc))
+        for offset in (0,30,60,165,465):
+            history.append(sample('X',offset,False))
+            self.assertEqual(a.keep_poll(history,pc),offset<465)
+        history.append(sample('X',2465,False))
+        self.assertTrue(a.keep_poll(history,pc))
+        single=sample('X',0,False)
+        single['response']['path']=a.path('X',a.SC)
+        self.assertTrue(a.keep_poll([single],a.path('X',a.SC)))
+        evt=sample('X',165,False)
+        evt['response']['path']=a.path('X',a.SC)
+        self.assertFalse(a.keep_poll([single,evt],a.path('X',a.SC)))
+
+    def test_stalled_services_keep_the_same_production_retry_deadline(self):
+        import brain_v5_advisor as a
+        t,prior,sample=self.bad_sequence()
+        active=dict(id='X',alpha='X',admission=dict(status='pending',coexistenceChecked=True),
+                    checkHistory=[sample('X',900,False)])
+        self.assertIsNone(a.due_choice([active],t+29,prior))
+        self.assertIs(a.due_choice([active],t+30,prior),active)
+        self.assertEqual(active['advisorPath'],a.path('X',a.PC))
+        active['checkHistory'][0]['retryAfter']=170
+        self.assertIsNone(a.due_choice([active],t+168,prior))
 
     def test_due_first_self_precedes_only_early_full_retries(self):
         import brain_v5_advisor as a

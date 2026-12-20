@@ -43,6 +43,8 @@ def observations(history, account, settings, study, aliases, sources, submitted,
                    title=job.get('title') or old.get('description') or row.get('name'),
                    prediction=job.get('prediction'),test=job.get('test'),
                    comparison=(job.get('thesis') or {}).get('comparison'),
+                   rejectIf=(job.get('thesis') or {}).get('rejectIf'),
+                   retain=(job.get('economicReview') or {}).get('retain'),
                    review=(job.get('economicReview') or {}).get('finding'),outcome=report.get('status'),
                    conflicts=[p['against'] for p in report.get('pairs',[]) if not p['allowed']],
                    simPass=decision(checks,simulation=True)=='passed',
@@ -278,6 +280,90 @@ def topics(trial, directory, cycle, desk=None, reference=None, question=None):
     return dict(questions=sorted(notes,key=lambda r:r['at']),drafts=drafts,unreviewed=need)
 
 
+def changes(before, after):
+    """Preserve the order of assignments. Report both sides of each change."""
+    from difflib import ndiff
+    def statements(code):
+        return [part.strip() for part in code.split(';') if part.strip()]
+    return [line for line in ndiff(statements(before), statements(after))
+            if line.startswith(('- ', '+ '))]
+
+
+def inspect_draft(row, references):
+    from brain_formula_preflight import FIELD_SCOPE, inspect_request
+    from brain_v5_selection import validate
+    report = {k:row[k] for k in ('id','role','title','family','source','prediction','test',
+                                 'designReview','formulaReview','thesis','formula','settings','parent')
+              if k in row}
+    problems = []
+    try:
+        validate(row)
+    except ValueError as exc:
+        problems.append(str(exc))
+    config = dict(FIELD_SCOPE, language='FASTEXPR', unitHandling='VERIFY')
+    inspected = inspect_request(dict(type='REGULAR', regular=row['formula'], settings=config))
+    report['operatorCount'] = inspected['operatorCount']
+    problems.extend(e['message'] for e in inspected['errors'])
+    if row['settings'].keys() - TRADING:
+        problems.append('Only trading controls may vary')
+    key = row.get('referenceId')
+    reference = references.get(key)
+    if reference:
+        report['reference'] = {k:reference[k] for k in (
+            'alpha','title','review','comparedBy','settings','historicalProduction','productionNeighbor',
+            'conflicts','overlap','simPass','failed','sharpe','sub','returns','bookSize') if reference.get(k) is not None}
+        report['changes'] = changes(reference['formula'],row['formula'])
+        if not report['changes']:
+            problems.append('No change in formula from the measured reference')
+    elif key:
+        problems.append('Reference not in this catalog: ' + key)
+    report['issues'] = problems
+    return report
+
+
+def incoming(trial, directory, cycle):
+    """Review all rows of each fresh file together, including its experimental controls."""
+    sent = {r['id'] for path in trial.glob('batch-*.json') for r in read(path)}
+    references = None
+    for path in sorted(directory.glob(f'desk-*/draft-{cycle:02}-*.json')):
+        rows = read(path)
+        registered = [r['id'] for r in rows if r['id'] in sent]
+        if len(rows)==len(registered):
+            continue
+        if references is None:
+            references = {r['alpha']:r for r in read(directory/'controls.json',[])}
+        yield dict(file=str(path.relative_to(directory)), registered=registered,
+                   rows=[inspect_draft(r,references) for r in rows])
+
+
+def precedents(controls, reference):
+    """Keep the chosen reference, direct comparisons and studies sharing its parent."""
+    parent = next((r.get('referenceId') for r in controls if r['alpha']==reference), None)
+    for r in controls:
+        link = r.get('referenceId')
+        if r['alpha']==reference:
+            relation = '基准'
+        elif link==reference:
+            relation = '直接对照'
+        elif parent and link==parent:
+            relation = '同源'
+        else:
+            continue
+        if not r.get('review') and not r.get('rejectIf'):
+            continue
+        yield dict(relation=relation,alpha=r['alpha'],reference=link,
+                   title=r.get('title'),prediction=r.get('prediction'),rejectIf=r.get('rejectIf'),
+                   retain=r.get('retain'),review=r.get('review'),outcome=r.get('outcome'))
+
+
+def show_precedents(directory, reference):
+    import json
+    if not reference or reference=='independent':
+        return
+    for item in precedents(read(directory/'controls.json',[]),reference):
+        print(json.dumps(item,ensure_ascii=False))
+
+
 def show_topics(board):
     for row in board['questions']:
         print(row['desk'], row['reference'], row['question'])
@@ -294,11 +380,20 @@ if __name__=='__main__':
     action=parser.add_mutually_exclusive_group(required=True)
     action.add_argument('--archive',type=Path)
     action.add_argument('--topics',type=int)
+    action.add_argument('--incoming',type=int)
+    action.add_argument('--precedents')
     parser.add_argument('--desk')
     parser.add_argument('--reference')
     parser.add_argument('--question')
     args = parser.parse_args()
-    if args.topics is not None:
+    if args.incoming is not None:
+        import json
+        for batch in incoming(args.trial,args.directory,args.incoming):
+            print(json.dumps(batch, ensure_ascii=False))
+    elif args.topics is not None:
         show_topics(topics(args.trial,args.directory,args.topics,args.desk,args.reference,args.question))
+        show_precedents(args.directory,args.reference)
+    elif args.precedents:
+        show_precedents(args.directory,args.precedents)
     else:
         print('Matched observations and comparable controls:',*build(args.trial,args.directory,args.archive))

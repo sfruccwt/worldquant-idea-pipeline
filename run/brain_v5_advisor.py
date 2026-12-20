@@ -7,7 +7,7 @@ import brain_consultant as consultant
 import brain_consultant_daily as daily
 import brain_prod_check as prod
 from brain_v5_selection import reviewed, validate
-from brain_v5_checks import production_retry
+from brain_v5_checks import PROD_LOOKS, blank_origin, production_retry
 
 SC = 'SELF_CORRELATION'
 PC = 'PROD_CORRELATION'
@@ -490,6 +490,14 @@ def route_options(row, now, responsive=(), lead=False):
                 delay = 360
             else:
                 delay = 90
+            started = row.get('advisorStarted')
+            if (started is not None and url == path(alpha,SC) and not followup
+                    and checks.blank(last) and delay > 165):
+                # Reserve one account slot before the budget expires for the sole missing result.
+                remaining = started + prod.BUDGET - checks.seconds(last['at'])
+                if (remaining - delay < prod.GAP and now < started + prod.BUDGET
+                        and remaining_correlation(row) == url):
+                    delay = max(165, remaining - 2 * prod.GAP)
             due = max(due, checks.seconds(last['at']) + max(delay, last.get('retryAfter') or 0))
         if due <= now:
             priority = 0 if prior or (screening and not checks_sent and url == primary) else 1 if checked else 2 if not history else 3
@@ -589,6 +597,49 @@ def wait_to_start(row, now, pending):
     return not approval or now - checks.seconds(approval) < 600
 
 
+def correlation_pause(rows, now):
+    """Recommend one quiet interval after sustained activity with neither correlation resolved."""
+    import brain_check_queue as checks
+    stopped = set()
+    blanks = 0
+    latest = previous = None
+    for at, alpha, event, _ in reversed(checks.history_events(rows)):
+        if latest is None:
+            latest = at
+            if now - latest >= 600:
+                return 0
+        if previous is not None and previous - at >= 300:
+            break
+        previous = at
+        raw = event.get('response') or {}
+        if event.get('status') != 200:
+            continue
+        verdict = {t['name']:t['result'] for t in rows_of(alpha, raw)}
+        if any(verdict.get(k) in ('PASS','FAIL') or correlation(alpha,k,raw) is not None
+               for k in ENDPOINT):
+            break
+        if (verdict.get(DD)=='PASS' and verdict.get(SC)=='ERROR'
+                and verdict.get(PC)=='PENDING'):
+            stopped.add(alpha)
+        if checks.blank(event) and raw.get('path') in (path(alpha,SC),path(alpha,PC)):
+            blanks += 1
+        if latest - at >= 900 and len(stopped) >= 3 and blanks >= 3:
+            return latest + 300
+    return 0
+
+
+def keep_poll(history, url):
+    """Protect outstanding first reports and the agreed short-term correlation lookups."""
+    import brain_check_queue as checks
+    requests = [e for e in history if (e.get('response') or {}).get('path') == url]
+    if not requests or not checks.blank(requests[-1]):
+        return False
+    if url.endswith('/check'):
+        return True
+    elapsed = checks.seconds(requests[-1]['at']) - blank_origin(requests)
+    return elapsed < (PROD_LOOKS[-1] if url.endswith('/prod') else 165)
+
+
 def due_choice(jobs, now, previous=()):
     """One request at a time, shared start limits for current and earlier cohorts."""
     import brain_check_queue as checks
@@ -599,13 +650,15 @@ def due_choice(jobs, now, previous=()):
     state = checks.health(rows, now)
     if now < state['nextProbeAt']:
         return None
+    pause = 0 if state['nextProbeAt'] else correlation_pause(rows, now)
+    restart = bool(pause and now >= pause)
     active, pending = active_routes(rows, now)
     responsive = recent_turnaround(rows, now)
     available = (not any(r.get('checkHistory') for r in ready)
                  and production_available(rows, active, now))
     # During an outage the full check must keep the next five-minute probe.
     lead = (not state['nextProbeAt'] and active['prod'] < 3
-            and (available or production_leads(rows, now)))
+            and (restart or available or production_leads(rows, now)))
     choices = []
     imminent = False
     for r in ready:
@@ -630,6 +683,8 @@ def due_choice(jobs, now, previous=()):
             options = [(SPARE_PRIORITY + 1, checks.seconds(history[0]['at']), path(r['alpha'], SC))]
         for priority, due, target in options:
             if target:
+                if pause > now and target != last_needed and not keep_poll(history, target):
+                    continue
                 key = target.split('/')[-1]
                 started = any(h.get('status') == 200 and h['response']['path'] == target for h in history)
                 if (not started and target != last_needed and not state['nextProbeAt']
@@ -659,6 +714,8 @@ def due_choice(jobs, now, previous=()):
                     approval = (r.get('economicReview') or {}).get('reviewedAt')
                     if approval:
                         priority, due = 0, max(due, checks.seconds(approval))
+                    if restart and key == 'prod':
+                        priority = -1
             choices.append((priority, due, r['id'], target or '', r))
     if choices:
         priority, due, _, url, row = min(choices)
@@ -666,7 +723,7 @@ def due_choice(jobs, now, previous=()):
             return None
         row['advisorPath'] = url
         row['advisorSchedule'] = dict(route=url, due=due or None, priority=priority, selected=now,
-                                      waitingIds=len(pending))
+                                      waitingIds=len(pending), pauseUntil=pause or None)
         return row
     return None
 

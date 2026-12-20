@@ -139,6 +139,17 @@ def precheck(ideas, completed, base):
             raise ValueError((r['id'], check['errors']))
 
 
+def read_wave(paths):
+    """Only combine files the executor explicitly selected, in review order."""
+    rows = []
+    for path in paths:
+        batch = read(path)
+        if not isinstance(batch, list) or not batch:
+            raise ValueError(f'Expected a non-empty proposal list: {path}')
+        rows.extend(batch)
+    return rows
+
+
 def stage(folder, tag, ideas):
     from brain_v5_session import worker
     from brain_v5_runtime import require_executor
@@ -172,6 +183,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('folder', type=Path)
     parser.add_argument('tag')
-    parser.add_argument('proposals', type=Path)
+    parser.add_argument('proposals', type=Path, nargs='+')
     args = parser.parse_args()
-    stage(args.folder.resolve(), args.tag, read(args.proposals))
+    stage(args.folder.resolve(), args.tag, read_wave(args.proposals))

@@ -10,16 +10,23 @@ PROD_LOOKS = (0, 30, 60, 165, 465)
 SPARE_LOOK = 60
 
 
-def production_retry(polls, now):
-    """Return the gap after the last reply and whether to yield to normal queue work."""
+def blank_origin(polls):
+    """Start of the latest uninterrupted run of empty responses for one service."""
     from brain_check_queue import blank, seconds
-    origin = last = seconds(polls[-1]['at'])
+    origin = seconds(polls[-1]['at'])
     for p in reversed(polls[:-1]):
         at = seconds(p['at'])
         if not blank(p) or origin - at >= 1800:
             break
         origin = at
-    elapsed = last - origin
+    return origin
+
+
+def production_retry(polls, now):
+    """Return the gap after the last reply and whether to yield to normal queue work."""
+    from brain_check_queue import seconds
+    origin = blank_origin(polls)
+    elapsed = seconds(polls[-1]['at']) - origin
     for offset in PROD_LOOKS[1:]:
         spare = offset == SPARE_LOOK
         if offset <= elapsed or (spare and now >= origin + offset + GAP):
