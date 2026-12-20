@@ -92,6 +92,14 @@ class LateReviews:
     def pending(self):
         return [r for r in self.rows if r['admission']['status'] == 'pending']
 
+    def expire(self, now):
+        expired = advisor.expire_checks(self.rows, now)
+        for job in expired:
+            d = self.owners[job['alpha']]
+            self.port.research.write(d / f"admission-{job['alpha']}.json", job['admission'])
+        for directory in {self.owners[j['alpha']] for j in expired}:
+            self.save(directory)
+
     def step(self, get, extra, now, current=()):
         if advisor.resume_after_recovery(self.rows, [*extra, *current]):
             for d in {self.owners[j['alpha']] for j in self.pending()}:

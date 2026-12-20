@@ -694,6 +694,15 @@ def run(batch=None):
                     job['reconcileDue'] = time.time() + 90
                 if job['state'] in {'running', 'awaiting_detail'}:
                     dispatch.receive(job, jobs)
+        if view['pipeline'] == 'V5':
+            from brain_v5_advisor import expire_checks
+            expired = expire_checks(jobs, time.time())
+            for row in expired:
+                save(f"admission-{row['alpha']}.json", row['admission'])
+            if expired:
+                dispatch.save(jobs)
+            if late:
+                late.expire(time.time())
         if prod.expire(jobs, time.time(), save):
             dispatch.save(jobs)
         health = check_health(jobs)

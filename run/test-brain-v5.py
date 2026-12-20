@@ -560,6 +560,28 @@ class Advisor(unittest.TestCase):
         row['admission']=timeout
         self.assertFalse(a.resume_after_recovery([row],[evidence]))
 
+    def test_advisor_expiry_keeps_the_full_history_without_a_final_poll(self):
+        import brain_v5_advisor as a
+        import brain_check_queue as checks
+        raw=self.full(SELF_CORRELATION='ERROR',PROD_CORRELATION='PENDING')
+        started=checks.seconds(raw['at'])
+        action=dict(at=raw['at'],response=raw,status=200)
+        r=dict(id='first',alpha='X',admission=dict(status='pending',coexistenceChecked=True),
+               advisorStarted=started,checkDue=started+2500,checkHistory=[action])
+        self.assertFalse(a.expire_checks([r],started+1499))
+        self.assertEqual(a.expire_checks([r],started+1500),[r])
+        self.assertEqual(r['admission']['status'],'advisor_deferred')
+        self.assertEqual(r['admission']['next'],self.single()['path'])
+        self.assertEqual(r['checkHistory'],[action])
+        self.assertFalse(a.expire_checks([r],started+1800))
+        def other(at):
+            s=dict(self.single(),path='/alphas/Y/correlations/self',at=at)
+            return dict(alpha='Y',checkHistory=[dict(response=s,at=at,status=200)])
+        self.assertFalse(a.resume_after_recovery([r],[other('2026-03-01T00:24:59Z')]))
+        self.assertTrue(a.resume_after_recovery([r],[other('2026-03-01T00:25:01Z')]))
+        passed=dict(r,advisorStarted=started,checkHistory=[dict(action,response=self.full())])
+        self.assertFalse(a.expire_checks([passed],started+1800))
+
     def test_last_valid_correlation_first_across_two_trials(self):
         import brain_v5_advisor as a
         from brain_check_queue import seconds

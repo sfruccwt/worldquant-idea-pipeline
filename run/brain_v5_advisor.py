@@ -220,6 +220,27 @@ def blocked_measurement(alpha, history):
     return None
 
 
+def expire_checks(jobs, now):
+    """Close elapsed consultant windows locally, even during a shared service cooldown."""
+    expired = []
+    for row in jobs:
+        started = row.get('advisorStarted')
+        if (started is None or now < started + prod.BUDGET
+                or (row.get('admission') or {}).get('status') != 'pending'):
+            continue
+        history = row.get('checkHistory', [])
+        if not history:
+            continue
+        alpha = row['alpha']
+        proof = for_portfolio(assess(alpha, [h['response'] for h in history]), row.get('selfAfter'))
+        if proof['state'] != 'pending' or blocked_measurement(alpha, history):
+            continue
+        row['admission'] = dict(status='advisor_deferred', alpha=alpha, next=proof['next'],
+                                reason='单轮 25 分钟尚缺终判', expiredAt=started + prod.BUDGET)
+        expired.append(row)
+    return expired
+
+
 def resume_after_recovery(jobs, previous=()):
     """Recheck a timeout once, only after another ID confirms that endpoint works."""
     import brain_check_queue as checks
@@ -228,7 +249,7 @@ def resume_after_recovery(jobs, previous=()):
         admission = row.get('admission') or {}
         if admission.get('status') != 'advisor_deferred' or row.get('advisorTimeout'):
             continue
-        last = checks.seconds(row['checkHistory'][-1]['at'])
+        last = max(checks.seconds(row['checkHistory'][-1]['at']), admission.get('expiredAt', 0))
         recovered = max(recovery_time([*jobs, *previous], row['alpha'], service)
                         for service in recovery_endpoints(row))
         if recovered <= last:
