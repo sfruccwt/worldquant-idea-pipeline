@@ -1004,7 +1004,7 @@ class Advisor(unittest.TestCase):
         row['advisorTimeout'] = dict(start=0,service='self',recoveredAt=1)
         return row
 
-    def test_two_unresolved_services_need_an_unused_joint_receipt(self):
+    def test_early_recovery_of_both_requires_an_unused_joint_receipt(self):
         import brain_v5_advisor as a
         from brain_check_queue import seconds
         from brain_v5_late import eligible, final_read
@@ -1016,7 +1016,7 @@ class Advisor(unittest.TestCase):
         job = self.double_missing()
         with patch('brain_v5_advisor.validate_new',return_value=True):
             self.assertTrue(eligible(job))
-        self.assertIsNone(final_read([job], [], seconds(now)+86400))
+        self.assertIsNone(final_read([job], [], seconds(now)+3599))
         for proof in (witness(other='X'),witness('2026-03-01T01:04:59Z'),
                       witness(SELF_CORRELATION='ERROR'),witness(PROD_CORRELATION='PENDING'),
                       witness(DATA_DIVERSITY='PENDING')):
@@ -1260,7 +1260,7 @@ class Advisor(unittest.TestCase):
         row['checkHistory'][-1]['retryAfter']=9000
         self.assertIsNone(final_read([row],[],now+100))
 
-    def test_idle_review_requires_exactly_one_unresolved_number(self):
+    def test_idle_review_excludes_incomplete_or_conflicting_records(self):
         from brain_v5_late import final_read
         from brain_check_queue import seconds
         now = seconds('2026-03-01T04:05:00Z')
@@ -1269,6 +1269,56 @@ class Advisor(unittest.TestCase):
                       dict(row,delayedRead={'index':1}),dict(row,finalRecovery={'index':2})):
             self.assertIsNone(final_read([other],[],now))
         row['checkHistory'][-1]['response']=self.single('prod',.73)
+        self.assertIsNone(final_read([row],[],now))
+
+    def test_idle_joint_observation_uses_last_budget_after_singles(self):
+        import brain_v5_advisor as a
+        from brain_check_queue import seconds
+        from brain_v5_late import LateReviews, final_read
+        from unittest.mock import Mock
+        now = seconds('2026-03-01T02:05:00Z')
+        row = self.double_missing()
+        one = dict(self.final_sample(),id='z',advisorTimeout={'start':1})
+        self.assertIsNone(final_read([row],[],now-1))
+        self.assertIsNone(final_read([row],[dict(state='pending')],now))
+        self.assertIsNone(final_read([row],[dict(finalRecovery={'idleAt':now-7199})],now))
+        self.assertIsNone(final_read([row],[dict(checkHistory=[dict(at='2026-03-01T01:36:00Z')])],now))
+        self.assertEqual(final_read([row,one],[],now),(one,a.path('X',a.PC)))
+        self.assertEqual(final_read([row],[],now),(row,a.path('X')))
+        get = Mock()
+        late = LateReviews([],None)
+        late.rows = [row]
+        late.owners={'X':'d'}
+        late.save=Mock()
+        late.observe(get,[],now)
+        get.assert_not_called()
+        self.assertEqual(late.pending(),[row])
+        self.assertEqual(row['finalRecovery']['service'],'full')
+        self.assertEqual(row['finalRecovery']['idleAt'],now)
+        self.assertEqual(row['finalRecovery']['index'],len(row['checkHistory']))
+        self.assertNotIn('coexistenceChecked',row['admission'])
+        self.assertEqual([r[2] for r in a.route_options(row,now)],[a.path('X')])
+        row['admission']=row['finalRecovery']['admission']
+        self.assertIsNone(final_read([row],[],now+8500))
+
+    def test_idle_joint_requires_two_unresolved_empty_reads_and_no_failed_check(self):
+        from brain_v5_late import final_read
+        from brain_check_queue import seconds
+        now=seconds('2026-03-01T04:05:00Z')
+        for key,value in (('DATA_DIVERSITY','ERROR'),('PROD_CORRELATION','FAIL')):
+            row=self.double_missing()
+            initial=dict(SELF_CORRELATION='ERROR',PROD_CORRELATION='PENDING')
+            initial[key]=value
+            row['checkHistory'][0]['response']=self.full(**initial)
+            self.assertIsNone(final_read([row],[],now))
+        row=self.double_missing()
+        row['checkHistory'][-1]['response']=self.single('self',.73)
+        self.assertIsNone(final_read([row],[],now))
+        row=self.double_missing()
+        row['checkHistory'].pop()
+        self.assertIsNone(final_read([row],[],now))
+        row=self.double_missing()
+        del row['advisorTimeout']
         self.assertIsNone(final_read([row],[],now))
 
     def test_idle_review_rechecks_current_holdings_and_shares_last_attempt(self):

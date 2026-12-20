@@ -100,9 +100,9 @@ def read_control_curves(folder, source, research, only=None):
 
 
 def final_read(rows, others, now):
-    """One delayed observation of the last missing value in an otherwise idle queue."""
+    """Use one idle observation, prioritizing the last missing value."""
     import brain_check_queue as checks
-    options = []
+    options, joint = [], []
     all_rows = [*rows, *others]
     last_idle = max(((row.get('finalRecovery') or {}).get('idleAt', 0)
                      for row in all_rows), default=0)
@@ -130,14 +130,18 @@ def final_read(rows, others, now):
             continue
         if now - last < 3600:
             continue
+        if row.get('advisorTimeout') and advisor.waiting_for_both(row):
+            # Reuse the idle slot only if no final single measurement is due.
+            joint.append((last, row['id'], row, advisor.path(row['alpha'])))
+            continue
         url = delayed_path(row)
         if url and (state == 'correlation_review' or (
                 url == row['admission'].get('next')
                 and any(e['response']['path'] == url and checks.blank(e) for e in history))):
             options.append((last, row['id'], row, url))
-    if not options:
+    if not (options or joint):
         return None
-    stamp, _, selected, url = min(options, key=lambda t:t[:2])
+    stamp, _, selected, url = min(options or joint, key=lambda t:t[:2])
     for row in all_rows:
         if (row.get('admission') or {}).get('status') == 'pending' or row.get('state') == 'pending':
             return None
@@ -209,7 +213,8 @@ class LateReviews:
         if job.get('advisorTimeout'):
             # Spend the same two-read budget, starting with a fresh local coexistence check.
             job['finalRecovery'] = dict(start=job.pop('advisorStarted'), idleAt=now,
-                                        service=url.rsplit('/',1)[-1], index=len(job['checkHistory']),
+                                        service='full' if url == advisor.path(job['alpha']) else url.rsplit('/',1)[-1],
+                                        index=len(job['checkHistory']),
                                         admission=job['admission'])
             job['admission'] = dict(status='pending', alpha=job['alpha'], reason='复核当前名单')
             job['checkDue'] = 0
