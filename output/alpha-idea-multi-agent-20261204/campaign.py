@@ -115,7 +115,7 @@ def progress(jobs, baseline, slots, active_idea=None):
             'fieldReviews': [r['id'] for r in jobs if r['state'] == 'field_review'],
             'prodReviews': [r['id'] for r in jobs if (r.get('admission') or {}).get('status')
                             in ('research_review', 'prod_review', 'prod_timeout')],
-            'checkQueue': checks.health([*PREVIOUS_REVIEWS, *jobs], time.time()),
+            'checkQueue': check_health(jobs),
             **({'roundFeedback': feedback_entry(HERE / 'results-state.json', active_idea, jobs)} if active_idea else {}),
             **result_counts(jobs),
             'completed': sum(job['state'] == 'complete' for job in jobs),
@@ -473,6 +473,10 @@ def dispatch_queue(jobs, scoped, active_idea, now):
             and now >= job.get('dispatchDue', 0)]
 
 
+def check_health(jobs):
+    return checks.health([*PREVIOUS_REVIEWS, *jobs], time.time())
+
+
 def fill_slots(jobs, scoped, active_idea, slots, drain_at, measured=None):
     allocation = load('slot-allocation.json', {'slots': 0})
     live = sum(job['state'] in ACTIVE for job in jobs)
@@ -488,7 +492,7 @@ def fill_slots(jobs, scoped, active_idea, slots, drain_at, measured=None):
         if allocation.get('validationOnly') and current['id'] > 5:
             return None
         free = min(free, scheduler.budget(current, jobs)['remaining'])
-    if free <= 0 or checks.health(jobs, time.time())['pauseSimulations']:
+    if free <= 0 or check_health(jobs)['pauseSimulations']:
         return None
     if allocation.get('shutdown'):
         drain_at = min(drain_at, datetime.fromisoformat(allocation['shutdown']['drainAt']).timestamp())
@@ -670,7 +674,7 @@ def run(batch=None):
                     dispatch.receive(job, jobs)
         if prod.expire(jobs, time.time(), save):
             dispatch.save(jobs)
-        health = checks.health(jobs, time.time())
+        health = check_health(jobs)
         if health['pauseSimulations']:
             slots = 0
         refill = (can_open and not enough and not dispatch.stopped()

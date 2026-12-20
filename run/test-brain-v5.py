@@ -744,6 +744,27 @@ class Advisor(unittest.TestCase):
         self.assertIsNone(a.due_choice([row],t+601,earlier))
 
 
+    def test_prior_audit_outage_blocks_refill_and_checkpoint_together(self):
+        from brain_v5_session import worker
+        from datetime import datetime
+        now = datetime.fromisoformat('2026-03-01T01:00:00Z').timestamp()
+        with TemporaryDirectory() as folder:
+            api = worker(Path(folder))
+            events = []
+            for minute in (42,50,59):
+                raw = dict(self.single(),at=f'2026-03-01T00:{minute}:00Z',body='')
+                events.append(dict(at=raw['at'],response=raw,kind='advisor',status=200))
+            api.PREVIOUS_REVIEWS = [dict(id='earlier',alpha='X',checkHistory=events)]
+            with (patch.object(api.time,'time',return_value=now),
+                  patch.object(api,'load',return_value={'slots':8}),
+                  patch.object(api,'dispatch_queue') as proposed):
+                self.assertTrue(api.check_health([])['pauseSimulations'])
+                api.fill_slots([],None,None,8,now+1200)
+                proposed.assert_not_called()
+                api.PREVIOUS_REVIEWS = []
+                self.assertFalse(api.check_health([])['pauseSimulations'])
+
+
 class Ledger(unittest.TestCase):
     def test_hourly_count(self):
         from datetime import datetime, timezone, timedelta
