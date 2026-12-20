@@ -42,12 +42,21 @@ def reviewed(job):
             and datetime.fromisoformat(review['reviewedAt']) >= datetime.fromisoformat(job['completedAt']))
 
 
+def comparison_id(plan):
+    keys = [key for key in ('higherSharpeThan','higherReturnThan') if key in plan]
+    if not keys:
+        return None
+    if len(keys)!=1 or not isinstance(plan[keys[0]],str) or not plan[keys[0]].strip():
+        raise ValueError('Select one explicit same-wave comparison')
+    return plan[keys[0]]
+
+
 def contrast(job, controls):
     """Read the two predeclared, same-settings arms without interpreting other evidence."""
     from math import isfinite
     from brain_consultant_daily import matches
     plan = job['thesis']
-    control = controls.get(plan['higherSharpeThan'])
+    control = controls.get(comparison_id(plan))
     if not control or any(row.get('state') != 'complete' or not row.get('simulation')
                           or (row.get('dispatch') or {}).get('status') != 201
                           or row['detail']['id'] != row['alpha'] for row in (job, control)):
@@ -62,6 +71,15 @@ def contrast(job, controls):
                    for row in (control,job))):
         raise ValueError('Mismatched measured control: ' + job['id'])
     validate(control)
+    if plan.get('higherReturnThan'):
+        left,right = (r['detail']['is'] for r in (job,control))
+        x,y = left.get('returns'),right.get('returns')
+        a,b = left.get('bookSize'),right.get('bookSize')
+        if (any(type(v) not in (int,float) or not isfinite(v) for v in (x,y,a,b))
+                or a <= 0 or a != b):
+            return None
+        return dict(control=control['alpha'],completedAt=control['completedAt'],
+                    candidateReturn=x,controlReturn=y,bookSize=a,higher=x>y)
 
     def scores(row):
         m = row['detail']['is']
@@ -75,7 +93,7 @@ def contrast(job, controls):
 
 
 def require_contrast(job, controls, decision):
-    if not job['thesis'].get('higherSharpeThan') or not decision.get('retain'):
+    if not comparison_id(job['thesis']) or not decision.get('retain'):
         return
     result = contrast(job, controls)
     if (not result or not result['higher'] or
@@ -84,11 +102,16 @@ def require_contrast(job, controls, decision):
 
 
 def rejection(job, controls):
-    if not job['thesis'].get('higherSharpeThan'):
+    if not comparison_id(job['thesis']):
         return
     result = contrast(job, controls)
     if not result or result['higher']:
         return
+    if job['thesis'].get('higherReturnThan'):
+        return dict(alpha=job['alpha'], retain=False, reviewedAt=datetime.now(timezone.utc).isoformat(),
+                    rejectIf=job['thesis']['rejectIf'], finding=(
+                        f"同资本年化收益 {result['candidateReturn']:.4%}，"
+                        f"未高于对照 {result['control']} 的 {result['controlReturn']:.4%}。"))
     a, b = result['candidateScores']
     c, d = result['controlScores']
     return dict(alpha=job['alpha'], retain=False, reviewedAt=datetime.now(timezone.utc).isoformat(),
@@ -135,7 +158,7 @@ def register(ideas):
     by_id = {j['id']:j for j in ideas}
     for item in ideas:
         validate(item)
-        other = item['thesis'].get('higherSharpeThan')
+        other = comparison_id(item['thesis'])
         if other is not None:
             control = by_id.get(other)
             if (item['role'] != 'candidate' or not control or control['role'] != 'control'

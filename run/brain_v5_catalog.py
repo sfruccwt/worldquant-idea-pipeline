@@ -68,7 +68,7 @@ def compare_curves(curves, details, references, group, end):
     summary = {}
     for alpha,detail in details.items():
         usable = correlations.loc[alpha].dropna()
-        row = dict(scope=len(references),comparable=len(usable),conflicts=[])
+        row = dict(scope=len(references),comparable=len(usable),conflicts=[],exceptions=[])
         summary[alpha] = row
         if usable.empty:
             continue
@@ -80,6 +80,10 @@ def compare_curves(curves, details, references, group, end):
                 raise ValueError('Inconsistent daily PnL comparison: '+alpha+' '+other)
             if not (pair['allowed'] or reverse):
                 row['conflicts'].append(other)
+            elif pair['r'] >= .70:
+                row['exceptions'].append(dict(against=other,r=pair['r'],
+                   candidateSharpe=pair.get('candidateSharpe'),otherSharpe=pair.get('counterpartSharpe'),
+                   forward=bool(pair['allowed']),reverse=bool(reverse)))
             if other == nearest:
                 row.update(nearest=nearest,r=pair['r'],days=pair['days'])
     return summary
@@ -132,17 +136,37 @@ def scenarios(metrics):
     return out
 
 
-def overlap(details, submitted, pending, end, notes):
-    """Report coverage separately from the count of blocked reference IDs."""
-    tools = reserve.policy().tools
-    for path in OUTPUT.glob('alpha-idea-v5-*/late/curve-*.json'):
-        alpha = path.stem[6:]
-        if alpha not in details or tools.curve(alpha):
+def prior_observations(notes):
+    """Supplement the experiment log with dated, raw consultant receipts."""
+    for path in (OUTPUT/'v42-prod-pilot-20261219').glob('pc-*.json'):
+        receipt = read(path)
+        parts = receipt.get('path','').split('/')
+        if len(parts)==5 and parts[:2]==['','alphas'] and parts[3:]==['correlations','prod']:
+            note_production(notes,parts[2],receipt)
+    for path in (OUTPUT/'brain-daily-submission').glob('????-??-??/results-state.json'):
+        for row in read(path,[]):
+            if row.get('alpha'):
+                note_production(notes,row['alpha'],row.get('fullCheck') or {})
+
+
+def local_pnl(tools, subjects):
+    """Use an exact ID for each saved PnL, including controls outside the active bank."""
+    files = [(p.stem[6:],p) for p in OUTPUT.glob('alpha-idea-v5-*/late/curve-*.json')]
+    bank = OUTPUT/'v42-research-pilot-20261219/validation-bank/daily-pnl'
+    files.extend((p.stem,p) for p in bank.glob('*.json'))
+    for alpha,path in files:
+        if alpha not in subjects or tools.curve(alpha):
             continue
         receipt = read(path)
         if (receipt.get('status')==200 and receipt.get('path')==f'/alphas/{alpha}/recordsets/daily-pnl'
                 and ((receipt.get('body') or {}).get('schema') or {}).get('name')=='daily-pnl'):
             tools.evidence._curves[alpha] = path
+
+
+def overlap(details, submitted, pending, end, notes):
+    """Report coverage separately from the count of blocked reference IDs."""
+    tools = reserve.policy().tools
+    local_pnl(tools, details)
     ids = set(submitted) | set(pending)
     details = {k:v for k,v in details.items() if k not in ids and tools.curve(k)}
     missing = sorted(k for k in ids if not tools.curve(k))
@@ -193,7 +217,9 @@ def build(folder, directory, archive):
         for event in read(path,[]):
             if event.get('alpha') and event.get('response'):
                 note_production(notes,event['alpha'],event['response'])
-    for root in sorted(OUTPUT.glob('alpha-idea-v[45]-*')):
+    prior_observations(notes)
+    roots = [*OUTPUT.glob('alpha-idea-v[45]-*'),OUTPUT/'v42-research-pilot-20261219']
+    for root in sorted(roots):
         if root!=archive and not (root/'trial-end.json').is_file():
             if read(root/'checkpoint.json',{}).get('phase') not in ('completed','paused'):
                 continue

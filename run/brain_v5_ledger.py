@@ -254,7 +254,7 @@ def source_outcomes(jobs, baseline, aliases, products):
 def consultant_receipts(folder, cutoff=None, *, late_only=False):
     """Time the first proven daily shortlist readback. Keep previously submitted receipts."""
     from brain_v5_advisor import assess, identity, verified, readback, record
-    from brain_v5_selection import require_contrast, reviewed, validate
+    from brain_v5_selection import comparison_id, require_contrast, reviewed, validate
     from brain_consultant import pyramids
     now = cutoff or datetime.now(timezone.utc)
     jobs = read(folder/'results-state.json')
@@ -301,7 +301,7 @@ def consultant_receipts(folder, cutoff=None, *, late_only=False):
         history=j.get('checkHistory',[])
         if j.get('thesis'):
             validate(j)
-            other = j['thesis'].get('higherSharpeThan')
+            other = comparison_id(j['thesis'])
             if other:
                 controls = {row['id']:row for row in accepted if row['id']==other}
                 if other not in controls or any(controls[other][k] != v for k,v in registered[other].items()):

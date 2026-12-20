@@ -476,6 +476,45 @@ class Selection(unittest.TestCase):
                       rejectIf=a['thesis']['rejectIf'], finding='Both higher and timing supported')
         return a,c,review
 
+    def return_pair(self):
+        a,c,review=self.measured()
+        plan=a['thesis']
+        plan['higherReturnThan']=plan.pop('higherSharpeThan')
+        a['detail']['is'].update(bookSize=200,returns=.101,sharpe=1.65)
+        c['detail']['is'].update(bookSize=200,returns=.1)
+        return a,c,dict(review,finding='Difference has the forecast sign')
+
+    def test_return_comparison_requires_matched_preregistration(self):
+        from brain_v5_selection import register
+        a,c,_=self.return_pair()
+        with self.assertRaisesRegex(ValueError,'same-wave'):
+            register([a])
+        a['thesis']['higherSharpeThan']='C'
+        with self.assertRaisesRegex(ValueError,'one explicit'):
+            register([a,c])
+
+    def test_return_contrast_checks_the_named_outcome_without_auto_approval(self):
+        from brain_v5_selection import apply_reviews,contrast
+        a,c,review=self.return_pair()
+        self.assertTrue(contrast(a,{'C':c})['higher'])
+        self.assertEqual(apply_reviews([a,c],{},None),[])
+        self.assertEqual(apply_reviews([a,c],{'A':review},None),['A'])
+
+    def test_return_contrast_excludes_ties_and_unverified_books(self):
+        from brain_v5_selection import require_contrast,rejection
+        for x in (.101,.102):
+            a,c,review=self.return_pair()
+            c['detail']['is']['returns']=x
+            self.assertFalse(rejection(a,{'C':c})['retain'])
+            with self.assertRaisesRegex(ValueError,'Unconfirmed'):
+                require_contrast(a,{'C':c},review)
+        for change in (dict(bookSize=None),dict(bookSize=100),dict(returns=None)):
+            a,c,review=self.return_pair()
+            c['detail']['is'].update(change)
+            self.assertIsNone(rejection(a,{'C':c}))
+            with self.assertRaisesRegex(ValueError,'Unconfirmed'):
+                require_contrast(a,{'C':c},review)
+
     def test_pair_must_be_registered_together(self):
         from brain_v5_selection import register
         a,c,_ = self.measured()
@@ -626,6 +665,86 @@ class Panel(unittest.TestCase):
 
 
 class HistoricalComparisons(unittest.TestCase):
+    def test_earlier_production_reads_are_scoped_to_the_measured_id(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        import brain_v5_catalog as cat
+        import json
+        def probe(alpha, at, value):
+            return dict(at=at, status=200, path='/alphas/'+alpha+'/correlations/prod',
+                        body={'schema':{'name':'prodCorrelation'}, 'max':value})
+        with TemporaryDirectory() as tmp, patch.object(cat,'OUTPUT',Path(tmp)):
+            pilot=Path(tmp)/'v42-prod-pilot-20261219'
+            daily=Path(tmp)/'brain-daily-submission/2026-02-01'
+            pilot.mkdir()
+            daily.mkdir(parents=True)
+            old=probe('X','2026-02-01T03:00:00Z',.79)
+            (pilot/'pc-1.json').write_text(json.dumps(old),encoding='utf8')
+            (pilot/'pc-2.json').write_text('{"finished":true}',encoding='utf8')
+            good=dict(path='/alphas/X/check',at='2026-02-01T04:00:00Z',status=200,
+                      body={'is':{'checks':[dict(name='PROD_CORRELATION',value=.68,result='PASS')]}})
+            (daily/'results-state.json').write_text(json.dumps([
+                dict(alpha='Y',fullCheck=good),dict(alpha='X',fullCheck=good)]),encoding='utf8')
+            notes={}
+            cat.prior_observations(notes)
+            self.assertEqual(set(notes),{'X'})
+            self.assertEqual(notes['X']['value'],.68)
+
+    def test_control_pnl_path_must_match_its_filename(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from types import SimpleNamespace
+        import brain_v5_catalog as cat
+        import json
+        with TemporaryDirectory() as tmp, patch.object(cat,'OUTPUT',Path(tmp)):
+            bank=Path(tmp)/'v42-research-pilot-20261219/validation-bank/daily-pnl'
+            bank.mkdir(parents=True)
+            row=dict(path='/alphas/X/recordsets/daily-pnl',status=200,body=dict(schema=dict(name='daily-pnl')))
+            for k in ('X','Y'):
+                (bank/(k+'.json')).write_text(json.dumps(row),encoding='utf8')
+            tools=SimpleNamespace(curve=lambda k:None,evidence=SimpleNamespace(_curves={}))
+            cat.local_pnl(tools,{'X','Y'})
+            self.assertEqual(tools.evidence._curves,{'X':bank/'X.json'})
+
+    def test_reference_panel_keeps_view_and_book_distinct(self):
+        from brain_v5_panel import book_comparison
+        x=dict(bookSize=200,returns=.06,margin=.001,
+               riskNeutralized=dict(bookSize=200,returns=.02),
+               investabilityConstrained=dict(bookSize=200,returns=.03))
+        y=dict(bookSize=200,returns=.05,riskNeutralized=dict(bookSize=200,returns=.04))
+        report=book_comparison({'is':x},{'is':y})
+        self.assertEqual(report['original'],dict(returns=[.06,.05]))
+        self.assertEqual(report['riskNeutralized']['returns'],[.02,.04])
+        self.assertNotIn('investabilityConstrained',report)
+        self.assertIsNone(book_comparison({'is':x},{'is':dict(y,bookSize=100)}))
+
+    def test_reference_panel_checks_the_named_same_account_and_settings(self):
+        import brain_v5_panel as panel
+        import brain_consultant_daily as daily
+        from pathlib import Path
+        from types import SimpleNamespace
+        config=dict(universe='TOP3000')
+        detail=dict(id='X',type='REGULAR',author='me',settings=config,
+                    **{'is':dict(bookSize=100,returns=.055)})
+        source=dict(detail,id='B')
+        job=dict(role='candidate',id='rule',alpha='X',state='complete',dispatch=dict(status=201),
+                 formula='close',request=dict(regular='close'),referenceId='B',detail=detail)
+        archive=dict(account='me',rows=[source])
+        def load(path,*args):
+            return archive if path.name=='consultant-history.json' else [job]
+        with patch.object(panel,'read',side_effect=load), patch.object(daily,'matches',return_value=True), \
+             patch('brain_v5_catalog.local_pnl'), patch.object(panel,'policy',return_value=SimpleNamespace(
+                 tools=SimpleNamespace(curve=lambda k:None))):
+            entry=panel.references(Path('test'))[0]
+            self.assertEqual(entry['metrics']['original']['returns'],[.055,.055])
+            self.assertEqual(entry['missing'],'dailyPnl')
+            self.assertEqual(panel.references(Path('test'),['unrelated']),[])
+            source['settings']=dict(universe='TOP1000')
+            self.assertEqual(panel.references(Path('test'))[0]['missing'],'sameSettings')
+            source['author']='other'
+            with self.assertRaises(ValueError):
+                panel.references(Path('test'))
+
     def test_production_neighbors_preserve_distinct_evidence(self):
         import numpy as np
         import pandas as pd
@@ -723,9 +842,21 @@ class HistoricalComparisons(unittest.TestCase):
             pending=measure('reserve')
         self.assertEqual(submitted['conflicts'],['Y'])
         self.assertEqual(pending['conflicts'],[])
+        self.assertEqual(submitted['exceptions'],[])
         self.assertGreater(pending['days'],submitted['days'])
         self.assertEqual((pending['comparable'],pending['scope']),(1,2))
         self.assertLess(pending['r'],submitted['r'])
+
+    def test_reserve_accepted_only_by_reverse_exception(self):
+        import pandas as pd
+        import brain_v5_catalog as cat
+        data = pd.DataFrame(dict(X=range(500),Y=range(500)),index=pd.bdate_range('2018-01-01',periods=500))
+        pair = dict(r=1.,days=500,allowed=False,candidateSharpe=1.79,counterpartSharpe=2.08)
+        with patch.object(cat.reserve,'coexistence_pair',return_value=(pair,True)):
+            info=cat.compare_curves(data,{'X':{}},{'Y':{}},'reserve','2023-12-31')['X']
+        self.assertEqual(info['conflicts'],[])
+        self.assertEqual(info['exceptions'],[dict(against='Y',r=1.,candidateSharpe=1.79,
+                                                otherSharpe=2.08,forward=False,reverse=True)])
 
 
 class Advisor(unittest.TestCase):

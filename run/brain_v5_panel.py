@@ -102,18 +102,19 @@ def paired_windows(x, y):
 
 def paired(folder):
     """Collect measured comparisons for human review without changing the queue."""
-    from brain_v5_selection import contrast, validate
+    from brain_v5_selection import comparison_id, contrast, validate
     from brain_parallel_reserve import BANK
     jobs = read(folder/'results-state.json')
     controls = {j['id']:j for j in jobs if j.get('role') == 'control'}
     pairs = []
     for job in jobs:
         plan = job.get('thesis') or {}
-        if not plan.get('higherSharpeThan'):
+        other = comparison_id(plan)
+        if not other:
             continue
         validate(job)
         result = contrast(job,controls)
-        item = dict(id=job['id'], alpha=job.get('alpha'), other=plan['higherSharpeThan'],
+        item = dict(id=job['id'], alpha=job.get('alpha'), other=other,
                     rejectIf=plan['rejectIf'], status=(job.get('admission') or {}).get('status'),
                     metrics=result, windows=None)
         if result:
@@ -124,6 +125,82 @@ def paired(folder):
                 item['windows'] = paired_windows(x,y)
         pairs.append(item)
     return dict(pairs=pairs)
+
+
+def book_comparison(candidate, benchmark):
+    """Read matched reported quantities without choosing a winner or a cutoff."""
+    from math import isfinite
+    from brain_v5_catalog import scenarios
+    x,y = candidate['is'], benchmark['is']
+    size = x.get('bookSize')
+    if type(size) not in (int,float) or not isfinite(size) or size <= 0 or size != y.get('bookSize'):
+        return None
+
+    def main(metrics):
+        sub = next((t.get('value') for t in metrics.get('checks',[])
+                    if t['name']=='LOW_SUB_UNIVERSE_SHARPE'), None)
+        return dict(metrics, sub=sub)
+
+    def values(u, v):
+        out = {}
+        for key in ('returns','sharpe','sub','turnover','margin','fitness','drawdown','longCount','shortCount'):
+            pair = [u.get(key), v.get(key)]
+            if all(type(t) in (int,float) and isfinite(t) for t in pair):
+                out[key] = pair
+        return out
+    result = dict(bookSize=size, original=values(main(x),main(y)))
+    lhs, rhs = scenarios(x), scenarios(y)
+    for name in lhs:
+        if name in rhs:
+            result[name] = values(lhs[name],rhs[name])
+    return result
+
+
+def references(folder, ids=()):
+    """Show evidence solely for the historical ID named in each original proposal."""
+    from brain_consultant_daily import matches
+    jobs = read(folder/'results-state.json',[])
+    history = read(folder/'consultant-history.json')
+    archive = {r['id']:r for r in history['rows']}
+    from brain_v5_catalog import local_pnl
+    selected = set(ids)
+    targets = [j for j in jobs if j.get('role')=='candidate' and (not selected or j['id'] in selected)]
+    tools = policy().tools
+    local_pnl(tools, {j.get(key) for j in targets for key in ('alpha','referenceId')})
+    items = []
+    for job in targets:
+        ref = job.get('referenceId')
+        if not ref and not selected:
+            continue
+        other = archive.get(ref)
+        alpha = job.get('alpha')
+        row = dict(id=job['id'],alpha=alpha,referenceId=ref,
+                   rejectIf=(job.get('thesis') or {}).get('rejectIf'),metrics=None,windows=None)
+        items.append(row)
+        if job.get('state')!='complete' or (job.get('dispatch') or {}).get('status')!=201:
+            row['missing'] = 'measured'
+            continue
+        detail = job['detail']
+        if not other or alpha==ref or other.get('type')!='REGULAR':
+            row['missing'] = 'reference'
+            continue
+        if (not history.get('account') or other.get('author')!=history['account']
+                or detail.get('author')!=history['account'] or detail.get('id')!=alpha
+                or job.get('formula')!=job['request']['regular'] or not matches(job,detail)):
+            raise ValueError('Unmatched measured identity: '+job['id'])
+        if other.get('settings') != detail['settings']:
+            row['missing'] = 'sameSettings'
+            continue
+        row['metrics'] = book_comparison(detail,other)
+        if row['metrics'] is None:
+            row['missing'] = 'sameBook'
+            continue
+        paths = [tools.curve(k) for k in (alpha,ref)]
+        if all(paths):
+            row['windows'] = paired_windows(curve(paths[0],alpha),curve(paths[1],ref))
+        else:
+            row['missing'] = 'dailyPnl'
+    return items
 
 
 def audit(folder, ledger):
@@ -164,14 +241,19 @@ if __name__ == '__main__':
     parser.add_argument('folder', type=Path)
     parser.add_argument('ledger', type=Path, nargs='?')
     parser.add_argument('--paired', action='store_true')
+    parser.add_argument('--references', action='store_true')
+    parser.add_argument('--id', action='append', default=[])
     parser.add_argument('--out', type=Path)
     args = parser.parse_args()
-    if args.paired == bool(args.ledger):
-        parser.error('Supply either a ledger or --paired')
-    result = paired(args.folder) if args.paired else audit(args.folder, read(args.ledger))
+    if sum([args.paired, args.references, bool(args.ledger)])!=1 or (args.id and not args.references):
+        parser.error('Supply a ledger, --paired or --references [--id ID]')
+    if args.references:
+        result = dict(pairs=references(args.folder,args.id))
+    else:
+        result = paired(args.folder) if args.paired else audit(args.folder, read(args.ledger))
     if args.out:
         args.out.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
-    if args.paired:
+    if args.paired or args.references:
         print(len(result['pairs']) if args.out else json.dumps(result, ensure_ascii=False, indent=2))
     else:
         print({k:v for k,v in result.items() if k != 'sample'})
