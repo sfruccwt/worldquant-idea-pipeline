@@ -12,6 +12,7 @@ SC = 'SELF_CORRELATION'
 PC = 'PROD_CORRELATION'
 DD = 'DATA_DIVERSITY'
 ENDPOINT = {SC:'self', PC:'prod'}
+FULL_RETRY = 310
 
 
 def path(alpha, test=None):
@@ -379,7 +380,7 @@ def route_options(row, now, responsive=(), lead=False):
                 elif screening and not checks_sent and len(prior) == 1:
                     delay = 90
                 else:
-                    delay = 310 if url.endswith('/check') else (165 if len(prior) == 1 else 300)
+                    delay = FULL_RETRY if url.endswith('/check') else (165 if len(prior) == 1 else 300)
             elif last.get('status') == 200:
                 delay = 360
             else:
@@ -445,6 +446,7 @@ def due_choice(jobs, now, previous=()):
     responsive = recent_turnaround(rows, now)
     lead = production_leads(rows, now)
     choices = []
+    imminent = False
     for r in ready:
         if r.get('checkDue', 0) > now:
             continue
@@ -452,6 +454,15 @@ def due_choice(jobs, now, previous=()):
         if checks.fresh(r, now) and state['recentStarts'] >= state['newLimit']:
             continue
         last_needed = remaining_correlation(r)
+        initial_check = state['nextProbeAt'] and not any(
+            rows_of(r['alpha'], e['response']) for e in history)
+        if initial_check and history and checks.blank(history[-1]):
+            event = history[-1]
+            elapsed = now - checks.seconds(event['at'])
+            # A probe at 300 seconds would otherwise postpone the full result another five minutes.
+            if (event['response']['path'] == path(r['alpha']) and 300 <= elapsed < FULL_RETRY
+                    and (event.get('retryAfter') or 0) <= FULL_RETRY):
+                imminent = True
         for priority, due, target in route_options(r, now, responsive, lead):
             if target:
                 key = target.split('/')[-1]
@@ -464,10 +475,14 @@ def due_choice(jobs, now, previous=()):
                         continue
                     priority, due = 0, checks.seconds(first['at'])
                 if target == last_needed:
+                    priority = -2
+                elif initial_check and key == 'check' and started:
                     priority = -1
             choices.append((priority, due, r['id'], target or '', r))
     if choices:
-        _, _, _, url, row = min(choices)
+        priority, _, _, url, row = min(choices)
+        if imminent and priority >= 0:
+            return None
         row['advisorPath'] = url
         return row
     return None

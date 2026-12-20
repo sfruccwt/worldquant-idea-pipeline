@@ -507,6 +507,26 @@ class Advisor(unittest.TestCase):
         self.assertEqual(result['state'],'passed')
         self.assertTrue(a.verified('X',result))
 
+    def test_empty_full_check_keeps_the_next_cooldown_slot(self):
+        import brain_v5_advisor as a
+        from brain_check_queue import seconds
+        def blank(raw,at):
+            return dict(at=at,status=200,response=dict(raw,at=at,body=''),kind='advisor',retryAfter=1)
+        last=blank(self.full(),'2026-03-01T00:15:00Z')
+        row = dict(id='trial',alpha='X',admission=dict(status='pending',coexistenceChecked=True),
+                   checkHistory=[blank(self.single('prod'),'2026-03-01T00:00:00Z'),
+                                 blank(self.single('prod'),'2026-03-01T00:10:00Z'),last])
+        t = seconds(last['at'])
+        self.assertIsNone(a.due_choice([row],t+299))
+        self.assertIsNone(a.due_choice([row],t+302))
+        self.assertIs(a.due_choice([row],t+311),row)
+        self.assertEqual(row['advisorPath'],a.path('X'))
+        last['retryAfter']=700
+        row['checkDue']=t+700
+        self.assertIsNone(a.due_choice([row],t+311))
+        self.assertIs(a.due_choice([row],t+700),row)
+        self.assertEqual(row['advisorPath'],a.path('X'))
+
     def test_advisor_honors_rate_limit_and_separate_endpoint_clocks(self):
         from datetime import datetime
         import brain_v5_advisor as a
