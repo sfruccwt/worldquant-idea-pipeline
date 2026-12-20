@@ -652,7 +652,13 @@ class Advisor(unittest.TestCase):
                   patch.object(reserve,'curve',return_value=True),
                   patch.object(reserve,'coexistence_pair',return_value=(pair,False)),
                   patch.object(rules,'portfolio_change',return_value={})):
-                for _ in range(3):
+                from brain_v5_selection import apply_reviews
+                self.assertTrue(advisor.evaluate(row,get,port,True))
+                self.assertFalse(advisor.evaluate(row,get,port,True))
+                decision = dict(alpha='X',retain=True,finding='The contrast retained the expected sign.',
+                                reviewedAt='2026-03-01T00:02:30Z',rejectIf=row['thesis']['rejectIf'])
+                apply_reviews([row],{'A':decision},port.save)
+                for _ in range(2):
                     self.assertTrue(advisor.evaluate(row,get,port,True))
                     self.assertEqual(row['admission']['status'],'pending')
                     self.assertFalse(research.read(bank/'representatives.json'))
@@ -669,6 +675,28 @@ class Advisor(unittest.TestCase):
                 self.assertEqual(measured['products'][0]['mode'],'same_id')
                 self.assertEqual(measured['products'][0]['prod'],.61)
                 self.assertEqual(measured['products'][0]['submitted'],1)
+
+
+    def test_refuted_forecast_cannot_reach_cloud_or_reserve(self):
+        from brain_v5_selection import apply_reviews, reviewed
+        from brain_v5_advisor import due_choice
+        from copy import deepcopy
+        row = dict(Selection().idea(),state='complete',alpha='X',completedAt='2026-01-01T00:00:00Z',
+                   admission=dict(status='pending',coexistenceChecked=True))
+        self.assertFalse(reviewed(row))
+        self.assertIsNone(due_choice([row],100))
+        decision = dict(alpha='X',retain=False,reviewedAt='2026-01-01T00:01:00Z',
+                        finding='The prespecified test showed a weaker reversal.',
+                        rejectIf=row['thesis']['rejectIf'])
+        save = {}
+        for mismatch in [dict(alpha='Y'),dict(reviewedAt='2025-12-31T00:00:00Z'),dict(finding=''),
+                         dict(rejectIf='changed after the fact')]:
+            with self.assertRaises(ValueError):
+                apply_reviews([deepcopy(row)],{'A':decision|mismatch},save.__setitem__)
+        self.assertEqual(apply_reviews([row],{'A':decision},save.__setitem__),['A'])
+        self.assertFalse(reviewed(row))
+        self.assertEqual(save['admission-X.json']['status'],'economic_rejected')
+        self.assertIsNone(due_choice([row],100))
 
 
 class Ledger(unittest.TestCase):

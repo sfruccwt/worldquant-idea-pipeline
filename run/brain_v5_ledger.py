@@ -205,7 +205,7 @@ def reconcile(folder, cutoff=None, *, jobs=None):
 def consultant_receipts(folder, cutoff=None):
     """Time the first proven daily shortlist readback. Keep previously submitted receipts."""
     from brain_v5_advisor import assess, identity, verified, readback, record
-    from brain_v5_selection import validate
+    from brain_v5_selection import reviewed, validate
     from brain_consultant import pyramids
     now = cutoff or datetime.now(timezone.utc)
     jobs = read(folder/'results-state.json')
@@ -243,6 +243,9 @@ def consultant_receipts(folder, cutoff=None):
         history=j.get('checkHistory',[])
         if j.get('thesis'):
             validate(j)
+            if (not reviewed(j) or receipt.get('economicReview') != j['economicReview']
+                    or time_of(j['economicReview']['reviewedAt']) > time_of(receipt['readbackAt'])):
+                raise ValueError('Invalid result interpretation: '+a)
         else:
             if not receipt.get('review') or a not in legacy:
                 raise ValueError('Missing economic review: '+a)

@@ -678,6 +678,15 @@ def run(batch=None):
                   and bool(dispatch_queue(jobs, scoped, active_idea, time.time())))
         filled = False
         checking = not draining and not dispatch.stopped() and not prod.daily_busy()
+        if view['pipeline'] == 'V5' and any(
+                row.get('thesis') and not row.get('economicReview')
+                and (row.get('admission') or {}).get('status') in ('pending','advisor_deferred')
+                for row in jobs):
+            from brain_v5_selection import apply_reviews
+            assessed = apply_reviews(jobs, load('economic-reviews.json', {}), save)
+            if assessed:
+                print('Reviewed economic predictions', assessed, flush=True)
+                dispatch.save(jobs)
         if checking and login_check_at is None and time.time() >= next_check and any(
                 (row.get('admission') or {}).get('status') == 'advisor_deferred' for row in jobs):
             from brain_v5_advisor import resume_after_recovery

@@ -237,7 +237,8 @@ def admit(job, get, workdir, *, current_idea=False, mechanism_replacements=None,
 
     if advisor_proof is not None:
         from brain_v5_advisor import record as confirmed_record, validate_new, verified
-        if not split or not validate_new(job) or not verified(alpha, advisor_proof):
+        from brain_v5_selection import reviewed
+        if not split or not validate_new(job) or not reviewed(job) or not verified(alpha, advisor_proof):
             raise ValueError('Missing advisor approval for this candidate')
     elif job.get('thesis') and (allow_platform_check or not split):
         raise ValueError('V5 economic candidates require advisor review')

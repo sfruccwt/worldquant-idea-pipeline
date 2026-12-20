@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import brain_consultant as consultant
 import brain_consultant_daily as daily
 import brain_prod_check as prod
-from brain_v5_selection import validate
+from brain_v5_selection import reviewed, validate
 
 SC = 'SELF_CORRELATION'
 PC = 'PROD_CORRELATION'
@@ -261,7 +261,7 @@ def active_routes(rows, now):
 def due_choice(jobs, now, previous=()):
     """One request at a time, shared start limits for current and earlier cohorts."""
     import brain_check_queue as checks
-    ready = [r for r in jobs if checks.queued(r)]
+    ready = [r for r in jobs if checks.queued(r) and (not r.get('thesis') or reviewed(r))]
     if not ready:
         return None
     rows = [*previous, *jobs]
@@ -312,10 +312,10 @@ def evaluate(job, get, port, allow):
             return finish('identity_review','核对回测身份及设置')
         result=reserve.admit(job, get, port.HERE, current_idea=True, allow_platform_check=False)
         if result.get('coexistenceChecked') and result['status'] == 'pending':
-            result['reason'] = '等待顾问检查'
+            result['reason'] = '等待顾问检查' if reviewed(job) else '等待经济预测复核'
         job.update(admission=result,checkDue=time.time()+(0 if result.get('coexistenceChecked') else 45))
         return True
-    if not allow:
+    if not allow or not reviewed(job):
         return False
     start=time.time()
     proof,receipt=next_review(job,get)
@@ -355,5 +355,6 @@ def evaluate(job, get, port, allow):
             raise ValueError('Daily candidate readback failed: '+alpha)
         job['advisorReadyAt']=port.research.now()
         port.save(f'advisor-{alpha}.json',dict(alpha=alpha,id=job['id'],proof=proof,detail=detail,
-                                            readbackAt=job['advisorReadyAt']))
+                                            readbackAt=job['advisorReadyAt'],
+                                            economicReview=job['economicReview']))
     return True
