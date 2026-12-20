@@ -77,7 +77,30 @@ def supervise(folder, mod):
         connected(folder, worker(folder))
 
 
-def run(folder, cache):
+def recovered_queue(jobs):
+    """Reopen an expired observation once, after another ID proves service recovery."""
+    from brain_prod_check import value
+    from brain_v5_research import outcome
+    if any(outcome(row) in ('waiting_prod', 'waiting_local', 'deferred', 'planned', 'running', 'sending',
+                            'uncertain', 'unresolved', 'awaiting_detail', 'throttled') for row in jobs):
+        raise ValueError('Finish the ordinary queue before the recovery pass')
+    latest = max((row.get('prodEnded', 0) for row in jobs
+                  if row.get('prodEnded') and any(value(h['response'], row['alpha']) is not None
+                                                for h in row.get('checkHistory', []) if h.get('response'))),
+                 default=0)
+    reopened = []
+    for row in jobs:
+        if (outcome(row) != 'prod_timeout' or row.get('expiredProduction')
+                or row['prodEnded'] >= latest):
+            continue
+        row['expiredProduction'] = {k:row.pop(k) for k in
+                                    ('prodStarted', 'prodEnded', 'admission', 'checkAttempts') if k in row}
+        row['admission'] = dict(status='pending', alpha=row['alpha'], reason='恢复后重新核对当前名单')
+        reopened.append(row['id'])
+    return reopened
+
+
+def run(folder, cache, review_timeouts=False):
     if folder.parent != OUTPUT or not folder.name.startswith('alpha-idea-v5-'):
         raise ValueError('Use a dedicated V5 output directory')
     mod = worker(folder)
@@ -89,6 +112,15 @@ def run(folder, cache):
         raise ValueError('Research paused')
     with (folder / 'campaign.lock').open('a+b') as lock:
         msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        if review_timeouts:
+            if allocation['slots'] or mod.load('checkpoint.json', {}).get('phase') != 'paused':
+                raise ValueError('Recovery requires a paused queue with zero simulation slots')
+            jobs = mod.load('results-state.json', [])
+            reopened = recovered_queue(jobs)
+            if not reopened:
+                raise ValueError('No expired observations with subsequent recovery')
+            mod.dispatch.save(jobs)
+            print('Checking after recovery', reopened, flush=True)
         history = folder / 'consultant-history.json'
         if cache and not history.exists():
             shutil.copyfile(cache, history)
@@ -100,5 +132,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('workdir', type=Path)
     parser.add_argument('--history', type=Path)
+    parser.add_argument('--review-timeouts', action='store_true')
     args = parser.parse_args()
-    run(args.workdir.resolve(), args.history)
+    run(args.workdir.resolve(), args.history, args.review_timeouts)

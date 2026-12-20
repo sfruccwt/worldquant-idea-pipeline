@@ -130,6 +130,41 @@ class Reconnect(unittest.TestCase):
             start.assert_called_once()
 
 
+class RecoveryPass(unittest.TestCase):
+    def observations(self):
+        import brain_prod_check as prod
+        empty = {'status':200, 'body':'', 'path':prod.endpoint('A')}
+        number = {'status':200, 'body':{'max':.75,'schema':{'name':'prodCorrelation'}},
+                  'path':prod.endpoint('B')}
+        a = dict(id='sample', alpha='A', state='complete', prodStarted=1, prodEnded=1502, checkDue=1610,
+                 admission=dict(status='prod_timeout'), checkHistory=[dict(response=empty)])
+        b = dict(id='another', alpha='B', state='complete', prodStarted=1506, prodEnded=1572,
+                 admission=dict(status='prod_review'), checkHistory=[dict(response=number)])
+        return a,b
+
+    def test_evidence_and_delay_survive_recovery(self):
+        from brain_v5_session import recovered_queue
+        a,b = self.observations()
+        self.assertEqual(recovered_queue([a,b]), ['sample'])
+        self.assertEqual((a['checkDue'], len(a['checkHistory'])), (1610, 1))
+        self.assertEqual(a['expiredProduction']['admission']['status'], 'prod_timeout')
+        self.assertEqual(research.outcome(a), 'waiting_local')
+        self.assertNotIn('prodStarted', a)
+        self.assertEqual(research.outcome(b), 'prod_review')
+        a.update(prodEnded=1850, admission=dict(status='prod_timeout'))
+        b.update(prodEnded=1920)
+        self.assertEqual(recovered_queue([a,b]), [])
+
+    def test_no_polling_until_recovered_and_settled(self):
+        from brain_v5_session import recovered_queue
+        a,b = self.observations()
+        self.assertEqual(recovered_queue([a]), [])
+        with self.assertRaises(ValueError):
+            recovered_queue([a,b,dict(state='running')])
+        b.update(prodEnded=1490)
+        self.assertEqual(recovered_queue([a,b]), [])
+
+
 class Pairs(unittest.TestCase):
     def test_matched(self):
         from brain_v5_pairs import matched
