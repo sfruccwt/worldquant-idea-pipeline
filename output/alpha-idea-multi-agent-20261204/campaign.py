@@ -720,6 +720,11 @@ def run(batch=None):
             if reopened:
                 print('Review after service recovery', reopened, flush=True)
                 dispatch.save(jobs)
+        if late and checking and login_check_at is None and time.time() >= next_check:
+            extra = list(carried)
+            if backlog:
+                extra.extend(backlog.data.values())
+            late.step(get, extra, time.time(), current=jobs)
         if backlog and checking and login_check_at is None and time.time() >= next_check:
             now = time.time()
             review = backlog.choose([*prior, *jobs], now)
@@ -728,13 +733,6 @@ def run(batch=None):
                 review = None
             if review and backlog.step(review, get) in (401, 403):
                 raise RuntimeError('Review requires account verification')
-        if late and checking and login_check_at is None and time.time() >= next_check:
-            now = time.time()
-            if not next_correlation_check(jobs, now):
-                extra = [*carried, *jobs]
-                if backlog:
-                    extra.extend(backlog.data.values())
-                late.step(get, extra, now)
         for job in admission_turns(jobs, lambda now: checking and now >= next_check, refill=refill):
             if login_check_at is not None or time.time() >= pause_at:
                 break

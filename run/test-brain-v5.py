@@ -560,6 +560,44 @@ class Advisor(unittest.TestCase):
         row['admission']=timeout
         self.assertFalse(a.resume_after_recovery([row],[evidence]))
 
+    def test_last_valid_correlation_first_across_two_trials(self):
+        import brain_v5_advisor as a
+        from brain_check_queue import seconds
+        from brain_v5_late import LateReviews
+        from types import SimpleNamespace
+        import copy
+        now = seconds(self.single()['at']) + 240
+        def job(alpha, **changes):
+            receipt=self.full(**changes)
+            receipt['path']=a.path(alpha)
+            event=dict(at=receipt['at'],status=200,response=receipt)
+            return dict(alpha=alpha,id=alpha,checkHistory=[event],
+                        admission=dict(status='pending',coexistenceChecked=True))
+        waiting=job('A',SELF_CORRELATION='ERROR',PROD_CORRELATION='PENDING')
+        last=job('X',PROD_CORRELATION='ERROR')
+        self.assertIsNone(a.remaining_correlation(waiting))
+        self.assertEqual(a.remaining_correlation(last),a.path('X',a.PC))
+        self.assertIs(a.due_choice([waiting,last],now),last)
+        old=copy.deepcopy(last)
+        old['checkDue']=now+400
+        self.assertIs(a.due_choice([waiting,old],now),waiting)
+        complete_pc=job('X',SELF_CORRELATION='ERROR',PROD_CORRELATION='PENDING')
+        e=self.single('prod')
+        complete_pc['checkHistory'].append(dict(response=e,status=200,at=e['at']))
+        self.assertEqual(a.remaining_correlation(complete_pc),a.path('X',a.SC))
+        complete_pc['checkHistory'][-1]['response']=self.single('prod',n=.74)
+        self.assertIsNone(a.remaining_correlation(complete_pc))
+        late=LateReviews([],SimpleNamespace(research=None))
+        late.rows=[last]
+        late.owners={'X':Path('closed')}
+        with patch('brain_v5_advisor.evaluate',return_value=False) as call:
+            late.step(None,[],now,current=[waiting])
+            self.assertIs(call.call_args.args[0],last)
+            call.reset_mock()
+            last['checkDue']=now+400
+            late.step(None,[],now,current=[waiting])
+            call.assert_not_called()
+
     def test_delayed_control_curves_requested_once_in_the_trial(self):
         import json
         from types import SimpleNamespace

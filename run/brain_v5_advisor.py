@@ -353,6 +353,30 @@ def active_routes(rows, now):
     return active
 
 
+def remaining_correlation(row):
+    """Return a single missing correlation when all other required checks are settled."""
+    alpha = row['alpha']
+    responses = [e['response'] for e in row.get('checkHistory', [])]
+    proof = for_portfolio(assess(alpha, responses), row.get('selfAfter'))
+    if proof['state'] != 'pending' or proof['next'] == path(alpha):
+        return None
+    # The advisor examines self before production.
+    if proof['next'] == path(alpha, PC):
+        return proof['next']
+    full = next((r for r in reversed(responses) if rows_of(alpha, r)), None)
+    test = next((t for t in rows_of(alpha, full) if t['name'] == PC), {})
+    if test.get('result') == 'PASS':
+        return proof['next']
+    if test.get('result') not in (None, 'PENDING', 'ERROR'):
+        return None
+    latest = next((r for r in reversed(responses) if correlation(alpha, PC, r) is not None), None)
+    if latest and (test.get('result') != 'ERROR' or latest['at'] >= full['at']):
+        limit = test.get('limit')
+        if correlation(alpha, PC, latest) < (min(.70, limit) if type(limit) in (float,int) else .70):
+            return proof['next']
+    return None
+
+
 def due_choice(jobs, now, previous=()):
     """One request at a time, shared start limits for current and earlier cohorts."""
     import brain_check_queue as checks
@@ -373,6 +397,7 @@ def due_choice(jobs, now, previous=()):
         history = r.get('checkHistory', [])
         if checks.fresh(r, now) and state['recentStarts'] >= state['newLimit']:
             continue
+        last_needed = remaining_correlation(r)
         for priority, due, target in route_options(r, now, responsive, lead):
             if target:
                 key = target.split('/')[-1]
@@ -384,6 +409,8 @@ def due_choice(jobs, now, previous=()):
                             or now - checks.seconds(first['at']) < 600):
                         continue
                     priority, due = 0, checks.seconds(first['at'])
+                if target == last_needed:
+                    priority = -1
             choices.append((priority, due, r['id'], target or '', r))
     if choices:
         _, _, _, url, row = min(choices)

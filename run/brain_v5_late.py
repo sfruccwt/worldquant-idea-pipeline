@@ -90,15 +90,15 @@ class LateReviews:
     def pending(self):
         return [r for r in self.rows if r['admission']['status'] == 'pending']
 
-    def step(self, get, extra, now):
-        if advisor.resume_after_recovery(self.rows, extra):
+    def step(self, get, extra, now, current=()):
+        if advisor.resume_after_recovery(self.rows, [*extra, *current]):
             for d in {self.owners[j['alpha']] for j in self.pending()}:
                 self.save(d)
         target = next((r for r in self.pending() if not r['admission'].get('coexistenceChecked')
                        and r.get('checkDue', 0) <= now), None)
         if not target:
-            target = advisor.due_choice(self.rows, now, extra)
-        if not target:
+            target = advisor.due_choice([*current, *self.rows], now, extra)
+        if not target or not any(target is row for row in self.rows):
             return
         directory = self.owners[target['alpha']]
         port = SimpleNamespace(**vars(self.port), HERE=directory,
