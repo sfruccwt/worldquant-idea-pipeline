@@ -594,6 +594,13 @@ class Advisor(unittest.TestCase):
             late.step(None,[],now,current=[waiting])
             self.assertIs(call.call_args.args[0],last)
             call.reset_mock()
+            local = dict(id='local', alpha='T', admission=dict(status='pending'))
+            late.rows.insert(0, local)
+            late.owners['T']=Path('closed')
+            late.step(None, [], now, current=[waiting])
+            self.assertIs(call.call_args.args[0], last)
+            late.rows.remove(local)
+            call.reset_mock()
             last['checkDue']=now+400
             late.step(None,[],now,current=[waiting])
             call.assert_not_called()

@@ -94,11 +94,11 @@ class LateReviews:
         if advisor.resume_after_recovery(self.rows, [*extra, *current]):
             for d in {self.owners[j['alpha']] for j in self.pending()}:
                 self.save(d)
-        target = next((r for r in self.pending() if not r['admission'].get('coexistenceChecked')
-                       and r.get('checkDue', 0) <= now), None)
+        target = advisor.due_choice([*current, *self.rows], now, extra)
+        if not any(target is row for row in self.rows):
+            target = next((r for r in self.pending() if not r['admission'].get('coexistenceChecked')
+                           and r.get('checkDue', 0) <= now), None)
         if not target:
-            target = advisor.due_choice([*current, *self.rows], now, extra)
-        if not target or not any(target is row for row in self.rows):
             return
         directory = self.owners[target['alpha']]
         port = SimpleNamespace(**vars(self.port), HERE=directory,
