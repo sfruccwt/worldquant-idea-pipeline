@@ -495,8 +495,14 @@ def due_choice(jobs, now, previous=()):
                     priority, due = 0, checks.seconds(first['at'])
                 if target == last_needed:
                     priority = -2
-                elif initial_check and key == 'check' and started:
+                elif key == 'check' and started and not any(
+                        rows_of(r['alpha'], h['response']) for h in history):
                     priority = -1
+                elif key == 'check' and not history and not state['nextProbeAt']:
+                    # Order a first full check against due retries by actual time waiting.
+                    approval = (r.get('economicReview') or {}).get('reviewedAt')
+                    if approval:
+                        priority, due = 0, max(due, checks.seconds(approval))
             choices.append((priority, due, r['id'], target or '', r))
     if choices:
         priority, _, _, url, row = min(choices)

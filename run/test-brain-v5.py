@@ -869,6 +869,36 @@ class Advisor(unittest.TestCase):
                     checkHistory=[event(full),event(failed)],advisorStarted=1,
                     admission=dict(status='advisor_deferred',next=failed['path']))
 
+    def test_full_check_start_waits_for_a_due_result_but_not_newer_empty_repeats(self):
+        from brain_v5_advisor import due_choice
+        from brain_check_queue import seconds
+        base = dict(status='pending',coexistenceChecked=True)
+        def item(key, at, *, ready='2026-03-01T00:01:00Z'):
+            def event(receipt):
+                return dict(at=receipt['at'],status=200,response=receipt)
+            history=[]
+            if at:
+                begin=dict(self.full(SELF_CORRELATION='ERROR',PROD_CORRELATION='PENDING'),
+                           path='/alphas/'+key+'/check')
+                h=dict(self.single('prod'),at=at,body='',path='/alphas/'+key+'/correlations/prod')
+                history=[event(begin),event(h)]
+            return dict(id=key,alpha=key,admission=base,checkHistory=history,
+                        economicReview={'reviewedAt':ready},checkDue=seconds(ready))
+        now=seconds('2026-03-01T00:12:00Z')
+        fresh=item('F',None)
+        slow=item('A','2026-03-01T00:06:00Z')
+        busy=item('B','2026-03-01T00:06:30Z')
+        self.assertIs(due_choice([slow,busy,fresh],now),fresh)
+        self.assertEqual(fresh['advisorPath'],'/alphas/F/check')
+        ready=item('R',None)
+        full=dict(self.full(),at='2026-03-01T00:05:00Z',path='/alphas/R/check',body='')
+        ready['checkHistory']=[dict(at=full['at'],status=200,response=full)]
+        self.assertIs(due_choice([slow,busy,ready,fresh],now),ready)
+        late=item('L',None,ready='2026-03-01T00:11:59Z')
+        self.assertIs(due_choice([slow,busy,late],now),slow)
+        slow['checkHistory'][0]['response']['body']=self.full(PROD_CORRELATION='PENDING')['body']
+        self.assertIs(due_choice([slow,busy,fresh,ready],now),slow)
+
     def test_recovery_uses_one_priority_across_open_and_closed_trials(self):
         from brain_v5_late import LateReviews
         from brain_check_queue import seconds
