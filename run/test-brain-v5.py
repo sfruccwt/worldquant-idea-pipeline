@@ -560,6 +560,32 @@ class Advisor(unittest.TestCase):
         row['admission']=timeout
         self.assertFalse(a.resume_after_recovery([row],[evidence]))
 
+    def test_delayed_control_curves_requested_once_in_the_trial(self):
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from brain_v5_late import read_control_curves
+        with TemporaryDirectory() as temp:
+            folder=Path(temp)
+            (folder/'control-pnl.json').write_text('["V5-TEST"]',encoding='utf8')
+            source=dict(id='V5-TEST',role='control',state='complete',alpha='P',detail=dict(id='P'),
+                        dispatch=dict(status=201),admission=dict(status='control'))
+            port=SimpleNamespace(get=Mock(),write=lambda p,d:p.write_text(json.dumps(d),encoding='utf8'))
+            with self.assertRaises(ValueError):
+                read_control_curves(folder,[dict(source,role='candidate')],port)
+            port.get.assert_not_called()
+            path='/alphas/P/recordsets/daily-pnl'
+            response=dict(status=200,path=path,body=dict(schema=dict(name='daily-pnl'),records=[['2019-07-18',21]]))
+            port.get.return_value=dict(response,path='/alphas/Q/recordsets/daily-pnl')
+            with self.assertRaises(ValueError):
+                read_control_curves(folder,[source],port)
+            port.get.reset_mock()
+            port.get.return_value=response
+            read_control_curves(folder,[source],port)
+            read_control_curves(folder,[source],port)
+            port.get.assert_called_once_with(path)
+            self.assertEqual(research.read(folder/'late/curve-P.json'),response)
+
     def test_previous_self_check_requires_fresh_read_after_new_submission(self):
         import brain_v5_advisor as a
         from unittest.mock import Mock

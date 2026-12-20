@@ -27,6 +27,33 @@ def eligible(row):
             and not row.get('advisorTimeout') and advisor.validate_new(row))
 
 
+def read_control_curves(folder, source, research):
+    """Collect daily PnL for specified finished controls without adding them to the reserve."""
+    names = read(folder / 'control-pnl.json', [])
+    if not names:
+        return
+    jobs = {r['id']:r for r in source}
+    out = folder / 'late'
+    out.mkdir(exist_ok=True)
+    for name in names:
+        job = jobs[name]
+        if (job.get('role') != 'control' or job.get('state') != 'complete'
+                or job['alpha'] != job['detail']['id']
+                or (job.get('dispatch') or {}).get('status') != 201
+                or (job.get('admission') or {}).get('status') != 'control'):
+            raise ValueError('A completed experimental control is required: ' + name)
+        target = out / ('curve-' + job['alpha'] + '.json')
+        if target.is_file():
+            continue
+        path = '/alphas/' + job['alpha'] + '/recordsets/daily-pnl'
+        result = research.get(path)
+        data = result.get('body') or {}
+        if (result.get('path') != path or result.get('status') != 200
+                or data.get('schema',{}).get('name') != 'daily-pnl' or not data.get('records')):
+            raise ValueError('Wrong daily PnL for ' + name)
+        research.write(target,result)
+
+
 class LateReviews:
     def __init__(self, folders, port):
         self.port = port
@@ -40,6 +67,7 @@ class LateReviews:
                 raise ValueError('Recovery requires a closed trial')
             source = read(folder / 'results-state.json')
             updates = recovered(folder, source)
+            read_control_curves(folder, source, port.research)
             for original in source:
                 if not original.get('checkHistory'):
                     continue
