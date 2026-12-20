@@ -83,5 +83,70 @@ class Research(unittest.TestCase):
                 run(Path(temp), None)
 
 
+
+class Ledger(unittest.TestCase):
+    def test_hourly_count(self):
+        from datetime import datetime, timezone, timedelta
+        from brain_v5_ledger import windows
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        end = start + timedelta(minutes=64)
+        records = [dict(alpha=str(i), at=(start+timedelta(minutes=i)).isoformat())
+                   for i in (0, 57, 60, 63, 64)]
+        a, b = windows(start, end, records)
+        self.assertEqual((a['ids'], b['ids']), (['0', '57'], ['60', '63']))
+        self.assertEqual((a['seconds'], b['seconds']), (3600, 240))
+
+    def proof(self):
+        import brain_consultant as v4
+        import brain_prod_check as pc
+        checks = [dict(name=k, result='PASS') for k in v4.BASIC | {'LOW_2Y_SHARPE'}]
+        settings = dict(v4.WINDOW, instrumentType='EQUITY', region='USA', delay=1, simulationMode='FULL')
+        detail = {'id': 'X', 'type': 'REGULAR', 'settings': settings,
+                  'is': dict(sharpe=2, fitness=1.2, turnover=.2, checks=checks)}
+        value = dict(status=200, path=pc.endpoint('X'), body={'max': .51, 'schema': {'name': 'prodCorrelation'}})
+        pairs = [dict(against='A', r=.45, days=800, allowed=True, group='submitted')]
+        row = dict(alpha='X', detail=detail, prodCheck=value, request='expr',
+                   researchEvidence=pc.local_evidence('X', checks, pairs, value),
+                   reserveAdmission=dict(asOf='2026-01-01T01:00:00Z', submittedIds=['A'], report='r'))
+        job = dict(row, state='complete', id='trial', simulation='sim', dispatch=dict(status=201, at='t'),
+                   admission=dict(status='admitted'), checkHistory=[dict(response=value)], role='control',
+                   family='study')
+        report = dict(status='admitted', prodCheck=value, pairs=pairs, alpha='X')
+        return row, job, report, lambda req: req, lambda _: 'expr'
+
+    def test_accepts_new_control(self):
+        from brain_v5_ledger import verify
+        self.assertEqual(verify(*self.proof())['alpha'], 'X')
+
+    def test_wrong_id(self):
+        from brain_v5_ledger import verify
+        p = self.proof()
+        p[2]['prodCheck']['path'] = '/alphas/Y/correlations/prod'
+        with self.assertRaises(ValueError):
+            verify(*p)
+
+    def test_no_historical_credit(self):
+        from brain_v5_ledger import verify
+        p = self.proof()
+        p[1]['state'] = 'duplicate'
+        with self.assertRaises(ValueError):
+            verify(*p)
+
+    def test_high_production_correlation(self):
+        from brain_v5_ledger import verify
+        p = self.proof()
+        p[2]['prodCheck']['body']['max'] = .70
+        p[0]['researchEvidence']['prodMax'] = .70
+        with self.assertRaises(ValueError):
+            verify(*p)
+
+    def test_incomplete_pairs(self):
+        from brain_v5_ledger import verify
+        p = self.proof()
+        p[2]['pairs'][0]['days'] = 499
+        with self.assertRaises(ValueError):
+            verify(*p)
+
+
 if __name__ == '__main__':
     unittest.main()
