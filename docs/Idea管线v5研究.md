@@ -10,6 +10,16 @@ V5 从 `v4-consultant` 的 `8cceec3` 分出。V4.2 管理登录、账户历史�
 4. 每题优先取一个直接对照。对模拟过线却卡在共存或生产相关性的版本，`choose_parents` 优先选靠近边界的父版，已入库、有在途或待核结果的题暂缓。保留父版最相关的原对象，同时比较当时的全部名单。对由集中度、子池或低收益造成的失败，另查持仓和信号覆盖。
 5. 已测公式与设置核对顾问窗口账户历史。无新证据时不在相同持仓上连续调参。直接提案入口每个家族最多登记 30 条。研究者可以更早收口。
 
+## 送测前的重叠诊断
+
+保留前一轮的分项目录和已测结果。相同分项定义、两个标准分加权相加的回执可用于估计新配对的日盈亏形状。按交易日对齐十年曲线，去均值、缩放到相同长度后，以分项权重为解释变量做岭回归。逐题留出同两个分项的全部设置及相反顺序的配对，检查重构序列与回执的相关性，以及相对开局名单最高相关性的误差。送测候选另与当前完整名单比较。
+
+```powershell
+python -B -X utf8 run/brain_v5_overlap.py "$historyFolder" "$catalog" "$plan" "$workdir/overlap.json"
+```
+
+`minN` 表示最少见的分项已有多少种不同搭配。为零时跳过预估。条件配对只报基础版，第三项信息配对报添加第三项的版本。估计不能预知平台生产相关性，也不判定能否入库。覆盖不足的题仍可用小批新测补充。优先保留不同风险来源、不同持仓形状的预测，接近阈值时以实际回执为准。
+
 ## 执行
 
 代码在 V5 工作树。账户和完整回执留在主检出目录。先核对当前模拟进程及检查点，使用新的 `output/alpha-idea-v5-*` 运行目录。准备 `slot-allocation.json`，填写 `pipeline` 为 `V5`、实际可用 `slots`（至多 8）、`prodLanes`（常用 1）及本轮结束时间。研究目录不能与其他任务共用。主工作区保管传输脚本、目录和账户资料。原生产暂停标记不随 V5 改动。
@@ -34,7 +44,7 @@ python -B -X utf8 run/brain_v5_pairs.py "$workdir" 002 "$plan" "$catalog"
 - `plan` 为 JSON 数组。每项填写 id、variant、family、title、source、prediction、legs（两个分项键）、weight（第一项权重）、settings、context、mode、designReview、formulaReview。mode 取 tilt、concentrate、event、complement 或 persist。连续加权分别为 0.2+x 与 0.12+x³，事件组 x>0.65，补集 x≤0.65，持续组取事件组指示函数的 20 日均值。
 - 单独检验第三项信息时，使用 confirm 替代 context 和 mode，填写 key、weight、prediction、review 和 formulaReview。key 指向一个带 title 的新分项。基础两项得分整体标准化，与第三项的标准分加权求和。两种检验分别汇总。`brain_v5_pairs.evaluate(rows, treatment)` 的 treatment 分别为 `conditional` 和 `confirmation`，按配对编号核对同题和相同交易设置，单列被同对另一版本挡住的情形。
 
-运行中 `checkpoint.json` 显示在途、待核和入库。需要收尾时先把 slots 调到 0，让执行器继续接收回执和核验。确认在途与待核为零后写 STOP。若需紧急停止，STOP 优先，保留待核和已受理记录。核对 `browser-cleanup.json` 和进程，再交回名额。重新启动沿用同一工作目录对账。
+运行中 `checkpoint.json` 显示在途、待核和入库。新成品入库时，V5 针对仍未发起生产核验的排队候选计算新的一对相关性。可能发生冲突的候选回到全量核对环节，已开始的核验照常查询。正式写入仍在锁内重新核对全库。需要收尾时先把 slots 调到 0，让执行器继续接收回执和核验。确认在途与待核为零后写 STOP。若需紧急停止，STOP 优先，保留待核和已受理记录。核对 `browser-cleanup.json` 和进程，再交回名额。重新启动沿用同一工作目录对账。
 
 ## 验收
 

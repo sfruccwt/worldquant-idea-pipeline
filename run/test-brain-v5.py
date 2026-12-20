@@ -176,6 +176,40 @@ class PairedResults(unittest.TestCase):
             evaluate([a,b])
 
 
+class Overlap(unittest.TestCase):
+    def test_formula_recognition(self):
+        from brain_v5_overlap import weights
+        signals = {'a': {'formula':'close'}, 'b': {'formula':'q=abs(open);q'}}
+        row = dict(legs=['a','b'], formula='legx=close;q=abs(open);legy=q;'
+                   'add(0.4*zscore(legx),0.6*zscore(legy),filter=true)')
+        self.assertEqual(weights(row, signals), {'a': .4, 'b': .6})
+        self.assertIsNone(weights(dict(row, formula=row['formula']+'*rank(volume)'), signals))
+        signals['a']['formula'] = 'open'
+        self.assertIsNone(weights(row, signals))
+
+    def test_holdout_excludes_sibling_weights(self):
+        import pandas as pd
+        from brain_v5_overlap import Model
+        pnl = pd.Series([1., -1., 2.])
+        model = Model([('one', {'a': .3, 'b': .7}, pnl), ('two', {'b': .6,'a': .4}, pnl)])
+        self.assertEqual(model.counts['a'], 1)
+        self.assertEqual(model.validate([]), [])
+        self.assertEqual(model.forecast([dict(id='idea', legs=['a','c'], weight=.4)], []),
+                         [dict(id='idea', minN=0)])
+
+    def test_use_common_days(self):
+        import pandas as pd
+        import numpy as np
+        from brain_v5_overlap import references, nearest
+        days = pd.date_range('2017-01-01', '2023-12-31')
+        y = pd.Series(np.sin(np.arange(len(days))), index=days)
+        series = {'X': y.where(days.year >= 2020, -y), 'Y': -y.loc['2021':]}
+        masks = references(days, ['X'], ['Y'], series.get)
+        score = nearest(y.values[None, :], masks)[0]
+        self.assertAlmostEqual(score['max'], 1.)
+        self.assertAlmostEqual(score['reserve']['r'], -1.)
+
+
 class Panel(unittest.TestCase):
     def test_different_windows(self):
         import pandas as pd
