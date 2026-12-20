@@ -279,6 +279,46 @@ class Overlap(unittest.TestCase):
         self.assertAlmostEqual(score['reserve']['r'], -1.)
 
 
+class Selection(unittest.TestCase):
+    def test_unmeasured_cross_source(self):
+        from brain_v5_selection import combinations
+        signals = {k: dict(formula='rank(close)') for k in 'abcde'}
+        signals['d']['formula'] = 'rank('*60 + 'volume' + ')'*60
+        items = list(combinations([['a'], ['b','c','d','e']], signals,
+                                  {'a':3,'b':2,'c':1,'d':2,'e':2}, [dict(legs=['b','a'])], [.4]))
+        self.assertEqual(items, [dict(id='a/e', legs=['a','e'], weight=.4)])
+
+    def test_third_source(self):
+        from brain_v5_selection import combinations
+        signals = {k: dict(formula='rank(close)') for k in 'abc'}
+        counts = {k:2 for k in signals}
+        sets = [['a'], ['b'], ['c']]
+        item, = combinations(sets, signals, counts, [dict(legs=['b','a'])], [.45,.33])
+        self.assertEqual(item['confirm'], {'key':'c','weight':.33})
+        with self.assertRaises(ValueError):
+            list(combinations(sets, signals, counts, [], [.45]))
+        with self.assertRaises(ValueError):
+            list(combinations([['a'],['a']], signals, counts, [], [.4]))
+
+    def test_spread(self):
+        from brain_v5_selection import shortlist
+        import numpy as np
+
+        class Predictor:
+            def forecast(self, items, blocks):
+                return [dict(minN=3, max=r) for r in (.35,.4,.5,.55,.7,.61)]
+
+            def estimate(self, item):
+                return np.eye(6)[item['path']]
+
+        specs = [dict(id=key, legs=list(key), path=i) for key,i in
+                 [('ab',0), ('cd',0), ('ae',1), ('af',2), ('gh',3), ('ij',4)]]
+        results = shortlist(Predictor(), specs, [], 8)
+        self.assertEqual(results['belowLimit'], 5)
+        self.assertEqual([x['id'] for x in results['candidates']], ['ab','ae','ij'])
+        self.assertEqual(len(shortlist(Predictor(), specs, [], 1)['candidates']), 1)
+
+
 class Panel(unittest.TestCase):
     def test_different_windows(self):
         import pandas as pd
