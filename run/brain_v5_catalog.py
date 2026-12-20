@@ -39,6 +39,7 @@ def observations(history, account, settings, study, aliases, sources, submitted,
         yield dict(alpha=alpha,original=original,existing=bool(ids & bank),
                    active=bool(ids & active),submitted=bool(ids & submitted),
                    sourceFolder=folder,sourceId=job.get('id'),role=job.get('role'),
+                   referenceId=job.get('referenceId'),
                    title=job.get('title') or old.get('description') or row.get('name'),
                    prediction=job.get('prediction'),test=job.get('test'),
                    comparison=(job.get('thesis') or {}).get('comparison'),
@@ -48,6 +49,8 @@ def observations(history, account, settings, study, aliases, sources, submitted,
                    failed=[r['name'] for r in checks if r.get('result')=='FAIL'],
                    sharpe=metrics.get('sharpe'),sub=sub,fitness=metrics.get('fitness'),
                    turnover=metrics.get('turnover'),margin=metrics.get('margin'),
+                   bookSize=metrics.get('bookSize'),returns=metrics.get('returns'),
+                   drawdown=metrics.get('drawdown'),scenarios=scenarios(metrics),
                    coverage=[metrics.get('longCount'),metrics.get('shortCount')],
                    fields=sorted(set(input_names(code))),formula=code,
                    settings={k:v for k,v in config.items() if k in TRADING})
@@ -82,7 +85,54 @@ def compare_curves(curves, details, references, group, end):
     return summary
 
 
-def overlap(details, submitted, pending, end):
+def production_neighbors(curves, subjects, notes):
+    """Local co-movement with a measured peer is a research clue, never a platform check."""
+    peers = sorted(set(notes).intersection(curves.columns))
+    if not peers or not subjects:
+        return {}
+    pnl = curves[sorted(set(subjects).union(peers))]
+    corr = pnl.corr(min_periods=500).loc[list(subjects), peers]
+    out = {}
+    for alpha in subjects:
+        valid = corr.loc[alpha].drop(index=alpha, errors='ignore').dropna()
+        if valid.empty or valid.max() < .70:
+            continue
+        source = valid.idxmax()
+        pair = pnl[[alpha,source]].dropna()
+        out[alpha] = dict(peer=source, r=float(valid[source]), days=len(pair),
+                          first=pair.index[0].date().isoformat(), last=pair.index[-1].date().isoformat(),
+                          peerObservation=notes[source])
+    return out
+
+
+def link_comparisons(controls):
+    """Track each actual benchmark and the prior challenges to it."""
+    by_alpha = {r['alpha']:r for r in controls}
+    for row in controls:
+        baseline = row.get('referenceId')
+        if baseline and baseline in by_alpha and baseline != row['alpha']:
+            by_alpha[baseline].setdefault('comparedBy', []).append(row['alpha'])
+
+
+def scenarios(metrics):
+    """Only compare the reported alternative views on the original simulation's book."""
+    from math import isfinite
+    size = metrics.get('bookSize')
+    out = {}
+    if type(size) not in (int, float) or not isfinite(size) or size <= 0:
+        return out
+    for key in ('investabilityConstrained', 'riskNeutralized'):
+        saved = metrics.get(key) or {}
+        if saved.get('bookSize') != size:
+            continue
+        values = {name:saved[name] for name in ('returns','turnover','margin','sharpe','drawdown')
+                  if type(saved.get(name)) in (int,float) and isfinite(saved[name])}
+        if values:
+            out[key] = values
+    return out
+
+
+def overlap(details, submitted, pending, end, notes):
     """Report coverage separately from the count of blocked reference IDs."""
     tools = reserve.policy().tools
     for path in OUTPUT.glob('alpha-idea-v5-*/late/curve-*.json'):
@@ -104,7 +154,8 @@ def overlap(details, submitted, pending, end):
         for alpha,row in compare_curves(curves,details,refs,group,end).items():
             out[alpha][group] = row
     return dict(asOf=datetime.now(timezone.utc).isoformat(),
-                submitted=sorted(submitted),reserve=sorted(pending),comparisons=out)
+                submitted=sorted(submitted),reserve=sorted(pending),comparisons=out,
+                productionNeighbors=production_neighbors(curves, details, notes))
 
 
 def note_production(notes, alpha, receipt):
@@ -157,9 +208,11 @@ def build(folder, directory, archive):
     controls = list(observations(measured,history['account'],config,study,aliases,origins,
                                  set(submitted),live,bank))
     basis = {r['alpha'] for r in controls if r['simPass'] and not r['active']}
-    data = overlap({r['id']:r for r in measured if r['id'] in basis},submitted,active,config['endDate'])
+    data = overlap({r['id']:r for r in measured if r['id'] in basis},submitted,active,config['endDate'],notes)
+    link_comparisons(controls)
     for row in controls:
         row['historicalProduction'] = notes.get(row['alpha'])
+        row['productionNeighbor'] = data['productionNeighbors'].get(row['alpha'])
         row['overlap'] = data['comparisons'].get(row['alpha'])
     persist(directory/'overlap.json',data)
     persist(directory/'controls.json',controls)

@@ -626,6 +626,45 @@ class Panel(unittest.TestCase):
 
 
 class HistoricalComparisons(unittest.TestCase):
+    def test_production_neighbors_preserve_distinct_evidence(self):
+        import numpy as np
+        import pandas as pd
+        from brain_v5_catalog import production_neighbors
+        data = np.arange(751, dtype=float)
+        pnl = pd.DataFrame(dict(A=data, B=data*2, C=-data, D=data, E=data),
+                           index=pd.bdate_range('2016-01-01',periods=len(data)))
+        pnl.loc[pnl.index[:251],'D'] = np.nan
+        pnl.loc[pnl.index[:252],'E'] = np.nan
+        notes = {'B':dict(value=.79), 'unseen':dict(value=.71)}
+        result = production_neighbors(pnl, list(pnl), notes)
+        self.assertEqual(set(result),{'A','D'})
+        self.assertEqual(result['A']['peer'],'B')
+        self.assertEqual(result['A']['peerObservation'],notes['B'])
+        self.assertEqual(result['D']['days'],500)
+        self.assertEqual(result['D']['first'],pnl.index[251].date().isoformat())
+        self.assertEqual(result['A']['last'],pnl.index[-1].date().isoformat())
+        self.assertEqual(production_neighbors(pnl,['A'],{}),{})
+
+    def test_prior_challenges_keep_their_own_id(self):
+        from brain_v5_catalog import link_comparisons
+        records = [dict(alpha='X',referenceId='B'),dict(alpha='B'),
+                   dict(alpha='Y',referenceId='B'),dict(alpha='U',referenceId='unknown'),
+                   dict(alpha='Z',referenceId='Z')]
+        link_comparisons(records)
+        self.assertEqual(records[1]['comparedBy'],['X','Y'])
+        self.assertTrue(all('comparedBy' not in r for r in records if r['alpha']!='B'))
+
+    def test_reported_scenarios_require_comparable_books(self):
+        from brain_v5_catalog import scenarios
+        report = dict(bookSize=200,returns=.08,sharpe=1.5)
+        base = dict(bookSize=200,investabilityConstrained=dict(report,margin=None),
+                    riskNeutralized=dict(report,bookSize=150))
+        self.assertEqual(scenarios(base),{'investabilityConstrained':dict(returns=.08,sharpe=1.5)})
+        self.assertEqual(scenarios(dict(base,bookSize=None)),{})
+        same = scenarios(dict(base,riskNeutralized=dict(report,turnover=.1)))
+        self.assertEqual(same['riskNeutralized']['turnover'],.1)
+        self.assertNotIn('margin',same['investabilityConstrained'])
+
     def test_sources_keep_the_actual_settings_and_counterevidence(self):
         import brain_consultant as rules
         from brain_v5_catalog import observations
@@ -1915,6 +1954,35 @@ class Advisor(unittest.TestCase):
         self.assertEqual(fresh['advisorPath'],a.path('X'))
         self.assertIs(a.due_choice([fresh],clock+300,[old]),fresh)
         self.assertEqual(fresh['advisorPath'],a.path('X',a.PC))
+
+    def test_sequential_screen_after_direct_value(self):
+        import brain_v5_advisor as a
+        from brain_check_queue import seconds
+        raw = dict(self.single('prod',.78),path=a.path('Y',a.PC))
+        clock = seconds(raw['at'])
+        prior = dict(id='Y',alpha='Y',admission=dict(status='correlation_review'),
+                     checkHistory=[dict(response=raw,at=raw['at'],status=200,kind='advisor',
+                                        values={a.PC:.78})])
+        fresh = dict(id='X',alpha='X',admission=dict(status='pending',coexistenceChecked=True))
+        self.assertIs(a.due_choice([fresh],clock+31,[prior]),fresh)
+        self.assertEqual(fresh['advisorPath'],a.path('X',a.PC))
+        older = dict(self.single('prod'),at='2026-03-01T00:04:00Z',path=a.path('Z',a.PC),body='')
+        waiting = dict(id='Z',alpha='Z',checkHistory=[dict(
+            response=older,at=older['at'],status=200,kind='advisor')])
+        self.assertIs(a.due_choice([fresh],clock+31,[prior,waiting]),fresh)
+        self.assertEqual(fresh['advisorPath'],a.path('X'))
+
+    def test_production_value_does_not_bypass_pending_full_check(self):
+        import brain_v5_advisor as a
+        from brain_check_queue import seconds
+        raw = self.single('prod')
+        clock = seconds(raw['at'])
+        active = dict(id='X',alpha='X',admission=dict(status='pending',coexistenceChecked=True),
+                      checkHistory=[dict(response=raw,at=raw['at'],status=200,kind='advisor',
+                                         values={a.PC:.61})])
+        other = dict(id='Y',alpha='Y',admission=dict(status='pending',coexistenceChecked=True))
+        self.assertIs(a.due_choice([other,active],clock+31),active)
+        self.assertEqual(active['advisorPath'],a.path('X'))
 
     def test_recovering_service_uses_first_slot_for_full_evidence(self):
         from brain_check_queue import seconds

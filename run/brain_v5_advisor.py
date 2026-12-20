@@ -525,6 +525,19 @@ def remaining_correlation(row):
     return None
 
 
+def production_available(rows, active, now):
+    """A cleanly finished single read can release the route for a new candidate."""
+    import brain_check_queue as checks
+    last = max((r for r in rows if r.get('checkHistory')),
+               key=lambda r:checks.seconds(r['checkHistory'][-1]['at']), default=None)
+    if not last:
+        return True
+    event = last['checkHistory'][-1]
+    if checks.seconds(event['at']) <= now - 300:
+        return True
+    return not active and correlation(last.get('alpha'), PC, event['response']) is not None
+
+
 def due_choice(jobs, now, previous=()):
     """One request at a time, shared start limits for current and earlier cohorts."""
     import brain_check_queue as checks
@@ -537,12 +550,11 @@ def due_choice(jobs, now, previous=()):
         return None
     active = active_routes(rows, now)
     responsive = recent_turnaround(rows, now)
-    quiet = (not any(r.get('checkHistory') for r in ready) and all(
-        not r.get('checkHistory') or checks.seconds(r['checkHistory'][-1]['at']) <= now - 300
-        for r in rows))
+    available = (not any(r.get('checkHistory') for r in ready)
+                 and production_available(rows, active, now))
     # During an outage the full check must keep the next five-minute probe.
     lead = (not state['nextProbeAt'] and active['prod'] < 3
-            and (quiet or production_leads(rows, now)))
+            and (available or production_leads(rows, now)))
     choices = []
     imminent = False
     for r in ready:
