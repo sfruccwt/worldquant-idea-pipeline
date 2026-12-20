@@ -30,8 +30,9 @@ python -B -X utf8 run/brain_v5_pairs.py "$workdir" 002 "$plan" "$catalog"
 ```
 
 - `proposals` 为 JSON 数组。每项包含 id、family、role、title、prediction、source、test、designReview、formulaReview、formula 和 settings。可用 parent 引用同一题中已测的直接父版。settings 只改 neutralization、decay 和 truncation。
-- `catalog` 为研究者本地的 signals 和 contexts 字典。signals 的各项至少含 formula。分项内部临时变量名在同式中互异，保留 legx、legy、cx 和 outv 给生成器。contexts 的各项包含 name、formula、prediction、review 和 formulaReview。
+- `catalog` 为研究者本地的 signals 和 contexts 字典。signals 的各项至少含 formula。分项内部临时变量名在同式中互异，保留 legx、legy、legz、cx 和 outv 给生成器。contexts 的各项包含 name、formula、prediction、review 和 formulaReview。
 - `plan` 为 JSON 数组。每项填写 id、variant、family、title、source、prediction、legs（两个分项键）、weight（第一项权重）、settings、context、mode、designReview、formulaReview。mode 取 tilt、concentrate、event、complement 或 persist。连续加权分别为 0.2+x 与 0.12+x³，事件组 x>0.65，补集 x≤0.65，持续组取事件组指示函数的 20 日均值。
+- 单独检验第三项信息时，使用 confirm 替代 context 和 mode，填写 key、weight、prediction、review 和 formulaReview。key 指向一个带 title 的新分项。基础两项得分整体标准化，与第三项的标准分加权求和。两种检验分别汇总。`brain_v5_pairs.evaluate(rows, treatment)` 的 treatment 分别为 `conditional` 和 `confirmation`，按配对编号核对同题和相同交易设置，单列被同对另一版本挡住的情形。
 
 运行中 `checkpoint.json` 显示在途、待核和入库。需要收尾时先把 slots 调到 0，让执行器继续接收回执和核验。确认在途与待核为零后写 STOP。若需紧急停止，STOP 优先，保留待核和已受理记录。核对 `browser-cleanup.json` 和进程，再交回名额。重新启动沿用同一工作目录对账。
 
@@ -44,4 +45,4 @@ python -B -X utf8 run/brain_v5_ledger.py "$workdir" --out "$workdir/ledger.json"
 python -B -X utf8 run/brain_v5_panel.py "$workdir" "$workdir/ledger.json" --out "$workdir/panel.json"
 ```
 
-从首笔新模拟被平台接受开始连续计时，包含检查等待与空档。按储备真实写入时间划分左闭右开的整小时。最后一段保留实际时长。每个新 ID 与同式同设置只计一次，历史复用、仅回测、仅本地通过、生产相关性待核均不计。运行结束可将最后核对时刻以带时区时间传给台账的 `--end`。日盈亏复核独立对齐交易日，验证全部逐对结果和高相关例外。前后五年均为样本内观察。
+从首笔新模拟被平台接受开始连续计时，包含检查等待与空档。按储备真实写入时间划分左闭右开的整小时。最后一段保留实际时长。`hours` 同时记录每个小时受理的模拟数、按写入时间统计的新增、其中来自较早模拟的数量，以及本小时送测最终带来的新增。两类新增不能相加。每个新 ID 与同式同设置只计一次，历史复用、仅回测、仅本地通过、生产相关性待核均不计。运行结束可将最后核对时刻以带时区时间传给台账的 `--end`。日盈亏复核独立对齐交易日，验证全部逐对结果和高相关例外。前后五年均为样本内观察。

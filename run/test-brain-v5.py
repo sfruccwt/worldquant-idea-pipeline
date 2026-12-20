@@ -99,6 +99,23 @@ class Pairs(unittest.TestCase):
         self.assertTrue(b['formula'].endswith('outv*(0.12+cx*cx*cx)'))
         self.assertEqual(b['formula'].split('outv=')[1].split(';')[0], a['formula'].rsplit(';',1)[1])
 
+    def test_third_leg(self):
+        from brain_v5_pairs import matched
+        spec = dict(parent('A'), variant='A1', legs=['x','y'], weight=.5,
+                    confirm=dict(CONTEXT, key='z', weight=.4))
+        data = dict(signals={'x': {'formula':'rank(close)'}, 'y': {'formula':'q=rank(open);q'},
+                             'z': {'title':'test', 'formula':'vol=rank(volume);vol'}})
+        a, b = matched([spec], data)
+        self.assertEqual(b['arm'], 'confirmation')
+        self.assertEqual(a['legs'], ['x','y'])
+        self.assertEqual(b['legs'], ['x','y','z'])
+        self.assertEqual(b['settings'], a['settings'])
+        self.assertIn('outv=' + a['formula'].rsplit(';',1)[1] + ';', b['formula'])
+        self.assertIn('0.4*zscore(legz)', b['formula'])
+        with self.assertRaisesRegex(ValueError, 'collision'):
+            data['signals']['z']['formula'] = 'q=rank(volume);q'
+            matched([spec], data)
+
     def test_names(self):
         from brain_v5_pairs import build
         with self.assertRaisesRegex(ValueError, 'collision'):
@@ -130,6 +147,14 @@ class PairedResults(unittest.TestCase):
         self.assertEqual(s['base']['blockedByPartner'], 1)
         self.assertEqual(s['conditional']['simulation'], 1)
         self.assertEqual(s['conditional']['admitted'], 0)
+
+    def test_confirmation_counts(self):
+        from brain_v5_pairs import evaluate
+        a, b = self.measured()
+        b.update(arm='confirmation', admission=dict(status='admitted'))
+        s = evaluate([b, a], 'confirmation')['summary']
+        self.assertEqual(s['localTransitions'], {'confirmationOnly': 1})
+        self.assertEqual(s['confirmation']['admitted'], 1)
 
     def test_settings_must_match(self):
         from brain_v5_pairs import evaluate
@@ -177,6 +202,19 @@ class Ledger(unittest.TestCase):
         a, b = windows(start, end, records)
         self.assertEqual((a['ids'], b['ids']), (['0', '57'], ['60', '63']))
         self.assertEqual((a['seconds'], b['seconds']), (3600, 240))
+
+    def test_carryover(self):
+        from datetime import datetime, timezone, timedelta
+        from brain_v5_ledger import cohorts
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        middle = (start+timedelta(hours=1)).isoformat()
+        end = start+timedelta(hours=2)
+        product = dict(alpha='X', at=middle, simulated=start.isoformat(), exceptions=0)
+        jobs = [{'dispatch': {'at': t}} for t in (start.isoformat(), middle)]
+        a, b = cohorts(start, end, [product], jobs)
+        self.assertEqual((a['accepted'], a['cohortAdded'], a['carriedOut'], a['added']), (1, 1, 1, 0))
+        self.assertEqual((b['accepted'], b['cohortAdded'], b['carriedIn'], b['added']), (1, 0, 1, 1))
+        self.assertEqual(b['withoutException'], 1)
 
     def proof(self):
         import brain_consultant as v4

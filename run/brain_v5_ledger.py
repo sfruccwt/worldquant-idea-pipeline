@@ -30,6 +30,21 @@ def windows(start, end, products):
     return result
 
 
+def cohorts(start, end, products, accepted):
+    """Separate the admission clock from the hour each simulation began."""
+    hours = windows(start, end, products)
+    for hour in hours:
+        left, right = time_of(hour['start']), time_of(hour['end'])
+        cohort = [r for r in products if left <= time_of(r['simulated']) < right]
+        added = [r for r in products if r['alpha'] in hour['ids']]
+        hour.update(accepted=sum(left <= time_of(j['dispatch']['at']) < right for j in accepted),
+                    withoutException=sum(not r['exceptions'] for r in added),
+                    carriedIn=sum(time_of(r['simulated']) < left for r in added),
+                    cohortAdded=len(cohort),
+                    carriedOut=sum(time_of(r['at']) >= right for r in cohort))
+    return hours
+
+
 def verify(row, job, report, request_key, actual_key):
     alpha = row['alpha']
     if (job['state'] != 'complete' or (job.get('dispatch') or {}).get('status') != 201
@@ -130,7 +145,7 @@ def reconcile(folder, cutoff=None, *, jobs=None):
                 withoutException=sum(p['exceptions'] == 0 for p in products),
                 perHour=len(products)*3600/elapsed, historical=historical, missingFromLatest=removed,
                 stableBaseline=constant, submitted=len(active), reserve=len(latest),
-                hours=windows(start, now, products), products=products)
+                hours=cohorts(start, now, products, accepted), products=products)
 
 
 if __name__ == '__main__':
