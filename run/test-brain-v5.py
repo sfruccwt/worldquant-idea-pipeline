@@ -1258,6 +1258,31 @@ class Ledger(unittest.TestCase):
         with self.assertRaises(ValueError):
             repeats([a,b],1)
 
+    def test_repeats_credit_late_readback_only_when_seen(self):
+        from brain_v5_ledger import repeats
+        def run(start,end):
+            return dict(start='2026-01-01T'+start+'Z',asOf='2026-01-01T'+end+'Z',
+                        products=[],additions=0,hours=[dict(seconds=2400,added=0)],twentyMinutes=[])
+        a=run('01:00:00','01:40:00')
+        b=run('01:45:00','02:25:00')
+        receipt=dict(alpha='x',formulaSettings='f',simulated='2026-01-01T01:34:00Z',
+                     at='2026-01-01T02:00:00Z')
+        summary=repeats([a,b],1,late=[receipt])
+        self.assertEqual((summary['additions'],summary['delayed']),(1,1))
+        self.assertEqual([k['added']for k in summary['hours']],[0,1])
+        self.assertEqual([k['added']for k in summary['twentyMinutes']],[0,0,0,1,0])
+        self.assertEqual(summary['wallHoursOnPace'],0)
+        self.assertEqual(summary['wallBlocksOnPace'],1)
+        self.assertEqual([k['added']for k in summary['batches']],[0,0])
+        self.assertAlmostEqual(summary['perHour'],60/85)
+        for bad in [dict(receipt,simulated='2026-01-01T01:43:00Z'), dict(receipt,at=b['asOf']),
+                    dict(receipt,at='2026-01-01T01:39:59Z'),dict(receipt,simulated='2025-12-20T01:20:00Z')]:
+            with self.assertRaises(ValueError):
+                repeats([a,b],1,late=[bad])
+        for clash in [dict(receipt,alpha='y'),dict(receipt,formulaSettings='g')]:
+            with self.assertRaises(ValueError):
+                repeats([a,b],1,late=[receipt,clash])
+
     def test_asof_simulation_counts(self):
         from brain_v5_ledger import simulation_counts, time_of
         a, b = '2026-01-01T00:00:00Z', '2026-01-01T01:00:00Z'

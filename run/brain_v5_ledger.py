@@ -46,7 +46,7 @@ def cohorts(start, end, products, accepted, *, minutes=60):
     return hours
 
 
-def repeats(ledgers, target):
+def repeats(ledgers, target, *, late=()):
     """Summarize consecutive cold starts, keeping both handoffs and each queue's tail."""
     if not ledgers or target <= 0:
         raise ValueError('Provide measured trials and a positive hourly target')
@@ -78,7 +78,26 @@ def repeats(ledgers, target):
                             emptyBlocks=sum(not w['added'] for w in complete)))
         previous = right
     elapsed = (previous-start).total_seconds()
+    products = [p for r in ledgers for p in r['products']]
+    delayed = 0
+    for p in late:
+        created, readback = time_of(p['simulated']), time_of(p['at'])
+        if not any(time_of(b['start']) <= created < time_of(b['end']) <= readback < previous
+                   for b in batches):
+            raise ValueError('Late readback outside its measured trials')
+        key = p.get('formulaSettings')
+        if p['alpha'] in seen or not key or key in formulas:
+            raise ValueError('Repeated late product or incomplete formula')
+        formulas.add(key)
+        seen.add(p['alpha'])
+        products.append(p)
+        delayed += 1
+    hours = windows(start, previous, products)
+    blocks = windows(start, previous, products, minutes=20)
     return dict(target=target, batches=batches, seconds=elapsed, additions=len(seen),
+                delayed=delayed, hours=hours, twentyMinutes=blocks,
+                wallHoursOnPace=sum(w['added']>=target and w['seconds']==3600 for w in hours),
+                wallBlocksOnPace=sum(3*w['added']>=target and w['seconds']==1200 for w in blocks),
                 fullWindows=sum(len([w for w in r['hours'] if w['seconds']==3600]) for r in ledgers),
                 perHour=len(seen)*3600/elapsed,
                 runsOnPace=sum(b['perHour']>=target for b in batches),
