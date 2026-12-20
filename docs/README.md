@@ -1,6 +1,6 @@
 # Idea-driven Alpha Research Pipeline for WorldQuant BRAIN
 
-- [V5 美股 Idea 研究](Idea管线v5研究.md) · 跨题首测、条件加权、成对检验和实际新增对账。
+- [V5 美股 Idea 研究](Idea管线v5研究.md) · 经济预测登记、顾问检查、实际入库与多轮计时。
 - [V4.2 顾问版美股 Idea](Idea管线v4顾问验收.md) · 顾问验收、计塔与提交优先级。
 
 基于经济想法的 Alpha 因子挖掘管线，使用 [WorldQuant BRAIN](https://platform.worldquantbrain.com/) 进行模拟回测和研究迭代。

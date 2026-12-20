@@ -67,3 +67,6 @@
 !/run/brain_v5_overlap.py
 !/run/brain_v5_selection.py
 !/run/brain_v5_checks.py
+!/run/brain_v5_advisor.py
+!/run/brain_v5_backlog.py
+!/run/brain_v5_promote.py

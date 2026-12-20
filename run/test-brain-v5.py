@@ -330,43 +330,34 @@ class Overlap(unittest.TestCase):
 
 
 class Selection(unittest.TestCase):
-    def test_unmeasured_cross_source(self):
-        from brain_v5_selection import combinations
-        signals = {k: dict(formula='rank(close)') for k in 'abcde'}
-        signals['d']['formula'] = 'rank('*60 + 'volume' + ')'*60
-        items = list(combinations([['a'], ['b','c','d','e']], signals,
-                                  {'a':3,'b':2,'c':1,'d':2,'e':2}, [dict(legs=['b','a'])], [.4]))
-        self.assertEqual(items, [dict(id='a/e', legs=['a','e'], weight=.4)])
+    def idea(self):
+        return dict(parent('A'), role='candidate',
+                    thesis=dict(actor='closing auction traders', mechanism='price pressure fades',
+                                horizon='five days', comparison='low closing activity',
+                                rejectIf='no stronger reversal with high activity',
+                                observations=[dict(fields=['close'], meaning='closing price')]))
 
-    def test_third_source(self):
-        from brain_v5_selection import combinations
-        signals = {k: dict(formula='rank(close)') for k in 'abc'}
-        counts = {k:2 for k in signals}
-        sets = [['a'], ['b'], ['c']]
-        item, = combinations(sets, signals, counts, [dict(legs=['b','a'])], [.45,.33])
-        self.assertEqual(item['confirm'], {'key':'c','weight':.33})
-        with self.assertRaises(ValueError):
-            list(combinations(sets, signals, counts, [], [.45]))
-        with self.assertRaises(ValueError):
-            list(combinations([['a'],['a']], signals, counts, [], [.4]))
+    def test_missing_premise(self):
+        from brain_v5_selection import register
+        item = self.idea()
+        del item['thesis']['rejectIf']
+        with self.assertRaisesRegex(ValueError, 'rejectIf'):
+            register([item])
 
-    def test_spread(self):
-        from brain_v5_selection import shortlist
-        import numpy as np
+    def test_unexplained_field(self):
+        from brain_v5_selection import validate
+        item = dict(self.idea(), formula='rank(close / vwap)')
+        with self.assertRaisesRegex(ValueError, 'vwap'):
+            validate(item)
 
-        class Predictor:
-            def forecast(self, items, blocks):
-                return [dict(minN=3, max=r) for r in (.35,.4,.5,.55,.7,.61)]
-
-            def estimate(self, item):
-                return np.eye(6)[item['path']]
-
-        specs = [dict(id=key, legs=list(key), path=i) for key,i in
-                 [('ab',0), ('cd',0), ('ae',1), ('af',2), ('gh',3), ('ij',4)]]
-        results = shortlist(Predictor(), specs, [], 8)
-        self.assertEqual(results['belowLimit'], 5)
-        self.assertEqual([x['id'] for x in results['candidates']], ['ab','ae','ij'])
-        self.assertEqual(len(shortlist(Predictor(), specs, [], 1)['candidates']), 1)
+    def test_order(self):
+        from brain_v5_selection import validate, register
+        item = register([self.idea()])[0]
+        item['registeredAt'] = item['thesis']['plannedAt']
+        validate(item)
+        item['requestStartedAt'] = '2001-01-01T00:00:00Z'
+        with self.assertRaisesRegex(ValueError, 'precede'):
+            validate(item)
 
 
 class Panel(unittest.TestCase):
@@ -420,6 +411,182 @@ class Panel(unittest.TestCase):
                                            dict(first='new',second='b',r=.86)])
 
 
+class Advisor(unittest.TestCase):
+    def full(self, **changes):
+        import brain_consultant as rules
+        keys = rules.MANDATORY | {'LOW_2Y_SHARPE'}
+        rows = [dict(name=k, result=changes.get(k, 'PASS')) for k in keys]
+        return dict(status=200, path='/alphas/X/check', at='2026-03-01T00:00:00Z', body={'is':{'checks':rows}})
+
+    def single(self, kind='self', n=.61):
+        return dict(status=200, path='/alphas/X/correlations/'+kind, at='2026-03-01T00:05:00Z',
+                    body={'schema':{'name':kind+'Correlation'},'max':n})
+
+    def test_must_have_diversity(self):
+        import brain_v5_advisor as a
+        for status in ('PENDING','ERROR','FAIL','WARNING'):
+            proof = a.assess('X',[self.full(DATA_DIVERSITY=status), self.single(), self.single('prod')])
+            self.assertFalse(a.verified('X',proof))
+
+    def test_acceptance_and_pyramid_are_independent(self):
+        import brain_v5_advisor as a
+        c = self.full(REGULAR_SUBMISSION='PENDING')
+        c['body']['is']['checks'].append(dict(name='MATCHES_PYRAMID',effective=0,result='PASS'))
+        p = a.assess('X', [c])
+        self.assertTrue(a.verified('X',p))
+        self.assertFalse(a.verified('Y',p))
+        self.assertEqual(p['source'],'full')
+        self.assertEqual(a.assess('X', [dict(c,body='')])['state'],'pending')
+
+    def test_separate_receipts_no_false_pass(self):
+        import brain_v5_advisor as a
+        c = self.full(SELF_CORRELATION='ERROR',PROD_CORRELATION='PENDING')
+        sc, pc = self.single(), self.single('prod')
+        p = a.assess('X',[pc,c,sc])
+        self.assertTrue(a.verified('X',p))
+        self.assertEqual(p['source'],'same_id')
+        self.assertEqual(a.assess('X',[c])['next'],sc['path'])
+        self.assertEqual(a.assess('X',[c,sc])['next'],pc['path'])
+        for wrong in [self.single(n=.70), dict(sc,at='2026-02-27'),dict(sc,status=429),
+                      dict(sc,path='/alphas/Y/correlations/self'),dict(sc,body=pc['body'])]:
+            self.assertEqual(a.assess('X',[c,wrong,pc])['state'],'pending')
+        self.assertEqual(a.assess('X',[self.full(SELF_CORRELATION='FAIL'),sc,pc])['state'],'rejected')
+        self.assertEqual(a.assess('X',[self.full(LOW_SHARPE='ERROR'),sc,pc])['state'],'pending')
+        self.assertEqual(a.assess('X',[self.full(LOW_SHARPE='FAIL'),self.full()])['state'],'rejected')
+
+    def test_unknown_warning_and_empty_response(self):
+        import brain_v5_advisor as a
+        c = self.full(SELF_CORRELATION='PENDING')
+        c['body']['is']['checks'].append(dict(name='UNITS',result='WARNING'))
+        self.assertFalse(a.verified('X',a.assess('X',[c,self.single()])))
+        self.assertFalse(a.verified('X',a.assess('X',[dict(c,status=403)])))
+
+    def test_local_evidence_required(self):
+        import brain_v5_advisor as a
+        p = a.assess('X',[self.full()])
+        pair = dict(group='submitted',allowed=True,r=.23,days=501)
+        self.assertTrue(a.record('X',p,[pair])['submissionVerified'])
+        for pairs in ([],[dict(pair,allowed=False)],[dict(pair,days=499)]):
+            with self.assertRaises(ValueError):
+                a.record('X',p,pairs)
+
+
+    def test_long_check_can_be_used_to_obtain_prod_evidence(self):
+        from datetime import datetime
+        import brain_v5_advisor as a
+        row = dict(id='case', alpha='X', admission={'coexistenceChecked':True,'status':'pending'},
+                   checkHistory=[])
+        def append(x):
+            row['checkHistory'].append(dict(status=x['status'],at=x['at'],response=x,kind='advisor'))
+        first = self.full(SELF_CORRELATION='ERROR',PROD_CORRELATION='PENDING')
+        t = datetime.fromisoformat(first['at']).timestamp()
+        self.assertIs(a.due_choice([row],t),row)
+        self.assertEqual(row['advisorPath'],first['path'])
+        append(dict(first,body=''))
+        a.due_choice([row],t+60)
+        self.assertEqual(row['advisorPath'],self.single('prod')['path'])
+        append(self.single('prod'))
+        self.assertIsNone(a.due_choice([row],t+305))
+        a.due_choice([row],t+333)
+        self.assertEqual(row['advisorPath'],first['path'])
+        append(dict(first,at='2026-03-01T00:05:33Z'))
+        a.due_choice([row],t+375)
+        self.assertEqual(row['advisorPath'],self.single()['path'])
+        result,resp = a.next_review(row,lambda path: dict(self.single(),at='2026-03-01T00:06:15Z'))
+        self.assertEqual(result['state'],'passed')
+        self.assertTrue(a.verified('X',result))
+
+    def test_advisor_honors_rate_limit_and_separate_endpoint_clocks(self):
+        from datetime import datetime
+        import brain_v5_advisor as a
+        x = dict(self.full(),body='',status=429)
+        t = datetime.fromisoformat(x['at']).timestamp()
+        history = [dict(response=x,status=429,at=x['at'],retryAfter=470,kind='advisor')]
+        row = dict(id='case',alpha='X',checkHistory=history,
+                   admission={'status':'pending','coexistenceChecked':True})
+        self.assertIsNone(a.due_choice([row],t+469))
+        self.assertIs(a.due_choice([row],t+471),row)
+        self.assertEqual(row['advisorPath'],x['path'])
+        one = dict(self.full(),body='')
+        other = dict(self.single('prod'),body='')
+        row['checkHistory'] = [dict(response=e,status=e['status'],at=e['at']) for e in (one,other)]
+        self.assertEqual(dict(a.active_routes([row],t+305)),{'check':1,'prod':1})
+
+    def test_previous_diversity_only_has_no_further_correlation_calls(self):
+        from brain_v5_backlog import Backlog
+        b = Backlog.__new__(Backlog)
+        b.reviewed = {}
+        b.jobs = {'X':{'id':'case'}}
+        resp = self.full(SELF_CORRELATION='PENDING')
+        row = dict(id='case',alpha='X',checkHistory=[dict(response=resp,status=200,at=resp['at'])])
+        b.refresh(row)
+        self.assertEqual(row['state'],'diversity_only')
+        self.assertTrue(row['haveDiversity'])
+        b.reviewed['case']='previously assessed'
+        b.refresh(row)
+        self.assertEqual(row['state'],'pending')
+        self.assertEqual(row['next'],self.single()['path'])
+
+
+    def test_resume_only_after_same_service_recovers_for_another_id(self):
+        import brain_v5_advisor as a
+        def entry(raw):
+            return dict(response=raw, at=raw['at'],status=raw['status'])
+        self_url = self.single()['path']
+        timeout = dict(status='advisor_deferred',next=self_url)
+        row = dict(id='current',alpha='X',admission=timeout,advisorStarted=200,
+                   checkHistory=[entry(dict(self.single(),body=''))])
+        def other(raw):
+            return dict(alpha='Y',checkHistory=[entry(dict(raw,path=raw['path'].replace('/X/','/Y/')))])
+        after = '2026-03-01T01:00:00Z'
+        for raw in (self.single(),dict(self.single(),body='',at=after),dict(self.single('prod'),at=after)):
+            self.assertFalse(a.resume_after_recovery([row],[other(raw)]))
+        evidence = other(dict(self.single(),at=after))
+        self.assertEqual(a.resume_after_recovery([row],[evidence]),['current'])
+        self.assertNotIn('advisorStarted',row)
+        self.assertEqual(row['admission']['status'],'pending')
+        self.assertFalse(row['admission'].get('coexistenceChecked'))
+        row['admission']=timeout
+        self.assertFalse(a.resume_after_recovery([row],[evidence]))
+
+    def test_previous_awaits_diversity_before_correlations(self):
+        from brain_v5_backlog import Backlog
+        b = Backlog.__new__(Backlog)
+        b.reviewed = {'current':'approved'}
+        b.data = {'X':dict(id='current',alpha='X',state='pending',due=0,haveDiversity=True,
+                           next='/alphas/X/correlations/self',checkHistory=[]),
+                  'Y':dict(id='past',alpha='Y',state='pending',due=0,
+                           next='/alphas/Y/check',checkHistory=[])}
+        with patch('brain_prod_check.daily_busy',return_value=False):
+            self.assertEqual(b.choose([],99999)['id'],'past')
+
+
+    def test_change_poll_time_only_on_actual_measurements(self):
+        import brain_v5_advisor as a
+        from datetime import datetime
+        raw = self.full()
+        t = datetime.fromisoformat(raw['at']).timestamp()
+        row = dict(alpha='X',checkHistory=[dict(at=raw['at'],response=dict(raw,body=''),status=200)])
+        self.assertFalse(a.recent_turnaround([row],t+50))
+        self.assertNotIn(raw['path'], [x[2] for x in a.route_options(row,t+50)])
+        result = dict(at=raw['at'],response=self.single(),values={a.SC:.61},status=200)
+        self.assertTrue(a.recent_turnaround([dict(checkHistory=[result])],t+60))
+        self.assertFalse(a.recent_turnaround([dict(checkHistory=[result])],t+660))
+        self.assertIn(raw['path'],[x[2] for x in a.route_options(row,t+50,True)])
+
+    def test_try_full_again_only_if_both_direct_results_are_missing(self):
+        import brain_v5_advisor as a
+        from datetime import datetime
+        raw = self.full(SELF_CORRELATION='ERROR',PROD_CORRELATION='PENDING')
+        t = datetime.fromisoformat(raw['at']).timestamp()
+        row = dict(alpha='X',checkHistory=[dict(at=x['at'],response=x,status=200)
+                   for x in (raw,dict(self.single(),body=''),dict(self.single('prod'),body=''))])
+        self.assertNotIn(raw['path'],[x[2] for x in a.route_options(row,t+710)])
+        self.assertIn(raw['path'],[x[2] for x in a.route_options(row,t+730)])
+        row['checkHistory'][-1]['response']=self.single('prod')
+        self.assertNotIn(raw['path'],[x[2] for x in a.route_options(row,t+750)])
+
+
 class Ledger(unittest.TestCase):
     def test_hourly_count(self):
         from datetime import datetime, timezone, timedelta
@@ -431,6 +598,41 @@ class Ledger(unittest.TestCase):
         a, b = windows(start, end, records)
         self.assertEqual((a['ids'], b['ids']), (['0', '57'], ['60', '63']))
         self.assertEqual((a['seconds'], b['seconds']), (3600, 240))
+
+    def test_twenty_minute_blocks_include_empty_and_tail(self):
+        from brain_v5_ledger import cohorts, time_of
+        a, b = time_of('2026-01-01T00:00:00Z'), time_of('2026-01-01T00:48:00Z')
+        x = dict(alpha='X', at='2026-01-01T00:20:00Z', simulated=a.isoformat(), exceptions=0)
+        rows = cohorts(a,b,[x],[{'dispatch':{'at':a.isoformat()}}],minutes=20)
+        self.assertEqual([(w['added'],w['seconds'],w['carriedIn']) for w in rows],
+                         [(0,1200,0),(1,1200,1),(0,480,0)])
+
+    def test_repeats_account_for_handoff_and_cold_start(self):
+        from brain_v5_ledger import repeats
+        def trial(hour, name):
+            begin = f'2026-01-01T{hour:02}:00:00Z'
+            end = f'2026-01-01T{hour+1:02}:00:00Z'
+            return dict(start=begin, asOf=end, additions=1, hours=[dict(seconds=3600,added=1)],
+                        twentyMinutes=[dict(seconds=1200,added=i) for i in (1,0,0)],
+                        products=[dict(alpha=name,formulaSettings=name,simulated=begin,at=begin)])
+        a,b = trial(1,'a'),trial(3,'b')
+        result = repeats([a,b],1)
+        self.assertEqual(result['additions'],2)
+        self.assertEqual(result['batches'][1]['gap'],3600)
+        self.assertEqual(result['batches'][0]['emptyBlocks'],2)
+        self.assertEqual(result['runsOnPace'],2)
+        self.assertAlmostEqual(result['perHour'],2/3)
+        with self.assertRaises(ValueError):
+            repeats([a,trial(1,'c')],1)
+        with self.assertRaises(ValueError):
+            repeats([a,trial(2,'a')],1)
+        collision = trial(2,'c')
+        collision['products'][0]['formulaSettings']='a'
+        with self.assertRaises(ValueError):
+            repeats([a,collision],1)
+        b['products'][0]['simulated']=a['start']
+        with self.assertRaises(ValueError):
+            repeats([a,b],1)
 
     def test_asof_simulation_counts(self):
         from brain_v5_ledger import simulation_counts, time_of

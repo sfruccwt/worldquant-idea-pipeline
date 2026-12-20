@@ -155,6 +155,8 @@ def stage(folder, tag, ideas):
         for item in read(path):
             if item['id'] not in known:
                 known[item['id']] = {**item, 'state': 'queued'}
+    from brain_v5_selection import register
+    register(ideas)
     precheck(ideas, list(known.values()), api.research.BASE_SETTINGS)
     tmp = target.with_suffix('.tmp')
     tmp.write_text(json.dumps(ideas, ensure_ascii=False, indent=2), encoding='utf-8')

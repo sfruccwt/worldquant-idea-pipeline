@@ -1,0 +1,359 @@
+"""Same-ID BRAIN evidence for consultant candidates. No submission operations."""
+from datetime import datetime, timezone
+from math import isfinite
+from types import SimpleNamespace
+
+import brain_consultant as consultant
+import brain_consultant_daily as daily
+import brain_prod_check as prod
+from brain_v5_selection import validate
+
+SC = 'SELF_CORRELATION'
+PC = 'PROD_CORRELATION'
+DD = 'DATA_DIVERSITY'
+ENDPOINT = {SC:'self', PC:'prod'}
+
+
+def path(alpha, test=None):
+    return f'/alphas/{alpha}/' + ('check' if not test else 'correlations/' + ENDPOINT[test])
+
+
+def rows_of(alpha, response):
+    if response.get('path') != path(alpha) or response.get('status') != 200:
+        return []
+    body = response.get('body')
+    if not isinstance(body, dict) or body.get('id', alpha) != alpha:
+        return []
+    return (body.get('is') or {}).get('checks') or []
+
+
+def correlation(alpha, name, response):
+    if response.get('status') != 200 or response.get('path') != path(alpha, name):
+        return None
+    body = response.get('body')
+    if (not isinstance(body, dict) or body.get('id', alpha) != alpha or
+            (body.get('schema') or {}).get('name') != ENDPOINT[name]+'Correlation'):
+        return None
+    number = body.get('max')
+    if type(number) in (float, int) and isfinite(number) and -1 <= number <= 1:
+        return number
+    return None
+
+
+def assess(alpha, responses):
+    """Retain raw verdicts. A direct measurement can resolve a missing correlation only."""
+    latest, singles = None, {}
+    for response in responses:
+        rows = rows_of(alpha, response)
+        if rows:
+            if consultant.decision(rows) == 'rejected':
+                return dict(state='rejected', alpha=alpha, fullCheck=response)
+            latest = response
+        for name in ENDPOINT:
+            if correlation(alpha, name, response) is not None:
+                singles[name] = response
+    pending = dict(state='pending', alpha=alpha, next=path(alpha))
+    if not latest:
+        return pending
+    rows = rows_of(alpha, latest)
+    by_name = {row['name']:row for row in rows}
+    if len(by_name) != len(rows) or by_name.get(DD, {}).get('result') != 'PASS':
+        return pending
+    if consultant.decision(rows) == 'passed':
+        return dict(state='passed', alpha=alpha, source='full', fullCheck=latest, direct={})
+    # All tests outside the two independently measured correlations must already be final.
+    basic = [row for row in rows if row['name'] not in ENDPOINT]
+    if consultant.decision(basic, simulation=True) != 'passed':
+        return pending
+    used = {}
+    for name in ENDPOINT:
+        raw = by_name.get(name, {})
+        if raw.get('result') == 'PASS':
+            continue
+        if raw.get('result') not in (None, 'PENDING', 'ERROR'):
+            return pending
+        single = singles.get(name)
+        if not single or (raw.get('result') == 'ERROR' and single['at'] < latest['at']):
+            return dict(pending, next=path(alpha, name))
+        cap = raw.get('limit', .70)
+        if not isinstance(cap, (float, int)) or correlation(alpha, name, single) >= min(cap, .70):
+            return pending
+        used[name] = single
+    if not used:
+        return pending
+    return dict(state='passed', alpha=alpha, source='same_id', fullCheck=latest, direct=used)
+
+
+def verified(alpha, proof):
+    if proof.get('alpha') != alpha or proof.get('state') != 'passed':
+        return False
+    computed = assess(alpha, [proof['fullCheck'], *proof['direct'].values()])
+    return computed == proof
+
+
+def record(alpha, proof, pairs):
+    """Snapshot the evidence for daily selection without changing any platform verdict."""
+    if not verified(alpha, proof) or not pairs or any(
+            p['r'] is None or p['days'] < 500 or not p['allowed'] for p in pairs):
+        raise ValueError('Incomplete advisor evidence')
+    verdicts = {r['name']:r for r in rows_of(alpha, proof['fullCheck'])}
+    own = [p['r'] for p in pairs if p['group']=='submitted']
+    def number(name):
+        if name in proof['direct']:
+            return correlation(alpha, name, proof['direct'][name])
+        return verdicts[name].get('value')
+    return dict(source=proof['source'], alpha=alpha, prodMax=number(PC), selfMax=number(SC),
+                localSelfMax=max(own, default=None), submittedCompared=len(own),
+                dataDiversity=verdicts[DD], submissionVerified=True)
+
+
+def identity(job, detail):
+    return (detail['id'] == job['alpha'] == job['detail']['id'] and not detail.get('dateSubmitted')
+            and detail['author'] == job['detail']['author'] and daily.matches(job, detail)
+            and detail['settings'] == job['detail']['settings']
+            and consultant.decision(detail['is']['checks'], simulation=True) == 'passed')
+
+
+def readback(read, wanted):
+    sources = daily.candidates(SimpleNamespace(read=read))
+    return {row['alpha'] for entry, row in sources
+            if entry['alpha'] == row['alpha'] and row['alpha'] in wanted}
+
+
+def next_review(job, get):
+    """Use one due request. A fresh complete check can resolve all required tests at once."""
+    alpha = job['alpha']
+    history = [x['response'] for x in job.get('checkHistory', [])]
+    proof = assess(alpha, history)
+    if proof['state'] != 'pending':
+        return proof, None
+    response = get(job.pop('advisorPath', None) or proof['next'])
+    return assess(alpha, [*history, response]), response
+
+
+def validate_new(job):
+    validate(job)
+    return (job['role'] == 'candidate' and job.get('simulation') and
+            (job.get('dispatch') or {}).get('status') == 201 and
+            job.get('state') == 'complete' and identity(job, job['detail']))
+
+def recovery_time(rows, alpha, endpoint):
+    """Find an independent terminal receipt from the same service."""
+    import brain_check_queue as checks
+    name = next((k for k, v in ENDPOINT.items() if endpoint == v), None)
+    latest = 0
+    for row in rows:
+        other = row.get('alpha')
+        if not other or other == alpha:
+            continue
+        for event in reversed(row.get('checkHistory', [])):
+            at = checks.seconds(event['at'])
+            if at <= latest:
+                break
+            raw = event['response']
+            verdicts = {c['name']: c['result'] for c in rows_of(other, raw)}
+            if ((name and (correlation(other, name, raw) is not None or
+                           verdicts.get(name) in ('PASS','FAIL'))) or
+                    (endpoint == 'check' and verdicts.get(DD) in ('PASS','FAIL'))):
+                latest = at
+                break
+    return latest
+
+
+def resume_after_recovery(jobs, previous=()):
+    """Recheck a timeout once, only after another ID confirms that endpoint works."""
+    import brain_check_queue as checks
+    reopened = []
+    for row in jobs:
+        admission = row.get('admission') or {}
+        if admission.get('status') != 'advisor_deferred' or row.get('advisorTimeout'):
+            continue
+        last = checks.seconds(row['checkHistory'][-1]['at'])
+        recovered = recovery_time([*jobs, *previous], row['alpha'], admission['next'].split('/')[-1])
+        if recovered <= last:
+            continue
+        row['advisorTimeout'] = dict(start=row.pop('advisorStarted'), end=last,
+                                     admission=admission, recoveredAt=recovered)
+        row['admission'] = dict(status='pending', alpha=row['alpha'], reason='复核当前名单')
+        row['checkDue'] = 0
+        reopened.append(row['id'])
+    return reopened
+
+
+def recent_turnaround(rows, now):
+    """Use a short next poll only when a real correlation came back recently."""
+    import brain_check_queue as checks
+    for row in rows:
+        for event in reversed(row.get('checkHistory', [])):
+            if checks.seconds(event['at']) <= now - 600:
+                break
+            if event.get('status') == 200 and event.get('values'):
+                return True
+    return False
+
+
+def route_options(row, now, responsive=False):
+    """Collect an independent prod result during a slow full check or self check."""
+    import brain_check_queue as checks
+    alpha = row['alpha']
+    history = row.get('checkHistory', [])
+    responses = [h['response'] for h in history]
+    proof = assess(alpha, responses)
+    if proof['state'] != 'pending':
+        return [(0, 0, None)]
+    routes = [proof['next']]
+    pc = path(alpha, PC)
+    checked = next((rows_of(alpha, x) for x in reversed(responses) if rows_of(alpha, x)), [])
+    verdict = next((r.get('result') for r in checked if r['name'] == PC), None)
+    if (pc not in routes and any(x['status'] == 200 and x['path'] == path(alpha) for x in responses)
+            and verdict in (None, 'PENDING', 'ERROR')
+            and not any(correlation(alpha, PC, x) is not None for x in responses)):
+        routes.append(pc)
+    full = [h for h in history if rows_of(alpha, h['response'])]
+    if (len(full) == 1 and path(alpha) not in routes
+            and now - checks.seconds(full[0]['at']) >= 720
+            and all(any(x.get('path') == path(alpha, key) and x.get('body') == ''
+                        for x in responses) for key in ENDPOINT)
+            and not any(correlation(alpha, key, x) is not None for x in responses for key in ENDPOINT)):
+        routes.append(path(alpha))
+    options = []
+    for url in routes:
+        polls = [h for h in history if h['response'].get('path') == url]
+        prior = [h for h in polls if h.get('status') == 200]
+        due = row.get('checkDue', 0)
+        if polls:
+            last = polls[-1]
+            if last.get('status') == 429:
+                delay = 120
+            elif checks.blank(last):
+                # The check continues computing across requests. Poll the same URL sparingly.
+                if responsive and len(prior) == 1:
+                    delay = 40
+                else:
+                    delay = 310 if url.endswith('/check') else (165 if len(prior) == 1 else 300)
+            elif last.get('status') == 200:
+                delay = 360
+            else:
+                delay = 90
+            due = max(due, checks.seconds(last['at']) + max(delay, last.get('retryAfter') or 0))
+        if due <= now:
+            priority = 0 if prior else 1 if checked else 2 if not history else 3
+            options.append((priority, due, url))
+    return options
+
+
+def active_routes(rows, now):
+    """Outstanding calculations by endpoint, including independent supplementary reviews."""
+    from collections import Counter
+    import brain_check_queue as checks
+    active = Counter()
+    for row in rows:
+        last = {}
+        for event in row.get('checkHistory', []):
+            if event.get('status') == 200:
+                last[event['response']['path']] = event
+        for url, event in last.items():
+            if checks.blank(event) and now - checks.seconds(event['at']) < 600:
+                active[url.split('/')[-1]] += 1
+    return active
+
+
+def due_choice(jobs, now, previous=()):
+    """One request at a time, shared start limits for current and earlier cohorts."""
+    import brain_check_queue as checks
+    ready = [r for r in jobs if checks.queued(r)]
+    if not ready:
+        return None
+    rows = [*previous, *jobs]
+    state = checks.health(rows, now)
+    if now < state['nextProbeAt']:
+        return None
+    active = active_routes(rows, now)
+    responsive = recent_turnaround(rows, now)
+    choices = []
+    for r in ready:
+        if r.get('checkDue', 0) > now:
+            continue
+        history = r.get('checkHistory', [])
+        if checks.fresh(r, now) and state['recentStarts'] >= state['newLimit']:
+            continue
+        for priority, due, target in route_options(r, now, responsive):
+            if target:
+                key = target.split('/')[-1]
+                started = any(h.get('status') == 200 and h['response']['path'] == target for h in history)
+                if not started and active[key] >= {'check': 3, 'self': 3, 'prod': 3}[key]:
+                    continue
+            choices.append((priority, due, r['id'], target or '', r))
+    if choices:
+        _, _, _, url, row = min(choices)
+        row['advisorPath'] = url
+        return row
+    return None
+
+
+def evaluate(job, get, port, allow):
+    """Screen locally first and recheck the live reserve after platform approval."""
+    import time
+    import brain_parallel_reserve as reserve
+    alpha=job['alpha']
+    previous=job.get('admission') or {}
+    def finish(status,reason,**more):
+        result=dict(status=status,alpha=alpha,reason=reason,**more)
+        port.save(f'admission-{alpha}.json',result)
+        job['admission']=result
+        return True
+
+    if job['role']=='control':
+        return finish('control','预先指定的机制对照')
+    if job['state']!='complete' or not job.get('simulation') or (job.get('dispatch') or {}).get('status')!=201:
+        return finish('historical','历史回执不计新增')
+    if not previous.get('coexistenceChecked'):
+        if consultant.decision(job['detail']['is']['checks'],simulation=True)=='passed' and not validate_new(job):
+            return finish('identity_review','核对回测身份及设置')
+        result=reserve.admit(job, get, port.HERE, current_idea=True, allow_platform_check=False)
+        if result.get('coexistenceChecked') and result['status'] == 'pending':
+            result['reason'] = '等待顾问检查'
+        job.update(admission=result,checkDue=time.time()+(0 if result.get('coexistenceChecked') else 45))
+        return True
+    if not allow:
+        return False
+    start=time.time()
+    proof,receipt=next_review(job,get)
+    if receipt:
+        at=port.research.now()
+        event=port.check_attempt(receipt,at)
+        event.update(kind='advisor',selectedAt=datetime.fromtimestamp(start,timezone.utc).isoformat())
+        event['verdicts'].update({x['name']:x['result'] for x in rows_of(alpha,receipt) if x['name']==DD})
+        for key in ENDPOINT:
+            number=correlation(alpha,key,receipt)
+            if number is not None:
+                event['values'][key]=number
+        job.setdefault('checkHistory',[]).append(event)
+        job.setdefault('advisorStarted',start)
+    if proof['state']=='rejected':
+        failed=[c for c in rows_of(alpha,proof['fullCheck'])
+                if c['result']=='FAIL' and c['name']!='REGULAR_SUBMISSION']
+        return finish('rejected','顾问检查未通过',failedChecks=failed,fullCheck=proof['fullCheck'])
+    if proof['state']=='pending':
+        if time.time()-job['advisorStarted'] >= prod.BUDGET:
+            return finish('advisor_deferred','单轮 25 分钟尚缺终判',next=proof['next'])
+        job['checkDue'] = time.time() + max(60 if receipt.get('status') == 429 else 30,
+                                            port.dispatch.retry(receipt))
+        previous['reason'] = '等待顾问检查'
+        previous['next']=proof['next']
+        return True
+    # Confirmation is read under the same login, before a second comparison with current holdings.
+    detail=get('/alphas/'+alpha)['body']
+    if not identity(job,detail):
+        return finish('identity_review','候选身份或设置有变')
+    job['admission']=reserve.admit(job,get,port.HERE,current_idea=True,allow_platform_check=False,
+                                   advisor_proof=proof)
+    if job['admission']['status']=='admitted':
+        job['researchEvidence']=job['admission']['researchEvidence']
+        job['advisorEvidence']=proof
+        if alpha not in readback(port.research.read,{alpha}):
+            raise ValueError('Daily candidate readback failed: '+alpha)
+        job['advisorReadyAt']=port.research.now()
+        port.save(f'advisor-{alpha}.json',dict(alpha=alpha,id=job['id'],proof=proof,detail=detail,
+                                            readbackAt=job['advisorReadyAt']))
+    return True

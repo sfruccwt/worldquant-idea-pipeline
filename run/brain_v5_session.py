@@ -124,7 +124,10 @@ def run(folder, cache, review_timeouts=False):
         history = folder / 'consultant-history.json'
         if cache and not history.exists():
             shutil.copyfile(cache, history)
-        mod.save('worker.json', {'pid': os.getpid(), 'startedAt': mod.research.now()})
+        start = {'pid': os.getpid(), 'startedAt': mod.research.now()}
+        if not (folder / 'trial-start.json').exists() and not (folder / 'results-state.json').exists():
+            mod.save('trial-start.json', start)
+        mod.save('worker.json', start)
         supervise(folder, mod)
 
 

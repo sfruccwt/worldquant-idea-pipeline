@@ -95,7 +95,8 @@ def health(jobs, now):
             if fresh and t > now - 300:
                 starts.append(t)
             verdict = h.get('verdicts') or {}
-            if h.get('kind') == 'prod' and PC in h.get('values', {}):
+            if (h.get('kind') == 'prod' and PC in h.get('values', {})
+                    or h.get('kind') == 'advisor' and h.get('values')):
                 unavailable.clear()
                 errors.clear()
                 continue
@@ -130,7 +131,7 @@ def health(jobs, now):
         reasons.append('correlation_pending')
     if len(unavailable) >= 3 and now - unavailable[0] >= 900:
         # With no ID to probe after the last timeout, allow a new candidate after the quiet period.
-        exhausted = (events[-1][2].get('kind') == 'prod' and now >= unavailable[-1] + 300
+        exhausted = (events[-1][2].get('kind') in ('prod', 'advisor') and now >= unavailable[-1] + 300
                      and not any(queued(row) for row in jobs))
         if not exhausted:
             reasons.append('check_unavailable')

@@ -1,4 +1,4 @@
-"""Reconcile measured V5 additions with both lists, original checks and elapsed time."""
+"""Reconcile advisor-ready receipts and preserve the earlier research-stage accounting."""
 import argparse
 from collections import Counter
 from datetime import datetime, timezone, timedelta
@@ -17,22 +17,23 @@ def time_of(at):
     return datetime.fromisoformat(at).astimezone(timezone.utc)
 
 
-def windows(start, end, products):
+def windows(start, end, products, *, minutes=60):
     result = []
-    if end <= start:
+    if minutes <= 0 or end <= start:
         raise ValueError('Empty timing interval')
-    for index in range(ceil((end-start).total_seconds()/3600)):
-        left = start + timedelta(hours=index)
-        right = min(end, left + timedelta(hours=1))
+    span = timedelta(minutes=minutes)
+    for index in range(ceil((end-start)/span)):
+        left = start + index*span
+        right = min(end, left + span)
         ids = [p['alpha'] for p in products if left <= time_of(p['at']) < right]
         result.append(dict(start=left.isoformat(), end=right.isoformat(), seconds=(right-left).total_seconds(),
                            added=len(ids), ids=ids))
     return result
 
 
-def cohorts(start, end, products, accepted):
+def cohorts(start, end, products, accepted, *, minutes=60):
     """Separate the admission clock from the hour each simulation began."""
-    hours = windows(start, end, products)
+    hours = windows(start, end, products, minutes=minutes)
     for hour in hours:
         left, right = time_of(hour['start']), time_of(hour['end'])
         cohort = [r for r in products if left <= time_of(r['simulated']) < right]
@@ -45,6 +46,45 @@ def cohorts(start, end, products, accepted):
     return hours
 
 
+def repeats(ledgers, target):
+    """Summarize consecutive cold starts, keeping both handoffs and each queue's tail."""
+    if not ledgers or target <= 0:
+        raise ValueError('Provide measured trials and a positive hourly target')
+    start = time_of(ledgers[0]['start'])
+    previous = start
+    seen, formulas, batches = set(), set(), []
+    for info in ledgers:
+        left, right = time_of(info['start']), time_of(info['asOf'])
+        if left < previous or left >= right:
+            raise ValueError('Overlapping or unordered trial clocks')
+        for p in info['products']:
+            if p['alpha'] in seen or not left <= time_of(p['simulated']) <= time_of(p['at']) < right:
+                raise ValueError('Duplicate or carried-in product')
+            key = p.get('formulaSettings')
+            if not key or key in formulas:
+                raise ValueError('Missing or duplicate full formula and settings')
+            formulas.add(key)
+            seen.add(p['alpha'])
+        if len(info['products']) != info['additions']:
+            raise ValueError('Mismatched product count')
+        first = info['hours'][0]
+        complete = [w for w in info['twentyMinutes'] if w['seconds'] == 1200]
+        seconds = (right-left).total_seconds()
+        batches.append(dict(start=info['start'], end=info['asOf'], added=info['additions'],
+                            gap=(left-previous).total_seconds(), seconds=seconds,
+                            perHour=3600*info['additions']/seconds,
+                            firstHour=first['added'] if first['seconds']==3600 else None,
+                            fullBlocks=len(complete), blocksOnPace=sum(3*w['added']>=target for w in complete),
+                            emptyBlocks=sum(not w['added'] for w in complete)))
+        previous = right
+    elapsed = (previous-start).total_seconds()
+    return dict(target=target, batches=batches, seconds=elapsed, additions=len(seen),
+                fullWindows=sum(len([w for w in r['hours'] if w['seconds']==3600]) for r in ledgers),
+                perHour=len(seen)*3600/elapsed,
+                runsOnPace=sum(b['perHour']>=target for b in batches),
+                firstHoursOnPace=sum(b['firstHour'] is not None and b['firstHour']>=target for b in batches))
+
+
 def verify(row, job, report, request_key, actual_key):
     alpha = row['alpha']
     if (job['state'] != 'complete' or (job.get('dispatch') or {}).get('status') != 201
@@ -53,7 +93,7 @@ def verify(row, job, report, request_key, actual_key):
         raise ValueError(f'{alpha}: missing new simulation or admission')
     detail = row['detail']
     pc = prod.value(report['prodCheck'], alpha)
-    evidence = row['researchEvidence']
+    evidence = report.get('researchEvidence') or row['researchEvidence']
     if (pc is None or pc >= .70 or pc != evidence['prodMax'] or evidence['submissionVerified'] is not False
             or prod.value(row['prodCheck'], alpha) != pc or not any(
                 prod.value(h['response'], alpha) == pc for h in job.get('checkHistory', []))):
@@ -98,6 +138,8 @@ def reconcile(folder, cutoff=None, *, jobs=None):
         jobs = read(folder/'results-state.json')
     if not jobs:
         raise ValueError('No experiments')
+    if any(j.get('thesis') for j in jobs):
+        return consultant_receipts(folder, cutoff)
     history = set(baseline['submitted'] + baseline['reserve'])
     with reserve.reserve_transaction():
         bank = {x['alpha']: x for x in read(reserve.BANK/'representatives.json')}
@@ -156,7 +198,96 @@ def reconcile(folder, cutoff=None, *, jobs=None):
                 withoutException=sum(p['exceptions'] == 0 for p in products),
                 perHour=len(products)*3600/elapsed, historical=historical, missingFromLatest=removed,
                 stableBaseline=constant, submitted=len(active), reserve=len(latest),
-                hours=cohorts(start, now, products, accepted), products=products)
+                hours=cohorts(start, now, products, accepted),
+                twentyMinutes=cohorts(start, now, products, accepted, minutes=20), products=products)
+
+
+def consultant_receipts(folder, cutoff=None):
+    """Time the first proven daily shortlist readback. Keep previously submitted receipts."""
+    from brain_v5_advisor import assess, identity, verified, readback, record
+    from brain_v5_selection import validate
+    from brain_consultant import pyramids
+    now = cutoff or datetime.now(timezone.utc)
+    jobs = read(folder/'results-state.json')
+    accepted, measured = simulation_counts(jobs,now)
+    baseline = read(folder/'baseline.json')
+    historical = set(baseline['submitted'] + baseline['reserve'])
+    first = min(time_of(j['dispatch']['at']) for j in accepted)
+    origin = read(folder/'trial-start.json',{}) or read(folder/'worker.json',{})
+    start = min(first,time_of(origin['startedAt'])) if origin else first
+    registered = {j['id']:j for path in folder.glob('batch-*.json') for j in read(path)}
+    legacy = read(folder/'advisor-audit/audit.json',{})
+    with reserve.reserve_transaction():
+        live = {r['id'] for r in read(reserve.BANK/'submitted-current.json')['body']['results']}
+        master = {r['alpha']:r for r in read(reserve.BANK/'representatives.json')}
+        latest = {r['alpha']:r for r in read(reserve.BANK/'分类'/CURRENT_IDEA_FILE)}
+        selected = readback(read,set(latest))
+    research = reserve.policy().tools.evidence.research
+    products, seen, keys, omitted = [], set(), set(), []
+    for j in accepted:
+        a = j.get('alpha')
+        if not a or a in historical or j['state']!='complete' or j.get('role')!='candidate':
+            continue
+        receipt=read(folder/f'advisor-{a}.json')
+        if not receipt or time_of(receipt['readbackAt'])>=now:
+            continue
+        if a not in live and (a not in selected or a not in master or latest[a]!=master[a]):
+            omitted.append(a)
+            continue
+        if (not j.get('simulation') or receipt['id']!=j['id'] or receipt['alpha']!=a
+                or not identity(j,receipt['detail']) or not identity(j,j['detail'])
+                or any(j[k]!=v for k,v in registered[j['id']].items())
+                or time_of(j['registeredAt'])>time_of(j['requestStartedAt'])
+                or time_of(j['dispatch']['at'])>time_of(receipt['readbackAt'])):
+            raise ValueError('Missing economic registration or measurement: '+a)
+        history=j.get('checkHistory',[])
+        if j.get('thesis'):
+            validate(j)
+        else:
+            if not receipt.get('review') or a not in legacy:
+                raise ValueError('Missing economic review: '+a)
+            history=history+legacy[a]['checkHistory']
+        proof=assess(a,[e['response'] for e in history])
+        if not verified(a,proof) or proof!=receipt['proof']:
+            raise ValueError('Platform proof mismatch: '+a)
+        report=read(folder/f'admission-{a}.json')
+        if report['status']!='admitted' or report['alpha']!=a:
+            raise ValueError('Admission mismatch: '+a)
+        pairs=receipt.get('pairs',report['pairs'])
+        evidence=record(a,proof,pairs)
+        if a not in live and (master[a].get('advisorEvidence')!=proof
+                              or master[a]['researchEvidence']!=evidence):
+            raise ValueError('Candidate evidence mismatch: '+a)
+        group={p['against'] for p in pairs}
+        # Historical reserves participate in identity deduplication only.
+        original_ideas = set(baseline['reserve']) & (set(latest) | live)
+        references = set(baseline['submitted']) | original_ideas
+        if len(group)!=len(pairs) or a in group or not references <= group:
+            raise ValueError('Incomplete reference comparison: '+a)
+        key=research.request_key(j['request'])
+        if a in seen or key in keys or research.actual_key(receipt['detail'])!=key:
+            raise ValueError('Duplicate or mismatched candidate: '+a)
+        seen.add(a)
+        keys.add(key)
+        metrics=j['detail']['is']
+        products.append(dict(id=j['id'],alpha=a,family=j['family'],title=j['title'],
+                    formulaSettings=json.dumps(key,ensure_ascii=False,separators=(',',':')),
+                    at=receipt['readbackAt'],simulated=j['dispatch']['at'],mode=proof['source'],
+                    sharpe=metrics['sharpe'],fitness=metrics['fitness'],turnover=metrics['turnover'],
+                    self=evidence['selfMax'],prod=evidence['prodMax'],dataDiversity='PASS',
+                    eligiblePyramids=pyramids(proof['fullCheck']['body']['is']['checks']),
+                    submitted=evidence['submittedCompared'],reserve=len(pairs)-evidence['submittedCompared'],
+                    exceptions=sum(p['r']>=.70 for p in pairs),alreadySubmitted=a in live))
+    products.sort(key=lambda x:x['at'])
+    elapsed=(now-start).total_seconds()
+    if elapsed<=0:
+        raise ValueError('Empty trial interval')
+    return dict(start=start.isoformat(),asOf=now.isoformat(),seconds=elapsed,accepted=len(accepted),
+                measured=measured,additions=len(products),perHour=len(products)*3600/elapsed,
+                simulationsInProgress=sum(j['state'] in ('running','sending','awaiting_detail') for j in jobs),
+                outcomes=dict(Counter(outcome(j) for j in jobs)),omitted=omitted,
+                hours=cohorts(start,now,products,accepted),
+                twentyMinutes=cohorts(start,now,products,accepted,minutes=20),products=products)
 
 
 if __name__ == '__main__':
@@ -165,8 +296,8 @@ if __name__ == '__main__':
     parser.add_argument('--end', type=time_of)
     parser.add_argument('--out', type=Path)
     args = parser.parse_args()
-    summary = reconcile(args.folder.resolve(), args.end)
+    summary = consultant_receipts(args.folder.resolve(), args.end)
     if args.out:
         args.out.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding='utf-8')
-    print({k: v for k, v in summary.items() if k not in {'products', 'hours'}})
+    print({k: v for k, v in summary.items() if k not in {'products', 'hours', 'twentyMinutes'}})
     print([(x['seconds'], x['added']) for x in summary['hours']])

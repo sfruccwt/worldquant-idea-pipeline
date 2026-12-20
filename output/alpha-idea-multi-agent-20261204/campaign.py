@@ -115,7 +115,7 @@ def progress(jobs, baseline, slots, active_idea=None):
             'fieldReviews': [r['id'] for r in jobs if r['state'] == 'field_review'],
             'prodReviews': [r['id'] for r in jobs if (r.get('admission') or {}).get('status')
                             in ('research_review', 'prod_review', 'prod_timeout')],
-            'checkQueue': checks.health(jobs, time.time()),
+            'checkQueue': checks.health([*PREVIOUS_REVIEWS, *jobs], time.time()),
             **({'roundFeedback': feedback_entry(HERE / 'results-state.json', active_idea, jobs)} if active_idea else {}),
             **result_counts(jobs),
             'completed': sum(job['state'] == 'complete' for job in jobs),
@@ -148,7 +148,7 @@ def resume_check_time(jobs):
         at = last.get('at') or receipt.get('at')
         if at:
             delay = last.get('retryAfter') or dispatch.retry(receipt)
-            gap = 60 if last.get('kind') == 'prod' and last.get('status') == 429 else 30
+            gap = 60 if last.get('kind') in ('advisor','prod') and last.get('status') == 429 else 30
             due = max(due, datetime.fromisoformat(at).timestamp() + max(gap, delay))
     return due
 
@@ -170,7 +170,13 @@ def timed_check(path):
     return response
 
 
+PREVIOUS_REVIEWS = ()
+
+
 def next_correlation_check(jobs, now):
+    if jobs and jobs[0].get('thesis'):
+        from brain_v5_advisor import due_choice
+        return due_choice(jobs, now, PREVIOUS_REVIEWS)
     return checks.choose(jobs, now, PROD_LANES)
 
 
@@ -231,6 +237,12 @@ def evaluate_admission(job, get, *, allow_platform_check=True, jobs=()):
             history[-1] = {**saved, **last}
     detail = measured_result(job)
     job.update(alpha=detail['id'], detail=detail, reserveByAlpha=True)
+    if job.get('thesis'):
+        from brain_v5_advisor import evaluate
+        from types import SimpleNamespace
+        port = SimpleNamespace(save=save, HERE=HERE, research=research, dispatch=dispatch,
+                               check_attempt=check_attempt)
+        return evaluate(job, get, port, allow_platform_check)
     group = checks.check_group(job, jobs) if allow_platform_check else None
     job['admission'] = reserve.admit({**job, 'state': 'complete'}, get, HERE,
                                     current_idea=True, allow_platform_check=allow_platform_check)
@@ -348,6 +360,11 @@ def register(jobs, history, batches, active_idea=None, *, account_details=None, 
                 if not local_formula_error(recorded) or all(
                         recorded.get(key) == value for key, value in proposal.items()):
                     continue
+            if proposal['id'].startswith('V5-'):
+                from brain_v5_selection import validate
+                validate(proposal)
+                if not proposal['thesis'].get('plannedAt'):
+                    raise ValueError('Stage the research plan before dispatch')
             opening_metadata = validate_proposal(opening, proposal, jobs) if opening else {}
             parent = proposal.get('parent')
             parent_versions = known
@@ -569,7 +586,16 @@ def run(batch=None):
                 for name in input_names(r['regular']['code'])}
     history = {research.actual_key(row): row['id'] for row in account_details.values()}
     waiting_parents = load('checkpoint.json', {}).get('waitingParents', [])
-    next_check = resume_check_time(jobs)
+    global PREVIOUS_REVIEWS
+    backlog = None
+    previous = load('slot-allocation.json', {}).get('reviewFolder')
+    if previous and OPENING_STATE is None:
+        from brain_v5_backlog import Backlog
+        from types import SimpleNamespace
+        port = SimpleNamespace(research=research, check_attempt=check_attempt)
+        backlog = Backlog(OUT / previous, port)
+        PREVIOUS_REVIEWS = list(backlog.data.values())
+    next_check = max(resume_check_time(jobs), backlog.earliest() if backlog else 0)
     next_activity_check = 0
     login_check_at = None
 
@@ -652,6 +678,21 @@ def run(batch=None):
                   and bool(dispatch_queue(jobs, scoped, active_idea, time.time())))
         filled = False
         checking = not draining and not dispatch.stopped() and not prod.daily_busy()
+        if checking and login_check_at is None and time.time() >= next_check and any(
+                (row.get('admission') or {}).get('status') == 'advisor_deferred' for row in jobs):
+            from brain_v5_advisor import resume_after_recovery
+            reopened = resume_after_recovery(jobs, PREVIOUS_REVIEWS)
+            if reopened:
+                print('Review after service recovery', reopened, flush=True)
+                dispatch.save(jobs)
+        if backlog and checking and login_check_at is None and time.time() >= next_check:
+            now = time.time()
+            review = backlog.choose(jobs, now)
+            current = next_correlation_check(jobs, now)
+            if review and current and review.get('haveDiversity'):
+                review = None
+            if review and backlog.step(review, get) in (401, 403):
+                raise RuntimeError('Review requires account verification')
         for job in admission_turns(jobs, lambda now: checking and now >= next_check, refill=refill):
             if login_check_at is not None or time.time() >= pause_at:
                 break

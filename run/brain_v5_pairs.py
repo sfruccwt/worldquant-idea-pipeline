@@ -1,9 +1,7 @@
-"""Assemble matched tests from reviewed, private Fast Expression components."""
-import argparse
+"""Reconstruct earlier matched tests for retrospective attribution."""
 import re
-from pathlib import Path
 
-from brain_v5_research import condition, outcome, read, stage
+from brain_v5_research import condition, outcome
 
 
 def leg(signal, name):
@@ -113,13 +111,3 @@ def evaluate(rows, treatment='conditional'):
         summary['medianDelta'] = {k:median(r[treatment][k]-r['base'][k] for r in included)
                                   for k in ('sharpe','fitness')}
     return dict(completed=len(included), waiting=waiting, summary=summary, pairs=included)
-
-
-if __name__ == '__main__':
-    parser = argparse.ArgumentParser()
-    parser.add_argument('folder', type=Path)
-    parser.add_argument('tag')
-    parser.add_argument('plan', type=Path)
-    parser.add_argument('catalog', type=Path)
-    args = parser.parse_args()
-    stage(args.folder.resolve(), args.tag, matched(read(args.plan), read(args.catalog)))

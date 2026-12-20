@@ -205,7 +205,7 @@ def improves(job, other):
     return a['is']['sharpe'] > b['is']['sharpe'] and a['is']['fitness'] >= b['is']['fitness']
 
 
-def admit(job, get, workdir, *, current_idea=False, mechanism_replacements=None, allow_platform_check=True):
+def admit(job, get, workdir, *, current_idea=False, mechanism_replacements=None, allow_platform_check=True, advisor_proof=None):
     """Publish a newly measured candidate, or record why it cannot enter."""
     rules = policy()
     alpha = job['alpha']
@@ -234,6 +234,13 @@ def admit(job, get, workdir, *, current_idea=False, mechanism_replacements=None,
     if split and simulation != 'passed':
         return record('research_review', reason='模拟指标待核，保留警告原文',
                       simulationChecks=rows)
+
+    if advisor_proof is not None:
+        from brain_v5_advisor import record as confirmed_record, validate_new, verified
+        if not split or not validate_new(job) or not verified(alpha, advisor_proof):
+            raise ValueError('Missing advisor approval for this candidate')
+    elif job.get('thesis') and (allow_platform_check or not split):
+        raise ValueError('V5 economic candidates require advisor review')
 
     def platform_check():
         receipt = get(f'/alphas/{alpha}/check')
@@ -340,7 +347,13 @@ def admit(job, get, workdir, *, current_idea=False, mechanism_replacements=None,
             return record('rejected', reason=issues[0], issues=issues, pairs=pairs, **platform_evidence)
 
         evidence = {'fullCheck': check}
-        if split:
+        if advisor_proof is not None:
+            local = confirmed_record(alpha, advisor_proof, pairs)
+            check = advisor_proof['fullCheck']
+            evidence = dict(fullCheck=check, researchEvidence=local, advisorEvidence=advisor_proof)
+            profile = v4.profile(detail['is'], check['body']['is']['checks'], v4.coverage(submitted))
+            profile.update(prod=local['prodMax'], self=local['selfMax'])
+        elif split:
             if not allow_platform_check:
                 return dict(status='pending', alpha=alpha, reason='等待生产相关性', coexistenceChecked=True)
             if receipt is None:

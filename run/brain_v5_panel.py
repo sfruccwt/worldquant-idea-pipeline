@@ -74,9 +74,10 @@ def audit(folder, ledger):
     for item in ledger['products']:
         alpha = item['alpha']
         report = read(folder / f'admission-{alpha}.json')
+        proof = read(folder / f'advisor-{alpha}.json', {})
         x = evidence.series(alpha)
         pnl[alpha] = x
-        for pair in report['pairs']:
+        for pair in proof.get('pairs', report['pairs']):
             try:
                 y = evidence.series(pair['against'])
                 compare(x, y, pair)

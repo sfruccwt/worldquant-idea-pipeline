@@ -35,6 +35,9 @@ def verify_submission(job, detail, day, jobs, approved):
 def candidates(brain, current=()):
     queue = []
     for source in brain.read(BANK / '分类' / CURRENT_IDEA_FILE):
+        # Split research evidence has no independent DATA_DIVERSITY verdict.
+        if (source.get('researchEvidence') or {}).get('submissionVerified') is False:
+            continue
         original = source['alpha']
         path = RESULTS / f'new-{original}.json'
         if path.exists():
