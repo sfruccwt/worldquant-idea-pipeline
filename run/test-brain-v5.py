@@ -133,6 +133,53 @@ class Reconnect(unittest.TestCase):
             start.assert_called_once()
 
 
+class ProductionCadence(unittest.TestCase):
+    @staticmethod
+    def row(start, end=None, status=200):
+        from datetime import datetime, timezone
+        at = datetime.fromtimestamp(end or start, timezone.utc).isoformat()
+        val = {'PROD_CORRELATION': .5} if end else {}
+        return dict(prodStarted=start, prodEnded=end, checkHistory=[
+            dict(at=at, status=status, response={'body': ''}, values=val, kind='prod')])
+
+    def test_first_empty_learns_from_recent_responses(self):
+        from brain_v5_checks import followup
+        item = self.row(4000)
+        earlier = [self.row(1600,2100), self.row(2700,2900), self.row(3200,3500)]
+        self.assertEqual(followup([], item), 72)
+        self.assertEqual(followup(earlier, item), 200)
+        self.assertEqual(followup([self.row(2500,3900), self.row(2600,3800)], item), 420)
+        self.assertEqual(followup(earlier, self.row(4000, status=429)), 0)
+        item.update(prodStarted=3800)
+        self.assertEqual(followup(earlier, item), 120)
+
+    def test_three_rolling_starts_even_with_spare_lanes(self):
+        from brain_check_queue import choose, health
+        jobs = []
+        for i in (0, 33, 66):
+            a = self.row(1000+i)
+            a.update(alpha=str(i), id=str(i), checkDue=2000,
+                     admission=dict(status='pending', coexistenceChecked=True))
+            jobs.append(a)
+        jobs.append(dict(alpha='x', id='x', admission=dict(status='pending', coexistenceChecked=True)))
+        self.assertEqual(health(jobs, 1100)['recentStarts'], 3)
+        self.assertIsNone(choose(jobs, 1100, 6))
+        with patch('brain_check_queue.similarity', return_value=.1):
+            self.assertEqual(choose(jobs, 1300, 6)['id'], 'x')
+
+    def test_expanded_tracking_is_v5_only(self):
+        import json
+        from brain_v5_session import worker
+        with TemporaryDirectory() as temp:
+            folder = Path(temp)
+            path = folder/'slot-allocation.json'
+            path.write_text(json.dumps(dict(pipeline='V4', prodLanes=6)), encoding='utf8')
+            with self.assertRaises(ValueError):
+                worker(folder)
+            path.write_text(json.dumps(dict(pipeline='V5', prodLanes=6)), encoding='utf8')
+            self.assertEqual(worker(folder).PROD_LANES, 6)
+
+
 class RecoveryPass(unittest.TestCase):
     def observations(self):
         import brain_prod_check as prod

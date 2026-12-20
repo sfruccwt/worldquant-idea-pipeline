@@ -46,8 +46,9 @@ def configure_workdir(workdir, opening_state):
     OPENING_STATE = Path(opening_state).resolve()
     allocation = load('slot-allocation.json', {})
     PROD_LANES = allocation.get('prodLanes', 1)
-    if PROD_LANES not in (1, 2):
-        raise ValueError('Use one or two production correlation lanes')
+    allowed = (1, 2, 6) if allocation.get('pipeline') == 'V5' else (1, 2)
+    if PROD_LANES not in allowed:
+        raise ValueError(f'Production correlation tracking options: {allowed}')
     reserve.BANK = reserve.PRIMARY_BANK
     if allocation.get('validationOnly'):
         if OPENING_STATE.parent != HERE:
@@ -252,6 +253,9 @@ def evaluate_admission(job, get, *, allow_platform_check=True, jobs=()):
     if outcome.get('prodCheck') and outcome['status'] == 'pending':
         job['checkAttempts'] = job.get('checkAttempts', 0) + 1
         delay = prod_delay
+        if PROD_LANES == 6:
+            from brain_v5_checks import followup
+            delay = max(delay, followup(jobs, job))
     elif outcome['status'] == 'pending' and ('fullCheck' in outcome or not outcome.get('coexistenceChecked')):
         job['checkAttempts'] = job.get('checkAttempts', 0) + 1
         if job['checkAttempts'] >= 4:
