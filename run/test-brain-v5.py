@@ -74,6 +74,9 @@ class Research(unittest.TestCase):
         with patch.object(research, 'inspect_request', return_value={'errors': []}):
             with self.assertRaisesRegex(ValueError, 'Repeated'):
                 research.precheck([a, b], [], {})
+            with self.assertRaisesRegex(ValueError, 'Repeated'):
+                research.precheck([a], [dict(b, state='queued')], {})
+            research.precheck([a], [dict(b, settings={'decay': 7})], {})
             with self.assertRaisesRegex(ValueError, 'Existing'):
                 research.precheck([a], [a], {})
             with self.assertRaisesRegex(ValueError, 'Review'):
@@ -346,6 +349,30 @@ class Panel(unittest.TestCase):
             compare(x, x, dict(p, comparable=False))
 
 
+    def test_short_window(self):
+        import numpy as np
+        import pandas as pd
+        from brain_v5_panel import recent_comparison
+        x = pd.Series(np.arange(1500.), index=pd.bdate_range(end='2023-12-29', periods=1500))
+        y = x.copy()
+        y.loc[:'2019'] *= -1
+        w = {'days':len(x.loc['2020':]), 'r':1.}
+        self.assertAlmostEqual(recent_comparison(x,y,{'recentFourYears':w}), 1.)
+        with self.assertRaises(ValueError):
+            recent_comparison(x,y,{'recentFourYears':dict(w,r=.8)})
+
+    def test_orders_are_directional(self):
+        from brain_v5_panel import order_constraints
+        pairs = [('new',dict(against=key,recentFourYears=dict(
+            ifCandidateSecond=a,ifReferenceSecond=b,r=r))) for key,a,b,r in
+            [('a',True,False,.76),('b',False,True,.86),('c',False,False,.8),('d',True,True,.65)]]
+        x = order_constraints(pairs)
+        self.assertEqual(x['comparisons'], 4)
+        self.assertEqual(x['conflicts'], [dict(pair=['c','new'],r=.8)])
+        self.assertEqual(x['precedence'], [dict(first='a',second='new',r=.76),
+                                           dict(first='new',second='b',r=.86)])
+
+
 class Ledger(unittest.TestCase):
     def test_hourly_count(self):
         from datetime import datetime, timezone, timedelta
@@ -357,6 +384,17 @@ class Ledger(unittest.TestCase):
         a, b = windows(start, end, records)
         self.assertEqual((a['ids'], b['ids']), (['0', '57'], ['60', '63']))
         self.assertEqual((a['seconds'], b['seconds']), (3600, 240))
+
+    def test_asof_simulation_counts(self):
+        from brain_v5_ledger import simulation_counts, time_of
+        a, b = '2026-01-01T00:00:00Z', '2026-01-01T01:00:00Z'
+        rows = [dict(dispatch=dict(status=201, at=t),state='complete',completedAt=end)
+                for t,end in [(a,a),(a,b),(b,b)]]
+        rows.append(dict(state='unconfirmed'))
+        accepted, done = simulation_counts(rows, time_of(b))
+        self.assertEqual((len(accepted),done), (2,1))
+        with self.assertRaises(ValueError):
+            simulation_counts(rows, time_of(a))
 
     def test_carryover(self):
         from datetime import datetime, timezone, timedelta

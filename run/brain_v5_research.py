@@ -109,7 +109,7 @@ def choose_parents(rows, *, limit):
 def precheck(ideas, completed, base):
     """Validate an entire wave before publication. Campaign checks the account history again."""
     used = {r['id'] for r in completed}
-    requests = set()
+    requests = {(r['formula'], tuple(sorted((base | r['settings']).items()))) for r in completed}
     counts = Counter(r['family'] for r in completed)
     parents = {r['id']: r for r in completed if r['state'] == 'complete'}
     for r in ideas:

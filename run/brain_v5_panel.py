@@ -38,10 +38,39 @@ def compare(x, y, p):
     return float(correlation)
 
 
+def recent_comparison(x, y, pair):
+    """Recompute the shorter submitted window before using a stored order constraint."""
+    info = pair['recentFourYears']
+    days = x.index.intersection(y.index)
+    start = x.index[-1].replace(month=12, day=31) - pd.DateOffset(years=4) + pd.Timedelta(days=1)
+    days = days[days >= start]
+    if len(days) != info['days'] or len(days) < 500:
+        raise ValueError('Short window history')
+    r = x.loc[days].corr(y.loc[days])
+    if not np.isclose(r, info['r'], atol=1e-9, rtol=0):
+        raise ValueError('Short window correlation differs')
+    return float(r)
+
+
+def order_constraints(records):
+    """Identify earlier reserves that would affect another new submission."""
+    conflicts, priorities = [], []
+    for alpha, pair in records:
+        old = pair['against']
+        p = pair['recentFourYears']
+        left, right = p['ifCandidateSecond'], p['ifReferenceSecond']
+        if not left and not right:
+            conflicts.append(dict(pair=[old, alpha], r=p['r']))
+        elif left != right:
+            first, second = (old, alpha) if left else (alpha, old)
+            priorities.append(dict(first=first, second=second, r=p['r']))
+    return dict(comparisons=len(records), conflicts=conflicts, precedence=priorities)
+
+
 def audit(folder, ledger):
     evidence = policy().tools.evidence
     verified, total = [], 0
-    pnl = {}
+    pnl, recent = {}, []
     for item in ledger['products']:
         alpha = item['alpha']
         report = read(folder / f'admission-{alpha}.json')
@@ -49,14 +78,18 @@ def audit(folder, ledger):
         pnl[alpha] = x
         for pair in report['pairs']:
             try:
-                compare(x, evidence.series(pair['against']), pair)
+                y = evidence.series(pair['against'])
+                compare(x, y, pair)
+                if pair['group'] == 'reserve' and pair['against'] in pnl:
+                    recent_comparison(x, y, pair)
+                    recent.append((alpha, pair))
             except ValueError as e:
                 raise ValueError(f"{alpha} / {pair['against']} {e}") from e
             total += 1
         verified.append(dict(id=item['id'], alpha=alpha, earlier=sharpe(x.loc['2014':'2018']),
                              later=sharpe(x.loc['2019':'2023']), dailyStart=str(x.index.min().date()),
                              dailyEnd=str(x.index.max().date()), days=len(x)))
-    result = dict(verifiedPairs=total, sample=verified)
+    result = dict(verifiedPairs=total, sample=verified, recent=order_constraints(recent))
     if len(pnl) > 1:
         p = pd.DataFrame(pnl)
         a = p.corr(min_periods=500)

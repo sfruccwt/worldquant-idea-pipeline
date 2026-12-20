@@ -82,6 +82,15 @@ def verify(row, job, report, request_key, actual_key):
                 exceptions=sum(p['r'] >= .7 for p in pairs), report=row['reserveAdmission']['report'])
 
 
+def simulation_counts(jobs, cutoff):
+    accepted = [j for j in jobs if (j.get('dispatch') or {}).get('status') == 201
+                and time_of(j['dispatch']['at']) < cutoff]
+    if not accepted:
+        raise ValueError('No accepted simulation before cutoff')
+    measured = sum(j['state'] == 'complete' and time_of(j['completedAt']) < cutoff for j in accepted)
+    return accepted, measured
+
+
 def reconcile(folder, cutoff=None, *, jobs=None):
     now = cutoff or datetime.now(timezone.utc)
     baseline = read(folder/'baseline.json')
@@ -97,7 +106,7 @@ def reconcile(folder, cutoff=None, *, jobs=None):
     if set(latest) != {k for k, v in bank.items() if category(v) == CURRENT_IDEA_FILE}:
         raise ValueError('Reserve and category are out of sync')
     research = reserve.policy().tools.evidence.research
-    accepted = [j for j in jobs if (j.get('dispatch') or {}).get('status') == 201]
+    accepted, measured = simulation_counts(jobs, now)
     start = min(time_of(j['dispatch']['at']) for j in accepted)
     products, historical, removed, issues = [], [], [], []
     seen, keys = set(), set()
@@ -128,8 +137,10 @@ def reconcile(folder, cutoff=None, *, jobs=None):
     prior = {k for k in latest if k in history}
     constant = active == set(baseline['submitted']) and not removed and not historical
     for p in products:
-        names = {r['against'] for r in read(folder/f"admission-{p['alpha']}.json")['pairs']
-                 if r['group'] == 'reserve'}
+        pairs = read(folder/f"admission-{p['alpha']}.json")['pairs']
+        names = {r['against'] for r in pairs if r['group'] == 'reserve'}
+        if constant and {r['against'] for r in pairs if r['group'] == 'submitted'} != active:
+            raise ValueError(f"Submitted reference coverage: {p['alpha']}")
         if constant and names != prior:
             issues.append(dict(alpha=p['alpha'], missing=sorted(prior-names), extra=sorted(names-prior)))
         prior.add(p['alpha'])
@@ -139,7 +150,7 @@ def reconcile(folder, cutoff=None, *, jobs=None):
     if elapsed <= 0:
         raise ValueError('Empty timing interval')
     return dict(start=start.isoformat(), asOf=now.isoformat(), seconds=elapsed,
-                accepted=len(accepted), measured=sum(j['state']=='complete' for j in accepted),
+                accepted=len(accepted), measured=measured,
                 distinctSimulations=len({j['simulation'] for j in accepted}),
                 outcomes=dict(Counter(outcome(j) for j in jobs)), additions=len(products),
                 withoutException=sum(p['exceptions'] == 0 for p in products),
