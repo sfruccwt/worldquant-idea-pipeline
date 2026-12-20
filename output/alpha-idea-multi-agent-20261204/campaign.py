@@ -622,6 +622,7 @@ def run(batch=None):
         backlog = Backlog(OUT / previous, port)
         PREVIOUS_REVIEWS = [*prior, *backlog.data.values()]
     next_check = max(resume_check_time([*prior, *jobs]), backlog.earliest() if backlog else 0)
+    inherit_daily_gap = policy.get('pipeline') == 'V5'
     next_activity_check = 0
     login_check_at = None
 
@@ -712,7 +713,14 @@ def run(batch=None):
                   and sum(job['state'] in ACTIVE for job in jobs) < slots
                   and bool(dispatch_queue(jobs, scoped, active_idea, time.time())))
         filled = False
-        checking = not draining and not dispatch.stopped() and not prod.daily_busy()
+        checking = not draining and not dispatch.stopped()
+        if checking and prod.daily_busy():
+            checking = False
+            inherit_daily_gap = policy.get('pipeline') == 'V5'
+        elif checking and inherit_daily_gap:
+            from brain_v5_checks import daily_resume_after
+            next_check = max(next_check, daily_resume_after(OUT, dispatch.retry))
+            inherit_daily_gap = False
         if view['pipeline'] == 'V5' and any(
                 row.get('thesis') and not row.get('economicReview')
                 and (row.get('admission') or {}).get('status') in ('pending','advisor_deferred')

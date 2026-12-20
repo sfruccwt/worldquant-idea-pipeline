@@ -22,6 +22,32 @@ CONTEXT = dict(name='participation', formula='rank(volume)', prediction='Higher 
 
 
 class Research(unittest.TestCase):
+    def test_daily_handoff_keeps_the_latest_account_deadline(self):
+        import json
+        from brain_v5_checks import daily_resume_after
+        from brain_check_queue import seconds
+        from brain_v5_session import worker
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            retry = worker(root).dispatch.retry
+            self.assertEqual(daily_resume_after(root,retry),0)
+            day = root/'brain-daily-submission'/'2026-03-01'
+            day.mkdir(parents=True)
+            def write(folder, at, status=200, delay=None):
+                r = dict(at=at,status=status,headers={'retry-after':delay})
+                (folder/'results-state.json').write_text(json.dumps([{},dict(fullCheck=r)]),encoding='utf8')
+            at = '2026-03-01T23:59:50Z'
+            write(day,at)
+            self.assertEqual(daily_resume_after(root,retry),seconds(at)+30)
+            write(day,at,429)
+            self.assertEqual(daily_resume_after(root,retry),seconds(at)+60)
+            tomorrow = day.parent/'2026-03-02'
+            tomorrow.mkdir()
+            write(tomorrow,'2026-03-02T00:00:05Z')
+            self.assertEqual(daily_resume_after(root,retry),seconds(at)+60)
+            write(day,at,429,'125.5')
+            self.assertEqual(daily_resume_after(root,retry),seconds(at)+125.5)
+
     def test_controls(self):
         p = parent('P')
         a, b = [research.condition(p, CONTEXT, version=k, mode=k) for k in ('event', 'complement')]
