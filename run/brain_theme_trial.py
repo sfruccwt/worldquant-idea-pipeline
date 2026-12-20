@@ -80,16 +80,31 @@ class Trials:
         self.path = self.folder / "theme-trials.json"
         self.runs = read(self.path) if self.path.exists() else []
 
+    def guard(self, action):
+        from brain_theme_runtime import HOME, OUTPUT, state, require_executor
+        if self.folder.resolve()==HOME:
+            s=state()
+            if not s or s['phase']!='observe':
+                raise PermissionError("No released trial")
+            return require_executor(OUTPUT/s['release']['folder'],action)
+        return None
+
     def save(self):
         write(self.path, self.runs)
 
     def start(self, slots, other_slots, producer):
+        origin = self.guard("run")
         if not (1 <= slots <= 8 and 0 <= other_slots <= 8 - slots):
             raise ValueError("Outside the agreed research allocation")
         if self.runs and not self.runs[-1].get("end"):
             raise ValueError("Resume or close the current run")
-        self.runs.append(dict(version=version(), producer=producer, slots=slots,
-                              start=now(), proposals={}, results={}, events=[], admitted=[]))
+        if origin:
+            from brain_theme_runtime import state
+            g = state()["release"]
+            if producer != g["executor"] or slots != g["slots"]:
+                raise PermissionError("Release does not match")
+        self.runs.append(dict(version=version(), producer=producer, slots=slots, origin=origin,
+                              start=g["start"] if origin else now(), proposals={}, results={}, events=[], admitted=[]))
         self.save()
 
     def current(self):
@@ -103,6 +118,7 @@ class Trials:
 
     def batch(self, proposals, target, choices, get):
         """Use one catalog snapshot for the whole economic comparison."""
+        self.guard("register")
         r = self.current()
         if len({p["id"] for p in proposals}) != len(proposals):
             raise ValueError("Repeated proposal")
@@ -126,6 +142,7 @@ class Trials:
 
     def record(self, job, *, get, references, curve, pc=None, review=None):
         """Read fresh evidence under the producer's shared reference lock."""
+        self.guard("admit")
         r = self.current()
         pid = job["id"]
         original = r["proposals"][pid]
@@ -171,6 +188,9 @@ class Trials:
         return saved["results"][pid]
 
     def close(self):
+        from brain_theme_runtime import HOME, state, actor
+        if self.folder.resolve() == HOME and self.runs[-1]["producer"] != actor():
+            raise PermissionError("Only the original executor can close")
         r = self.runs[-1]
         if r.get("end"):
             return
@@ -228,7 +248,7 @@ def report(trials, themes, when):
         best = max(group, key=lambda g: g["rate"])
         rest = elapsed - best["seconds"]
         without_best = 3600*(count-best["new"])/rest if rest > 0 else None
-        ready = len(group) >= 3 and elapsed >= 5400 and all(g["complete"] for g in group)
+        ready = len(group) > 1 and all(g["complete"] for g in group)
         zeros = sum(g["seconds"] for g in group if not g["new"])
         summaries.append(dict(version=commit, slots=slots, trials=group, total=count,
                               hours=elapsed/3600, hourly=rate, range=[min(rates), max(rates)],

@@ -47,3 +47,8 @@
 !/run/test-brain-theme.py
 !/docs/Theme研究管线.md
 !/README.md
+!/run/brain_theme_transport.py
+!/run/test-brain-theme-transport.py
+!/run/brain_theme_runtime.py
+!/run/test-brain-theme-runtime.py
+!/run/brain_theme_worker.py

@@ -1,0 +1,475 @@
+"""Experiment inbox and single-owner simulation service for Theme research."""
+import argparse
+from collections import Counter
+from datetime import datetime
+import importlib.util
+import json
+import msvcrt
+from pathlib import Path
+import time
+from urllib.parse import urlsplit
+
+import brain_theme as theme
+import brain_theme_runtime as rt
+from brain_theme_research import prod, simulation, pnl
+from brain_theme_transport import Transport
+from brain_theme_trial import Trials, curves, references
+
+spec = importlib.util.spec_from_file_location("polling", rt.CODE / "run/brain-factor-library.py")
+lib = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(lib)
+read, write, now = rt.read, lib.write, rt.now
+BANK = rt.OUTPUT / "alpha-submit-ready-40-20261121"
+LIVE = {"sending", "uncertain", "running", "detail"}
+PC_LOOKS = (30, 60, 165, 465)
+
+
+def seconds(stamp):
+    return datetime.fromisoformat(stamp).timestamp()
+
+
+def retry(receipt):
+    return float((receipt.get("headers") or {}).get("retry-after") or 0)
+
+
+def queue(folder, kind, body, target=None):
+    marker = rt.permission(folder, kind, research=True)
+    if not body or not isinstance(body, list):
+        raise ValueError("Use a nonempty JSON array")
+    if kind == "batch":
+        for p in body:
+            theme.validate_fields(p)
+            if p["role"] not in ("control", "candidate") or not target:
+                raise ValueError("Specify role and target")
+    elif kind == "lookup":
+        if not all(urlsplit(p).path.startswith(("/data-fields", "/data-sets", "/operators"))
+                   for p in body):
+            raise PermissionError("Use the field or operator catalog")
+    elif kind != "review":
+        raise ValueError(kind)
+    target_file = folder / f"input-{time.time_ns()}.json"
+    write(target_file, dict(kind=kind, created=now(), origin=marker, researcher=rt.actor(),
+                            target=target, items=body))
+    return target_file.name
+
+
+def pc_due(attempts, at):
+    """Preserve V5's absolute empty-response schedule and optional second poll."""
+    if not attempts:
+        return 0, False
+    last = attempts[-1]
+    previous = seconds(last["at"])
+    minimum = previous + max(60 if last["status"] == 429 else 30, retry(last))
+    empty = []
+    for row in reversed(attempts):
+        if row["status"] != 200 or row.get("body") not in ("", None):
+            break
+        empty.append(seconds(row["at"]))
+    if not empty:
+        return minimum, False
+    start = empty[-1]
+    for offset in PC_LOOKS:
+        if start + offset <= previous or (offset == 60 and at >= start + 90):
+            continue
+        return max(minimum, start + offset), offset == 60
+    return max(minimum, previous + 300), False
+
+
+def daily_busy():
+    path = rt.OUTPUT / "brain-daily-submission/daily-submit.lock"
+    if not path.exists():
+        return False
+    with path.open("r+b") as lock:
+        try:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return True
+        msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+    return False
+
+
+def peer_due():
+    state=read(rt.OUTPUT/"v5-improvement-runtime/state.json",{})
+    grant=state.get("release") or {}
+    if not grant.get("folder"):
+        return 0
+    path=rt.OUTPUT/grant["folder"]/"results-state.json"
+    due=0
+    for j in read(path,[]):
+        for event in j.get("checkHistory",[]):
+            r=event.get("response") or {}
+            if r.get("at"):
+                due=max(due,seconds(r["at"])+max(60 if r.get("status")==429 else 30,retry(r)))
+    return due
+
+
+def get_submitted(get):
+    items = []
+    while True:
+        page = get(f"/users/self/alphas?status=ACTIVE&order=-dateSubmitted&limit=100&offset={len(items)}")
+        body = page["body"]
+        if page["status"] != 200 or not isinstance(body, dict) or "results" not in body:
+            raise RuntimeError("Need current submitted list")
+        items.extend(body["results"])
+        if not body.get("next"):
+            if len({a["id"] for a in items}) != len(items) or body["count"] != len(items):
+                raise RuntimeError("Submitted snapshot changed")
+            return dict(page, body=dict(body, results=items))
+        if not body["results"]:
+            raise RuntimeError("Empty intermediate page")
+
+
+def request_key(req):
+    return (req["regular"].strip(), json.dumps(req["settings"], sort_keys=True))
+
+
+class Worker:
+    def __init__(self, folder, api, marker):
+        self.folder, self.api, self.marker = folder, api, marker
+        self.grant = rt.state()["release"]
+        self.trials = Trials(rt.HOME)
+        self.jobs = read(folder/"results-state.json", [])
+        self.bank_curve = curves(BANK)
+        self.catalog_at = 0
+        self.field_cache = {}
+        self.pause = 0
+        self.pc_after = read(rt.HOME / "pc-next.json", {}).get("after", 0)
+        self.submitted = None
+
+    def save(self, phase="running"):
+        write(self.folder/"results-state.json", self.jobs)
+        active = [j["id"] for j in self.jobs if j["state"] in LIVE]
+        write(self.folder/"checkpoint.json",
+              dict(at=now(), phase=phase, account=self.account, origin=self.marker,
+                   accepted=sum((j.get("dispatch") or {}).get("status")==201 for j in self.jobs),
+                   completed=sum(bool(j.get("detail")) for j in self.jobs), inflight=active,
+                   queued=[j["id"] for j in self.jobs if j["state"]=="queued"],
+                   pending=[j["id"] for j in self.jobs if j["state"] in ("waiting_pc","review_pending")],
+                   outcomes=Counter(j["state"] for j in self.jobs),
+                   admitted=[j["alpha"] for j in self.jobs if j["state"]=="admitted"]))
+
+    def get(self, path, force=False):
+        if path == theme.CATALOG and not force and time.time()-self.catalog_at < 45:
+            return self.catalog
+        if path in self.field_cache:
+            return self.field_cache[path]
+        if time.time() < self.pause:
+            return dict(path=path, at=now(), status=429, body=None)
+        response = self.api(path)
+        if response["status"] == 429:
+            self.pause=time.time()+max(60,retry(response))
+        if path==theme.CATALOG and response["status"]==200 and isinstance(response["body"], list):
+            self.catalog, self.catalog_at = response, time.time()
+            write(self.folder/"catalog.json",response)
+        if path.startswith("/data-fields/") and response["status"] in (200,404):
+            self.field_cache[path] = response
+        return response
+
+    def roster(self):
+        self.submitted=get_submitted(self.get)
+        write(self.folder/"submitted.json", self.submitted)
+        return self.submitted
+
+    def refs(self):
+        return references(BANK, self.submitted, self.account)
+
+    def series(self, alpha):
+        curve = self.bank_curve(alpha)
+        if curve:
+            return curve
+        path = rt.HOME/"daily-pnl"/f"{alpha}.json"
+        if path.is_file():
+            return pnl(read(path),alpha)
+        receipt = self.get(f"/alphas/{alpha}/recordsets/daily-pnl")
+        curve = pnl(receipt,alpha)
+        if curve:
+            path.parent.mkdir(exist_ok=True)
+            write(path,receipt)
+        return curve
+
+    def open(self):
+        members={a["author"] for a in self.roster()["body"]["results"]}
+        baseline={a["author"] for a in read(BANK/"submitted-current.json")["body"]["results"]}
+        if len(members)!=1 or members!=baseline:
+            raise RuntimeError("Unexpected account")
+        self.account=next(iter(members))
+        themes = theme.refresh(self.get)
+        opts=self.api("/simulations","OPTIONS")
+        fields=opts["body"]["actions"]["POST"]["settings"]["children"]
+        self.choices={k:fields[k]["choices"] for k in ("universe","delay","region","neutralization")}
+        write(self.folder/"options.json",dict(at=opts["at"],status=opts["status"],body=self.choices))
+        write(self.folder/"markets.json",theme.plan(themes,self.choices,now()))
+        if not self.trials.runs or self.trials.runs[-1].get("end"):
+            self.trials.start(self.grant["slots"],4,rt.actor())
+        current=self.trials.current()
+        if current["origin"]!=self.marker:
+            raise RuntimeError("Unclosed previous experiment")
+        known={j["id"] for j in self.jobs}
+        for key,p in current["proposals"].items():
+            if key not in known:
+                self.jobs.append(dict(p,state="queued"))
+        for j in self.jobs:
+            if j["state"]=="sending":
+                j["state"]="uncertain"
+        self.save()
+
+    def batch(self, data):
+        items=data["items"]
+        if any("registeredAt" in p for p in items):
+            raise ValueError("Proposals need fresh registration")
+        for p in items:
+            p.update(researcher=data["researcher"],origin=self.marker)
+            if set(p)-{"id","family","title","role","request","thesis","prediction",
+                       "researcher","origin","source","test","designReview","formulaReview","parent"}:
+                raise ValueError("Unknown proposal fields")
+        keys = [request_key(p["request"]) for p in items]
+        if len(set(keys))!=len(keys) or set(keys).intersection(request_key(j["request"]) for j in self.jobs):
+            raise ValueError("Repeated formula with the same settings")
+        accepted=self.trials.batch(items,data["target"],self.choices,self.get)
+        self.jobs.extend(dict(p,state="queued") for p in accepted)
+        return [p["id"] for p in accepted]
+
+    def reviews(self,data):
+        found=[]
+        for row in data["items"]:
+            j=next((j for j in self.jobs if j["id"]==row["id"]),None)
+            if not j or j["researcher"]!=data["researcher"] or j.get("alpha")!=row["alpha"]:
+                raise ValueError("Review only your own completed proposals")
+            if j["role"]!="candidate" or not j.get("detail") or j["state"]!="review_pending":
+                raise ValueError(f"{j['id']} not awaiting a review")
+            if (not row["finding"].strip() or type(row["retain"])!=bool
+                    or row["rejectIf"]!=j["thesis"]["rejectIf"] or data["created"]<j["completedAt"]):
+                raise ValueError("Review the registered prediction after measurement")
+            found.append((j,row))
+        for j,row in found:
+            j.update(review=dict(row,reviewedAt=data["created"]),state="assess")
+        return [j["id"] for j,row in found]
+
+    def inbox(self,draining):
+        for path in sorted(self.folder.glob("input-*.json")):
+            answer=self.folder/path.name.replace("input-","answer-")
+            if answer.exists():
+                continue
+            data=read(path)
+            try:
+                if (data["origin"]!=self.marker or data["researcher"] not in
+                        [self.grant["executor"],*self.grant["researchers"]]):
+                    raise PermissionError("Wrong release")
+                if data["kind"]=="review":
+                    result=self.reviews(data)
+                elif draining:
+                    raise ValueError("Dispatch closed for this release")
+                elif data["kind"]=="batch":
+                    result=self.batch(data)
+                elif data["kind"]=="lookup":
+                    result=[self.get(p) for p in data["items"]]
+                else:
+                    raise ValueError(data["kind"])
+                self.save()
+                write(answer,dict(ok=True,result=result,at=now()))
+            except (KeyError,ValueError,TypeError) as exc:
+                write(answer,dict(ok=False,error=str(exc),at=now()))
+            break
+
+    def dispatch(self,slots):
+        if any(j["state"] in ("sending","uncertain") for j in self.jobs):
+            return
+        queued=[j for j in self.jobs if j["state"]=="queued"]
+        running=[j["request"] for j in self.jobs if j["state"] in LIVE]
+        if not queued or len(running)>=slots:
+            return
+        measured=[j["request"] for j in self.jobs if j.get("detail")]
+        catalog=self.get(theme.CATALOG)
+        if catalog["status"]!=200 or not isinstance(catalog["body"],list):
+            self.pause=time.time()+max(60,retry(catalog))
+            return
+        selected,hold=theme.select(queued,running,measured,self.get,slots,catalog["body"],now())
+        for j in queued:
+            reason=hold.get(j["id"],"")
+            if reason.startswith(("unknown_field:","refresh_theme")):
+                j.update(state="unavailable",reason=reason)
+            if reason.startswith("field_pending:"):
+                self.pause=time.time()+60
+        for j in selected:
+            if time.time()<self.pause:
+                break
+            if j["origin"]!=rt.require_executor(self.folder,"dispatch"):
+                raise PermissionError("Unbound proposal")
+            j.update(state="sending",requestStartedAt=now())
+            self.save()
+            try:
+                response=self.api("/simulations","POST",j["request"])
+            except Exception:
+                j.update(state="uncertain")
+                self.save()
+                raise
+            j["dispatch"]=response
+            code=response["status"]
+            if code==201 and response["headers"].get("location"):
+                j.update(state="running",simulation=urlsplit(response["headers"]["location"]).path)
+            elif code==429:
+                self.pause=time.time()+max(60,retry(response))
+                j.update(state="queued")
+                j.setdefault("throttled",[]).append(response)
+            elif code in (400,422,403,401):
+                j.update(state="rejected")
+                if code in (401,403):
+                    self.pause=time.time()+60
+            else:
+                j.update(state="uncertain")
+            self.save()
+            if j["state"]!="running":
+                break
+
+    def poll(self):
+        for j in self.jobs:
+            if time.time()<self.pause:
+                break
+            if j["state"]=="running" and not lib.simulation_poll_wait(j):
+                receipt=self.get(j["simulation"])
+                j.setdefault("pollReceipts",[]).append(receipt)
+                j["progress"]=receipt
+                body=receipt.get("body")
+                if receipt["status"]==200 and isinstance(body,dict):
+                    if body.get("alpha"):
+                        j.update(alpha=body["alpha"],state="detail")
+                    elif body.get("status") in ("ERROR","FAILED","FAIL"):
+                        j.update(state="failed")
+                    elif body.get("status") in ("COMPLETE","WARNING"):
+                        j.update(state="uncertain")
+                self.save()
+            if j["state"]=="detail" and time.time()>=j.get("detailDue",0):
+                response=self.get("/alphas/"+j["alpha"])
+                detail=response.get("body")
+                if response["status"]==200 and isinstance(detail,dict) and detail.get("is"):
+                    if detail["id"]!=j["alpha"] or detail["author"]!=self.account:
+                        raise RuntimeError("Account or ID changed")
+                    j.update(detail=detail,completedAt=now(),state="assess")
+                    j["match"]=theme.evidence(detail,self.catalog["body"],j["completedAt"])
+                    j["quality"],j["failures"]=simulation(detail)
+                else:
+                    j["detailDue"]=time.time()+max(15,retry(response))
+                self.save()
+
+    def assess(self,j,pc=None):
+        if pc and prod(j["alpha"],pc)[0]=="passed":
+            self.roster()
+            self.get(theme.CATALOG,force=True)
+        result=self.trials.record(j,get=self.get,references=self.refs,curve=self.series,
+                                  pc=pc,review=j.get("review"))
+        status=result["status"]
+        j["result"]=result
+        if status in ("pc_pending","pc_empty","pc_limited","pc_unavailable"):
+            j.update(state="waiting_pc")
+        elif status=="missing_curve":
+            j.update(state="assess",assessDue=time.time()+60)
+        else:
+            j.update(state=status)
+        self.save()
+
+    def pc(self):
+        at=time.time()
+        if at<self.pc_after or daily_busy():
+            return
+        choices=[]
+        for j in self.jobs:
+            if j["state"]!="waiting_pc":
+                continue
+            polls=j.get("prodHistory",[])
+            if polls and at-seconds(polls[0]["at"])>=1500:
+                j["state"]="pc_timeout"
+                self.save()
+                continue
+            due,spare=pc_due(polls,at)
+            if due<=at:
+                choices.append((spare,due,j))
+        if not choices:
+            return
+        self.pc_after=max(self.pc_after,peer_due())
+        if at<self.pc_after:
+            return
+        j=min(choices,key=lambda x:x[:2])[2]
+        rt.require_executor(self.folder,"admit")
+        receipt=self.get(f"/alphas/{j['alpha']}/correlations/prod")
+        j.setdefault("prodHistory",[]).append(receipt)
+        self.pc_after=time.time()+max(60 if receipt["status"]==429 else 30,retry(receipt))
+        write(rt.HOME/"pc-next.json",dict(after=self.pc_after))
+        j["state"]="assess"
+        self.save()
+        if time.time()>=self.pause:
+            self.assess(j,receipt)
+
+    def run(self):
+        self.open()
+        while True:
+            config=read(self.folder/"slot-allocation.json",{})
+            valid=(rt.role(rt.state())=="executor" and rt.in_scope(config,self.grant)
+                   and not (self.folder/"STOP").exists())
+            drain,end=rt.window(config,self.grant)
+            draining=not valid or not config.get("slots") or time.time()>=drain
+            finished=not valid or time.time()>=end
+            if time.time()>=self.pause:
+                self.poll()
+                if not finished:
+                    try:
+                        self.inbox(draining)
+                        if not draining:
+                            self.dispatch(config["slots"])
+                        for j in self.jobs:
+                            if (j["state"]=="assess" and time.time()>=j.get("assessDue",0)
+                                    and time.time()>=self.pause):
+                                self.assess(j,(j.get("prodHistory") or [None])[-1])
+                        if time.time()>=self.pause:
+                            self.pc()
+                    except PermissionError:
+                        if time.time()<drain and rt.role(rt.state())=="executor":
+                            raise
+            if draining:
+                if any(j["state"] in ("uncertain","sending") for j in self.jobs):
+                    self.save("reconcile")
+                    raise RuntimeError("Reconcile uncertain simulations before closing")
+                if not any(j["state"] in LIVE for j in self.jobs):
+                    if finished or not any(j["state"] in ("waiting_pc","review_pending","assess")
+                                           for j in self.jobs):
+                        break
+            time.sleep(.6)
+        for j in self.jobs:
+            if j["state"]=="queued":
+                j["state"]="not_dispatched"
+        self.save("completed")
+
+
+def execute(folder):
+    marker=rt.require_executor(folder,"run")
+    with (folder/"worker.lock").open("a+b") as lock:
+        msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
+        if read(folder/"checkpoint.json",{}).get("phase")=="completed":
+            raise ValueError("Already closed")
+        with Transport(folder) as api:
+            worker=Worker(folder,api,marker)
+            worker.run()
+        worker.trials.close()
+
+
+def main():
+    cli=argparse.ArgumentParser()
+    cmds=cli.add_subparsers(dest="command",required=True)
+    cmds.add_parser("run")
+    for action in ("batch","lookup","review"):
+        sub=cmds.add_parser(action)
+        sub.add_argument("input",type=Path)
+        if action=="batch":
+            sub.add_argument("target")
+    args=cli.parse_args()
+    grant=(rt.state() or {}).get("release")
+    if not grant:
+        cli.error("No released experiment")
+    folder=rt.OUTPUT/grant["folder"]
+    if args.command=="run":
+        execute(folder)
+    else:
+        print(queue(folder,args.command,read(args.input),getattr(args,"target",None)))
+
+
+if __name__=="__main__":
+    main()
