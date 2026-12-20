@@ -844,6 +844,44 @@ class HistoricalComparisons(unittest.TestCase):
             self.assertEqual(set(notes),{'X'})
             self.assertEqual(notes['X']['value'],.68)
 
+    def test_declared_control_only_after_matched_measurement_and_local_review(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from brain_v5_late import read_reference_curve
+        import brain_v5_catalog as cat
+        detail=dict(id='X',author='owner',type='REGULAR',settings=dict(decay=3),
+                    **{'is':dict(bookSize=200,returns=.06)})
+        job=dict(alpha='X',referenceId='Y',detail=detail,role='candidate',state='complete',
+                 thesis=dict(actor='a'),dispatch=dict(status=201),admission=dict(status='pending',coexistenceChecked=True))
+        ref=dict(detail,id='Y')
+        url='/alphas/Y/recordsets/daily-pnl'
+        reply=dict(path=url,status=200,body=dict(schema=dict(name='daily-pnl'),records=[['2020-01-02',6.1]]))
+        import json
+        research=SimpleNamespace(get=Mock(return_value=reply),
+                                 write=lambda f,v:f.write_text(json.dumps(v),encoding='utf8'))
+        tools=SimpleNamespace(evidence=SimpleNamespace(_curves={}))
+        tools.curve=lambda k:k=='X' or k in tools.evidence._curves
+        with TemporaryDirectory() as temp, patch.object(cat,'OUTPUT',Path(temp)), patch(
+                'brain_parallel_reserve.policy',return_value=SimpleNamespace(tools=tools)):
+            d=Path(temp)/'alpha-idea-v5-trial'
+            d.mkdir()
+            for delta in (dict(author='other'),dict(id='Z'),dict(settings=dict(decay=1)),
+                          {'is':dict(bookSize=100)}):
+                read_reference_curve(d,job,{'Y':dict(ref,**delta)},research)
+            for delta in (dict(role='control'),dict(admission=dict(status='rejected')),
+                          dict(referenceId='Z'),dict(checkHistory=[{}]),dict(state='planned')):
+                read_reference_curve(d,dict(job,**delta),{'Y':ref},research)
+            research.get.assert_not_called()
+            read_reference_curve(d,dict(job),{'Y':ref},research)
+            read_reference_curve(d,dict(job),{'Y':ref},research)
+            self.assertEqual(json.loads((d/'late/curve-Y.json').read_text()),reply)
+            research.get.assert_called_once_with(url,attempts=1)
+            self.assertFalse((d/'late/curve-X.json').exists())
+            job['referenceId']='Q'
+            read_reference_curve(d,job,{'Q':dict(ref,id='Q')},research)
+            self.assertEqual(job['referenceCurve'],'missing')
+            self.assertFalse((d/'late/curve-Q.json').exists())
+
     def test_control_pnl_path_must_match_its_filename(self):
         from tempfile import TemporaryDirectory
         from pathlib import Path
@@ -1383,6 +1421,30 @@ class Advisor(unittest.TestCase):
         q.refresh_portfolio(None,t+330)
         q.evaluate.assert_called_once()
 
+    def test_finished_budget_keeps_account_cooldown_and_releases_stale_endpoint(self):
+        import brain_v5_advisor as a
+        from brain_check_queue import seconds
+        prod=dict(self.single('prod'),body='')
+        at=seconds(prod['at'])
+        event=dict(at=prod['at'],status=200,response=prod)
+        job=dict(id='X',alpha='X',advisorStarted=at-1200,admission=dict(status='advisor_deferred'),
+                 checkHistory=[event])
+        def usage(age):
+            return a.active_routes([job],at+age)[0]['prod']
+        self.assertEqual(usage(299),1)
+        self.assertEqual(usage(300),0)
+        event['retryAfter']=650
+        self.assertEqual(usage(625),1)
+        self.assertEqual(usage(650),0)
+        event.pop('retryAfter')
+        job['advisorStarted']=at-1100
+        self.assertEqual(usage(399),1)
+        self.assertEqual(usage(400),0)
+        job['admission']['status']='pending'
+        self.assertEqual(usage(550),1)
+        self.assertEqual(usage(600),0)
+        self.assertEqual(a.active_routes([job],at+120)[1],{'X'})
+
     def test_distinct_pending_ids_follow_latest_response_per_service(self):
         import brain_v5_advisor as a
         from brain_check_queue import seconds
@@ -1477,6 +1539,23 @@ class Advisor(unittest.TestCase):
         self.assertFalse(a.correlation_pause([prior[0],prior[0],prior[0],prior[-1]],t+60))
         prior[-1]['checkHistory'].append(sample('D',1200,False))
         self.assertFalse(a.correlation_pause(prior,t+1201))
+
+    def test_collecting_an_earlier_partial_report_preserves_the_quiet_interval(self):
+        import brain_v5_advisor as a
+        t,prior,sample=self.bad_sequence()
+        current=sample('Y',800,True)
+        current['response']['body']=''
+        final=sample('Y',1112,True)
+        prior.append(dict(id='Y',alpha='Y',checkHistory=[current,final]))
+        self.assertEqual(a.correlation_pause(prior,t+215),t+300)
+        self.assertEqual(a.correlation_pause(prior,t+300),t+300)
+        resumed=dict(id='E',alpha='E',checkHistory=[sample('E',1201,False)])
+        self.assertFalse(a.correlation_pause([*prior,resumed],t+302))
+        final['retryAfter']=90
+        self.assertEqual(a.correlation_pause(prior,t+300),t+512)
+        final.pop('retryAfter')
+        prior[-1]['checkHistory'].append(sample('Y',1170,True))
+        self.assertEqual(a.correlation_pause(prior,t+300),t+570)
 
     def test_a_direct_or_official_decision_ends_the_pause(self):
         import brain_v5_advisor as a
@@ -1655,6 +1734,57 @@ class Advisor(unittest.TestCase):
             trial['delayedRead']['path']=self.single()['path']
             with self.assertRaisesRegex(ValueError,'Inconsistent delayed'):
                 recovered(Path('work'),[row])
+
+    def test_separate_two_measurements_before_a_likely_partial_report(self):
+        from datetime import datetime, timezone
+        from brain_check_queue import seconds
+        import brain_v5_advisor as a
+        t=seconds(self.full()['at'])
+        def event(raw,offset):
+            at=datetime.fromtimestamp(t+offset,timezone.utc).isoformat()
+            return dict(response=dict(raw,at=at),kind='advisor',at=at,status=200)
+        def prior(alpha):
+            report=self.full(SELF_CORRELATION='ERROR',PROD_CORRELATION='PENDING')
+            return dict(alpha=alpha,checkHistory=[event(dict(report,path=a.path(alpha)),-760)])
+        old=[prior('Y'),prior('Z')]
+        h=[]
+        item=dict(id='X',alpha='X',admission=dict(status='pending',coexistenceChecked=True),checkHistory=h)
+        for when,kind in ((0,'prod'),(33,'prod'),(66,'prod'),(99,'self'),(165,'prod'),(198,'check')):
+            self.assertIs(a.due_choice([item],t+when,old),item)
+            self.assertEqual(item['advisorPath'].split('/')[-1],kind)
+            raw=self.full() if kind=='check' else self.single(kind)
+            h.append(event(dict(raw,body=''),when))
+            if when==99:
+                self.assertFalse(a.due_choice([item],t+130,old))
+        self.assertEqual(a.assess('X',[e['response'] for e in h])['state'],'pending')
+        self.assertEqual(a.route_options(item,t+465,separate=True)[0][2],a.path('X',a.PC))
+
+    def test_separate_self_only_for_low_or_pending_production(self):
+        import brain_v5_advisor as a
+        from brain_check_queue import seconds
+        v=self.single('prod')
+        t=seconds(v['at'])
+        event=dict(response=v,at=v['at'],status=200)
+        row=dict(alpha='X',checkHistory=[event])
+        def service(s=30,r=row):
+            return [x[2] for x in a.route_options(r,t+s,separate=True)]
+        self.assertEqual(service(29),[])
+        self.assertEqual(service(),[a.path('X',a.SC)])
+        self.assertEqual(service(300),[a.path('X')])
+        self.assertEqual(service(r=dict(row,advisorTimeout={'service':'check'})),[a.path('X')])
+        event['response']=self.single('prod',.70)
+        self.assertEqual(service(),[a.path('X')])
+        event['response']=dict(v,body='')
+        self.assertEqual(service(120),[a.path('X',a.PC)])
+        row['checkHistory'].append(dict(event,at='2026-03-01T00:05:33Z'))
+        self.assertEqual(service(120),[a.path('X',a.SC)])
+        self.assertEqual(service(135),[])
+        self.assertEqual(service(165),[a.path('X',a.PC)])
+        self.assertEqual(service(300),[a.path('X')])
+        row['checkHistory'].pop()
+        event['retryAfter']=350
+        self.assertFalse(service(299))
+        self.assertEqual(service(350),[a.path('X')])
 
     def test_idle_self_start_during_prolonged_blank_production(self):
         import brain_v5_advisor as a

@@ -788,6 +788,9 @@ def run(batch=None):
                 if login_check_at is not None:
                     break
             if evaluate_admission(job, get, allow_platform_check=checking and time.time() >= next_check, jobs=jobs):
+                if managed and checking and job.get('referenceId'):
+                    from brain_v5_late import read_reference_curve
+                    read_reference_curve(HERE, job, account_details, research)
                 if job['admission']['status'] == 'admitted':
                     print('ADMITTED', job['id'], job['alpha'], view['pipeline'], flush=True)
                     if view['pipeline'] == 'V5':

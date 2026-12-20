@@ -380,8 +380,8 @@ def recent_turnaround(rows, now):
     return measured
 
 
-def production_leads(rows, now):
-    """Prefer an independent production screen while two recent full checks stalled."""
+def stalled_reports(rows, now):
+    """Identify the last two distinct full reports when both correlations were inconclusive."""
     import brain_check_queue as checks
     latest = {}
     for row in rows:
@@ -402,7 +402,15 @@ def production_leads(rows, now):
                 latest[alpha] = stamp, stalled
             break
     recent = sorted(latest, key=lambda a:latest[a][0], reverse=True)[:2]
-    if len(recent) != 2 or not all(latest[a][1] for a in recent):
+    return recent if len(recent) == 2 and all(latest[a][1] for a in recent) else []
+
+
+def production_leads(rows, now, recent=None):
+    """Prefer an independent production screen while two recent full checks stalled."""
+    import brain_check_queue as checks
+    if recent is None:
+        recent = stalled_reports(rows, now)
+    if not recent:
         return False
     stalled_prod = set()
     for row in rows:
@@ -421,7 +429,40 @@ def production_leads(rows, now):
     return len(stalled_prod) < 2
 
 
-def route_options(row, now, responsive=(), lead=False):
+def before_report(row, now, routes):
+    """Start self once before the first report, leaving the regular production retries intact."""
+    import brain_check_queue as checks
+    alpha = row['alpha']
+    history = row.get('checkHistory', [])
+    if (not history or row.get('advisorTimeout') or row.get('finalRecovery')
+            or routes != [path(alpha)]):
+        return routes
+    pc, sc = path(alpha, PC), path(alpha, SC)
+    # Restrict the experiment to the first service interval with no rate-limit or retry override.
+    first = checks.seconds(history[0]['at'])
+    if (now >= first + 300 or any(h.get('status') != 200 or (h.get('retryAfter') or 0) > prod.GAP
+                                 for h in history)):
+        return routes
+    sent = [h for h in history if h['response']['path'] == pc]
+    if not sent:
+        return routes
+    value = correlation(alpha, PC, sent[-1]['response'])
+    can_start = not any(h['response']['path'] == sc for h in history)
+    if value is not None:
+        return [sc] if can_start and value < .70 else routes
+    if not checks.blank(sent[-1]):
+        return routes
+    if len(sent) == 1:
+        return [pc]
+    regular = first + PROD_LOOKS[-2]
+    if checks.seconds(sent[-1]['at']) < regular:
+        if can_start and now + prod.GAP < regular:
+            return [sc]
+        return [pc]
+    return [sc] if can_start else routes
+
+
+def route_options(row, now, responsive=(), lead=False, *, separate=False):
     """Collect an independent prod result during a slow full check or self check."""
     import brain_check_queue as checks
     alpha = row['alpha']
@@ -449,6 +490,8 @@ def route_options(row, now, responsive=(), lead=False):
                 window = 300
         if not measured and (not history or now < checks.seconds(history[0]['at']) + window):
             routes = [pc]
+        elif separate:
+            routes = before_report(row, now, routes)
     checked = next((rows_of(alpha, x) for x in reversed(responses) if rows_of(alpha, x)), [])
     verdict = next((r.get('result') for r in checked if r['name'] == PC), None)
     if (pc not in routes and any(x['status'] == 200 and x['path'] == path(alpha) for x in responses)
@@ -525,13 +568,18 @@ def active_routes(rows, now):
         for event in row.get('checkHistory', []):
             if event.get('status') == 200:
                 last[event['response']['path']] = event
+        started = row.get('advisorStarted')
+        elapsed = ((row.get('admission') or {}).get('status') == 'advisor_deferred'
+                   and started is not None and now >= started + prod.BUDGET)
         for url, event in last.items():
             if not checks.blank(event):
                 continue
             age = now - checks.seconds(event['at'])
             if age < 165:
                 pending.add(row['alpha'])
-            if age < 600:
+            # A short window can close before the candidate's own deadline.
+            lifetime = 300 if elapsed else 600
+            if age < max(lifetime, event.get('retryAfter') or 0):
                 active[url.split('/')[-1]] += 1
     return active, pending
 
@@ -616,13 +664,36 @@ def wait_to_start(row, now, pending):
     return not approval or now - checks.seconds(approval) < 600
 
 
+def quiet_deadline(events, began):
+    """Do not restart a local quiet interval just to collect a previously requested partial report."""
+    import brain_check_queue as checks
+    waiting = {}
+    last = 0
+    for at, alpha, event, _ in events:
+        response = event.get('response') or {}
+        if response.get('path') == path(alpha):
+            prior = waiting.pop(alpha, None)
+            if checks.blank(event):
+                waiting[alpha] = at
+            elif prior is not None and at - prior < 1800:
+                tests = {t['name']:t['result'] for t in rows_of(alpha, response)}
+                if (tests.get(DD) == 'PASS' and tests.get(SC) == 'ERROR'
+                        and tests.get(PC) == 'PENDING' and (event.get('retryAfter') or 0) <= prod.GAP):
+                    continue
+        if last and at > began and at - last >= 300:
+            return 0
+        last = at
+    return last + 300
+
+
 def correlation_pause(rows, now):
     """Recommend one quiet interval after sustained activity with neither correlation resolved."""
     import brain_check_queue as checks
     stopped = set()
     blanks = 0
     latest = previous = None
-    for at, alpha, event, _ in reversed(checks.history_events(rows)):
+    events = checks.history_events(rows)
+    for at, alpha, event, _ in reversed(events):
         if latest is None:
             latest = at
             if now - latest >= 600:
@@ -643,7 +714,7 @@ def correlation_pause(rows, now):
         if checks.blank(event) and raw.get('path') in (path(alpha,SC),path(alpha,PC)):
             blanks += 1
         if latest - at >= 900 and len(stopped) >= 3 and blanks >= 3:
-            return latest + 300
+            return quiet_deadline(events, at)
     return 0
 
 
@@ -676,8 +747,11 @@ def due_choice(jobs, now, previous=()):
     available = (not any(r.get('checkHistory') for r in ready)
                  and production_available(rows, active, now))
     # During an outage the full check must keep the next five-minute probe.
+    stalled = stalled_reports(rows, now)
+    separate = bool(stalled and active['self'] < 2 and not state['nextProbeAt'] and not pause)
     lead = (not state['nextProbeAt'] and active['prod'] < 3
-            and (restart or available or production_leads(rows, now)))
+            and (restart or available or (separate and active['prod'] < 2)
+                 or production_leads(rows, now, stalled)))
     choices = []
     imminent = False
     for r in ready:
@@ -696,7 +770,7 @@ def due_choice(jobs, now, previous=()):
             if (event['response']['path'] == path(r['alpha']) and 300 <= elapsed < FULL_RETRY
                     and (event.get('retryAfter') or 0) <= FULL_RETRY):
                 imminent = True
-        options = route_options(r, now, responsive, lead)
+        options = route_options(r, now, responsive, lead, separate=separate)
         if (not options and not state['nextProbeAt'] and not active['self']
                 and start_self_while_waiting(r, now, responsive)):
             options = [(SPARE_PRIORITY + 1, checks.seconds(history[0]['at']), path(r['alpha'], SC))]

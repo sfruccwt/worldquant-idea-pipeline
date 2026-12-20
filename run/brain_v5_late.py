@@ -104,6 +104,48 @@ def withdrawals(folder, source, updates):
     return entries
 
 
+def read_reference_curve(folder, job, history, research):
+    """Collect one missing matched daily control for a measured, locally eligible proposal."""
+    ref = job.get('referenceId')
+    baseline = history.get(ref)
+    adm = job.get('admission') or {}
+    if (not ref or not baseline or job.get('role') != 'candidate' or not job.get('thesis')
+            or job.get('state') != 'complete' or (job.get('dispatch') or {}).get('status') != 201
+            or adm.get('status') != 'pending' or not adm.get('coexistenceChecked')
+            or job.get('checkHistory') or job.get('economicReview') or job.get('referenceCurve')):
+        return
+    from brain_v5_panel import book_comparison
+    detail = job['detail']
+    if (baseline.get('id') != ref or ref == job['alpha'] or job['alpha'] != detail['id']
+            or not detail.get('author') or baseline.get('author') != detail['author']
+            or baseline.get('type') != 'REGULAR' or baseline['settings'] != detail['settings']
+            or not book_comparison(detail,baseline)):
+        return
+    from brain_parallel_reserve import policy
+    from brain_v5_catalog import local_pnl
+    tools = policy().tools
+    local_pnl(tools, {ref})
+    if tools.curve(ref) or not tools.curve(job['alpha']):
+        return
+    url = f'/alphas/{ref}/recordsets/daily-pnl'
+    try:
+        response = research.get(url, attempts=1)
+    except RuntimeError as exc:
+        if str(exc) not in (url+': response still pending',url+': HTTP 404'):
+            raise
+        job['referenceCurve'] = 'missing'
+        return
+    data = response.get('body') or {}
+    if (response.get('path') != url or response.get('status') != 200
+            or data.get('schema',{}).get('name') != 'daily-pnl' or not data.get('records')):
+        job['referenceCurve'] = 'missing'
+        return
+    target = folder/'late'/f'curve-{ref}.json'
+    target.parent.mkdir(exist_ok=True)
+    research.write(target,response)
+    job['referenceCurve'] = 'stored'
+
+
 def read_control_curves(folder, source, research, only=None):
     """Collect daily PnL for specified finished controls without adding them to the reserve."""
     names = read(folder / 'control-pnl.json', [])
