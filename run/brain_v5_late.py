@@ -13,7 +13,15 @@ def recovered(folder, source):
     for alpha, row in updated.items():
         old = originals[alpha]
         before = old['checkHistory']
-        if (not eligible(old) or not row.get('advisorTimeout')
+        obs = row.get('delayedRead')
+        if obs:
+            i = obs['index']
+            if (i != len(before) or len(row['checkHistory']) <= i
+                    or row['checkHistory'][i]['response']['path'] != obs['path']
+                    or row['checkHistory'][i]['at'] != obs['at']
+                    or obs['path'] != advisor.remaining_correlation(old)):
+                raise ValueError('Inconsistent delayed measurement: ' + alpha)
+        if (not eligible(old) or not (row.get('advisorTimeout') or obs)
                 or row['checkHistory'][:len(before)] != before
                 or any(row.get(k) != old.get(k) for k in (
                     'id','alpha','request','dispatch','simulation','detail','role','thesis','economicReview'))):
@@ -56,6 +64,40 @@ def read_control_curves(folder, source, research, only=None):
         research.write(target,result)
 
 
+def final_read(rows, others, now):
+    """One delayed observation of the last missing value in an otherwise idle queue."""
+    import brain_check_queue as checks
+    options = []
+    for row in rows:
+        if (row['admission']['status'] != 'advisor_deferred' or row.get('advisorTimeout')
+                or row.get('delayedRead')):
+            continue
+        history = row.get('checkHistory', [])
+        if not history:
+            continue
+        last = max(checks.seconds(history[-1]['at']), row['admission'].get('expiredAt', 0))
+        if now - last < 3600:
+            continue
+        url = advisor.remaining_correlation(row)
+        if (url and url == row['admission'].get('next')
+                and any(e['response']['path'] == url and checks.blank(e) for e in history)):
+            options.append((last, row['id'], row, url))
+    if not options:
+        return None
+    all_rows = [*rows, *others]
+    for row in all_rows:
+        if (row.get('admission') or {}).get('status') == 'pending' or row.get('state') == 'pending':
+            return None
+        history = row.get('checkHistory', [])
+        if history:
+            last = history[-1]
+            if now < checks.seconds(last['at']) + max(1800, last.get('retryAfter') or 0):
+                return None
+    if now < checks.health(all_rows, now)['nextProbeAt']:
+        return None
+    return min(options, key=lambda t:t[:2])[2:]
+
+
 class LateReviews:
     def __init__(self, folders, port):
         self.port = port
@@ -87,7 +129,7 @@ class LateReviews:
         directory.mkdir(exist_ok=True)
         self.port.research.write(directory / 'reviews.json', {
             j['alpha']: j for j in self.rows
-            if j.get('advisorTimeout') and self.owners[j['alpha']] == directory})
+            if (j.get('advisorTimeout') or j.get('delayedRead')) and self.owners[j['alpha']] == directory})
 
     def pending(self):
         return [r for r in self.rows if r['admission']['status'] == 'pending']
@@ -100,6 +142,23 @@ class LateReviews:
         for directory in {self.owners[j['alpha']] for j in expired}:
             self.save(directory)
 
+    def observe(self, get, extra, now):
+        option = final_read(self.rows, extra, now)
+        if not option:
+            return
+        job, url = option
+        receipt = get(url)
+        h = advisor.check_event(job['alpha'], receipt, self.port, now)
+        job['checkHistory'].append(h)
+        job['delayedRead'] = dict(index=len(job['checkHistory'])-1, path=url, at=h['at'])
+        if h['values']:
+            job['advisorTimeout'] = dict(start=job.pop('advisorStarted'), admission=job['admission'],
+                                         end=now, observedAt=h['at'])
+            job['admission'] = dict(status='pending', alpha=job['alpha'], reason='复核当前名单')
+            job['checkDue'] = 0
+        self.save(self.owners[job['alpha']])
+        print('Delayed observation', job['id'], h['status'], h['values'], flush=True)
+
     def step(self, get, extra, now, current=()):
         if advisor.resume_after_recovery(self.rows, [*extra, *current]):
             for d in {self.owners[j['alpha']] for j in self.pending()}:
@@ -109,6 +168,8 @@ class LateReviews:
             target = next((r for r in self.pending() if not r['admission'].get('coexistenceChecked')
                            and r.get('checkDue', 0) <= now), None)
         if not target:
+            if not self.pending():
+                self.observe(get, [*extra, *current], now)
             return
         directory = self.owners[target['alpha']]
         port = SimpleNamespace(**vars(self.port), HERE=directory,

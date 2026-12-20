@@ -440,6 +440,18 @@ def due_choice(jobs, now, previous=()):
     return None
 
 
+def check_event(alpha, receipt, port, start):
+    at=port.research.now()
+    event=port.check_attempt(receipt,at)
+    event.update(kind='advisor',selectedAt=datetime.fromtimestamp(start,timezone.utc).isoformat())
+    event['verdicts'].update({x['name']:x['result'] for x in rows_of(alpha,receipt) if x['name']==DD})
+    for key in ENDPOINT:
+        number=correlation(alpha,key,receipt)
+        if number is not None:
+            event['values'][key]=number
+    return event
+
+
 def evaluate(job, get, port, allow):
     """Screen locally first and recheck the live reserve after platform approval."""
     import time
@@ -475,14 +487,7 @@ def evaluate(job, get, port, allow):
     start=time.time()
     proof,receipt=next_review(job,get)
     if receipt:
-        at=port.research.now()
-        event=port.check_attempt(receipt,at)
-        event.update(kind='advisor',selectedAt=datetime.fromtimestamp(start,timezone.utc).isoformat())
-        event['verdicts'].update({x['name']:x['result'] for x in rows_of(alpha,receipt) if x['name']==DD})
-        for key in ENDPOINT:
-            number=correlation(alpha,key,receipt)
-            if number is not None:
-                event['values'][key]=number
+        event=check_event(alpha,receipt,port,start)
         job.setdefault('checkHistory',[]).append(event)
         job.setdefault('advisorStarted',start)
     if proof['state']=='rejected':

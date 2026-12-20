@@ -696,6 +696,71 @@ class Advisor(unittest.TestCase):
         self.assertEqual(a.for_portfolio(a.assess('X',[self.full()]),cut)['next'],full['path'])
         self.assertIs(a.for_portfolio(proof,None),proof)
 
+    def final_sample(self, more=None):
+        def event(r):
+            return dict(at=r['at'],response=r,status=200,kind='advisor',retryAfter=1,values={})
+        failed = dict(self.single('prod'),body='')
+        full = self.full(PROD_CORRELATION='PENDING', **(more or {}))
+        return dict(id='trial',alpha='X',role='candidate',thesis=dict(rejectIf='reversal'),
+                    completedAt=failed['at'], economicReview=dict(alpha='X',retain=True,
+                    finding='kept',reviewedAt=failed['at'],rejectIf='reversal'),
+                    checkHistory=[event(full),event(failed)],advisorStarted=1,
+                    admission=dict(status='advisor_deferred',next=failed['path']))
+
+    def test_delayed_read_only_for_idle_last_measurement(self):
+        from brain_v5_late import final_read
+        from brain_check_queue import seconds
+        row = self.final_sample()
+        end = seconds(row['checkHistory'][-1]['at'])
+        now = end+3600
+        self.assertIsNone(final_read([row], [], now-1))
+        self.assertIsNone(final_read([self.final_sample(dict(SELF_CORRELATION='ERROR'))], [], now))
+        self.assertIsNone(final_read([row], [dict(admission=dict(status='pending'))], now))
+        self.assertIsNone(final_read([row], [dict(checkHistory=[
+            dict(at='2026-03-01T00:40:00Z')])], now))
+        self.assertIsNone(final_read([dict(row,advisorTimeout={'start':0})], [], now))
+        self.assertEqual(final_read([row], [], now),(row, self.single('prod')['path']))
+        row['checkHistory'][-1]['retryAfter']=4000
+        self.assertIsNone(final_read([row], [], now))
+
+    def test_delayed_read_survives_restart_and_never_places_a_trade(self):
+        from brain_v5_late import LateReviews
+        from brain_check_queue import seconds
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        import json
+        now='2026-03-01T03:00:00Z'
+        def write(p,data):
+            p.write_text(json.dumps(data),encoding='utf8')
+        port = SimpleNamespace(research=SimpleNamespace(write=write,now=lambda:now),
+                               check_attempt=lambda r,t:dict(at=t,status=r['status'],response=r,
+                                                            verdicts={},values={}))
+        for blank in (True,False):
+            with TemporaryDirectory() as temp,patch('brain_v5_advisor.validate_new',return_value=True):
+                d = Path(temp)
+                row = self.final_sample()
+                write(d/'results-state.json',[row])
+                write(d/'checkpoint.json',dict(phase='paused',inflight=[],pendingAdmissions=[]))
+                write(d/'trial-end.json',dict(endedAt=now))
+                late=LateReviews([d],port)
+                receipt=dict(self.single('prod'),at=now)
+                if blank:
+                    receipt['body']=''
+                get=Mock(return_value=receipt)
+                late.step(get,[],seconds(now))
+                get.assert_called_once_with(self.single('prod')['path'])
+                late=LateReviews([d],port)
+                self.assertEqual(research.read(d/'results-state.json'),[row])
+                self.assertEqual(bool(late.pending()),not blank)
+                self.assertEqual(late.rows[0]['checkHistory'][-1]['response'],receipt)
+                self.assertFalse(late.rows[0]['admission'].get('coexistenceChecked'))
+                late.observe(get,[],seconds(now)+7200)
+                self.assertEqual(get.call_count,1)
+                late.rows[0]['delayedRead']['path']=self.single()['path']
+                late.save(d/'late')
+                with self.assertRaises(ValueError):
+                    LateReviews([d],port)
+
     def test_late_queue_binds_unchanged_receipts_and_reopens_once(self):
         import json
         from types import SimpleNamespace
