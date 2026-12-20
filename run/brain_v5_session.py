@@ -1,18 +1,19 @@
 """Run a single V5 research session using the consultant admission policy."""
 import argparse
 import importlib.util
+import json
 import msvcrt
 import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import time
 
 from brain_data import CODE, OUTPUT, ROOT
 
 CAMPAIGN = CODE / 'output/alpha-idea-multi-agent-20261204/campaign.py'
 NODE = ROOT.parent / 'research-reach/runtime/node/node.exe'
+CONTROL = ROOT.parent / 'personal-toolbox/browser-tools/run/scripts/shared-browser-control.mjs'
 
 
 def worker(folder):
@@ -25,12 +26,64 @@ def worker(folder):
     return mod
 
 
+def released(cleanup):
+    if cleanup.get('closed') and cleanup.get('remaining') == 0:
+        return True
+    status = subprocess.run([str(NODE), str(CONTROL), 'status'], capture_output=True,
+                            timeout=20, creationflags=subprocess.CREATE_NO_WINDOW)
+    if status.returncode:
+        return False
+    state = json.loads(status.stdout)
+    return state.get('taskSessions') == 0 and state.get('ownedPages') == 0
+
+
+def connected(folder, mod):
+    log = folder / f'transport-{time.time_ns()}.log'
+    with log.open('w', encoding='utf-8') as stream:
+        transport = subprocess.Popen([str(NODE), str(ROOT / 'run/brain-factor-library-runner.mjs'),
+                                      str(folder)], stdout=stream, stderr=stream,
+                                     creationflags=subprocess.CREATE_NO_WINDOW)
+        try:
+            for _ in range(120):
+                if transport.poll() is not None:
+                    raise RuntimeError(f'Transport stopped, see {log.name}')
+                if 'browser_ready' in log.read_text(encoding='utf-8', errors='replace'):
+                    break
+                time.sleep(1)
+            else:
+                raise TimeoutError('Transport startup')
+            print('BRAIN ready', mod.research.now(), flush=True)
+            mod.run()
+        finally:
+            if transport.poll() is None:
+                if mod.load('command.json', {}).get('action') != 'finish':
+                    mod.save('command.json', {'id': f'close-{time.time_ns()}', 'action': 'finish'})
+                transport.wait(timeout=100)
+            print('Browser cleanup', mod.load('browser-cleanup.json', {}), flush=True)
+
+
+def supervise(folder, mod):
+    """Reconnect once after a transport timeout. The campaign reconciles uncertain POSTs."""
+    previous = mod.load('browser-cleanup.json', {})
+    try:
+        connected(folder, mod)
+    except RuntimeError as exc:
+        if 'MCP request timeout' not in str(exc) or (folder / 'STOP').exists():
+            raise
+        cleanup = mod.load('browser-cleanup.json', {})
+        if not released(cleanup if previous != cleanup else {}):
+            raise
+        print('Reconnecting from saved receipts', mod.research.now(), flush=True)
+        connected(folder, worker(folder))
+
+
 def run(folder, cache):
     if folder.parent != OUTPUT or not folder.name.startswith('alpha-idea-v5-'):
         raise ValueError('Use a dedicated V5 output directory')
     mod = worker(folder)
     allocation = mod.load('slot-allocation.json', {})
-    if allocation.get('pipeline') != 'V5' or not 1 <= allocation['slots'] <= 8:
+    if (allocation.get('pipeline') != 'V5' or not 0 <= allocation['slots'] <= 8
+            or (not allocation['slots'] and not (folder/'results-state.json').is_file())):
         raise ValueError('Set the V5 slot allocation after checking other active work')
     if (folder / 'STOP').exists() and not mod.load('checkpoint.json', {}).get('inflight'):
         raise ValueError('Research paused')
@@ -40,28 +93,7 @@ def run(folder, cache):
         if cache and not history.exists():
             shutil.copyfile(cache, history)
         mod.save('worker.json', {'pid': os.getpid(), 'startedAt': mod.research.now()})
-        log = folder / f'transport-{time.time_ns()}.log'
-        with log.open('w', encoding='utf-8') as stream:
-            transport = subprocess.Popen([str(NODE), str(ROOT / 'run/brain-factor-library-runner.mjs'),
-                                          str(folder)], stdout=stream, stderr=stream,
-                                         creationflags=subprocess.CREATE_NO_WINDOW)
-            try:
-                for _ in range(120):
-                    if transport.poll() is not None:
-                        raise RuntimeError(f'Transport stopped, see {log.name}')
-                    if 'browser_ready' in log.read_text(encoding='utf-8', errors='replace'):
-                        break
-                    time.sleep(1)
-                else:
-                    raise TimeoutError('Transport startup')
-                print('BRAIN ready', mod.research.now(), flush=True)
-                mod.run()
-            finally:
-                if transport.poll() is None:
-                    if mod.load('command.json', {}).get('action') != 'finish':
-                        mod.save('command.json', {'id': f'close-{time.time_ns()}', 'action': 'finish'})
-                    transport.wait(timeout=100)
-                print('Browser cleanup', mod.load('browser-cleanup.json', {}), flush=True)
+        supervise(folder, mod)
 
 
 if __name__ == '__main__':

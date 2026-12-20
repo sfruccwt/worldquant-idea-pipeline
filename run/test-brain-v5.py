@@ -96,6 +96,40 @@ class Research(unittest.TestCase):
 
 
 
+class Reconnect(unittest.TestCase):
+    def test_reconnect_uses_saved_state(self):
+        from unittest.mock import Mock
+        from brain_v5_session import supervise
+        with TemporaryDirectory() as folder:
+            mod = Mock()
+            mod.load.side_effect = [{}, dict(closed=True, remaining=0)]
+            path = Path(folder)
+            with patch('brain_v5_session.connected', side_effect=[RuntimeError('MCP request timeout'), None]) as start, \
+                    patch('brain_v5_session.worker') as new, patch('builtins.print'):
+                supervise(path, mod)
+                self.assertEqual(start.call_count, 2)
+                start.assert_called_with(path, new.return_value)
+                new.assert_called_once_with(path)
+
+    def test_no_reconnect_with_live_pages(self):
+        from unittest.mock import Mock
+        from brain_v5_session import supervise
+        with TemporaryDirectory() as folder, patch('brain_v5_session.released', return_value=False), \
+                patch('brain_v5_session.connected', side_effect=RuntimeError('MCP request timeout')) as start:
+            with self.assertRaises(RuntimeError):
+                supervise(Path(folder), Mock())
+            start.assert_called_once()
+
+    def test_no_retry_of_account_error(self):
+        from unittest.mock import Mock
+        from brain_v5_session import supervise
+        with TemporaryDirectory() as folder, \
+                patch('brain_v5_session.connected', side_effect=RuntimeError('account differs')) as start:
+            with self.assertRaises(RuntimeError):
+                supervise(Path(folder), Mock())
+            start.assert_called_once()
+
+
 class Pairs(unittest.TestCase):
     def test_matched(self):
         from brain_v5_pairs import matched
