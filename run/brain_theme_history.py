@@ -138,10 +138,14 @@ def paired_windows(x, y, start, end):
         sx, sy = stdev(a), stdev(b)
         equal = [(u+v)/2 for u, v in zip(a, b)]
         volatility = stdev(equal)
-        row.update(r=correlation(a, b) if sx and sy else None,
-                   annualized=[sqrt(252)*mean(a)/sx if sx else None,
-                               sqrt(252)*mean(b)/sy if sy else None],
+        rho = correlation(a, b) if sx and sy else None
+        left = sqrt(252)*mean(a)/sx if sx else None
+        right = sqrt(252)*mean(b)/sy if sy else None
+        row.update(r=rho, annualized=[left, right],
                    equalCapital=sqrt(252)*mean(equal)/volatility if volatility else None)
+        # Slopes at zero weight after normalizing both series to unit volatility.
+        row["addRightToLeft"] = right-rho*left if rho is not None else None
+        row["addLeftToRight"] = left-rho*right if rho is not None else None
         return row
 
     annual = defaultdict(float)
@@ -169,5 +173,12 @@ def pair_study(item, records, curve):
     x, y = curve(left), curve(right)
     if not x or not y:
         return dict(left=left, right=right, status="missing_curve")
+
+    def platform(record):
+        return dict(sharpe=record.get("sharpe"), fitness=record.get("fitness"),
+                    stability=[c for c in record.get("checks", [])
+                               if c["name"] in ("IS_LADDER_SHARPE", "LOW_2Y_SHARPE")])
+
     return dict(left=left, right=right, status="measured",
+                platform=dict(left=platform(a), right=platform(b)),
                 windows=paired_windows(x, y, a["settings"]["startDate"], a["settings"]["endDate"]))

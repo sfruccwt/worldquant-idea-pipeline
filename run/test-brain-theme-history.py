@@ -153,6 +153,29 @@ class HistoryTest(TestCase):
         self.assertEqual(stats["yearsObserved"], 4)
         self.assertEqual(stats["yearsAhead"], 4)
 
+    def test_marginal_pnl_does_not_select_weights(self):
+        from datetime import date, timedelta
+        from statistics import mean, stdev
+        dates = [str(date(2020,1,1)+timedelta(days=i)) for i in range(640)]
+        left = dict(zip(dates, [-.9, -.9, 1.1, 1.1]*160))
+        right = dict(zip(dates, [-9.9, 10.1, -9.9, 10.1]*160))
+        def full(x,y):
+            return history.paired_windows(x, y, dates[0], dates[-1])["full"]
+        row = full(left, right)
+        self.assertLess(row["equalCapital"], row["annualized"][0])
+        self.assertGreater(row["addRightToLeft"], 0)
+        self.assertAlmostEqual(row["addRightToLeft"], full(right,left)["addLeftToRight"])
+        self.assertAlmostEqual(row["addRightToLeft"],
+                               full(left,{d:7*x for d,x in right.items()})["addRightToLeft"])
+        sx, sy = stdev(left.values()), stdev(right.values())
+        def ratio(w):
+            mix = [left[d]/sx + w*right[d]/sy for d in dates]
+            return 252**.5*mean(mix)/stdev(mix)
+        step = 1e-5
+        self.assertAlmostEqual(row["addRightToLeft"],(ratio(step)-ratio(-step))/(2*step))
+        self.assertAlmostEqual(full(left,left)["addLeftToRight"],0)
+        self.assertIsNone(full(left,dict.fromkeys(dates,0))["addRightToLeft"])
+
     def test_pair_scope(self):
         self.job["detail"]["is"]["bookSize"] = 1000
         records = self.measurements()
@@ -161,6 +184,8 @@ class HistoryTest(TestCase):
         self.assertEqual(history.pair_study(item, records, lambda a:{})["status"], "missing_curve")
         both = history.pair_study(item, records, lambda a:{"2015-01-04": 1.0})
         self.assertEqual(both["windows"]["full"], dict(days=1))
+        self.assertEqual(both["platform"]["left"]["sharpe"],1.76)
+        self.assertEqual(both["platform"]["right"]["stability"][0]["result"], "PASS")
         for other in ("a", "unmeasured"):
             with self.assertRaises(ValueError):
                 history.pair_study(dict(item,right=other), records, self.fail)
