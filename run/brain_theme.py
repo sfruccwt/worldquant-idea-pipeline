@@ -114,7 +114,6 @@ def select(registered, running, measured, get, slots, themes, when):
     """Fill free lanes once. Reuse verified inputs within their original market."""
     live = active(themes, when)
     proven = {k for req in measured for k in field_keys(req)}
-    busy = {k for req in running for k in field_keys(req)} - proven
     catalog, send, hold = {}, [], {}
     if not 1 <= slots <= 8:
         raise ValueError("Invalid research slot count")
@@ -128,9 +127,6 @@ def select(registered, running, measured, get, slots, themes, when):
             hold[pid] = "refresh_theme"
             continue
         unknown = field_keys(proposal["request"]) - proven
-        if unknown & busy:
-            hold[pid] = "waiting_same_input"
-            continue
         for key in sorted(unknown):
             region, delay, universe, field = key
             if key not in catalog:
@@ -147,7 +143,6 @@ def select(registered, running, measured, get, slots, themes, when):
                 return send, hold
         else:
             send.append(proposal)
-            busy.update(unknown)
     return send, hold
 
 

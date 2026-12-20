@@ -237,18 +237,29 @@ class ThemeTest(unittest.TestCase):
             return dict(status=200, body={"id": "test_input"})
         send, hold = theme.select([self.job, second, other], [], [request("CCC")], get, 3,
                                   self.catalog, at(0))
-        self.assertEqual(send, [self.job, other])
-        self.assertEqual(hold, {"second": "waiting_same_input"})
+        self.assertEqual(send, [self.job, second, other])
+        self.assertEqual(hold, {})
         self.assertEqual(len(calls), 2)
         self.assertIn("region=BBB", calls[1])
         self.assertEqual(theme.select([second], [self.req], [], get, 3,
-                                      self.catalog, at(0))[0], [])
+                                      self.catalog, at(0))[0], [second])
         self.assertEqual(theme.select([second], [], [self.req], get, 3,
                                       self.catalog, at(0))[0], [second])
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 3)
+        self.assertFalse(theme.select([second], [self.req], [], get, 1,
+                                      self.catalog, at(0))[0])
+        self.assertEqual(len(calls), 3)
         self.assertFalse(theme.select([second], [], [], get, 3, [], at(0))[0])
         self.assertFalse(theme.select([other], [], [], lambda p: dict(status=404), 3,
                                       self.catalog, at(0))[0])
+
+    def test_unconfirmed_shared_input(self):
+        for status, body in ((200, {"id": "different"}), (429, None), (404, None)):
+            jobs = [self.job, dict(self.job, id="second")]
+            send, hold = theme.select(jobs, [], [], lambda _: dict(status=status, body=body),
+                                      2, self.catalog, at(0))
+            self.assertFalse(send)
+            self.assertIn(self.job["id"], hold)
 
     def test_field_mapping(self):
         self.req["regular"] = 'x=rank(test_input); group_mean(x,1,sector)'
