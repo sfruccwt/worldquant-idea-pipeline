@@ -67,10 +67,11 @@ def verify(row, job, report, request_key, actual_key):
                 exceptions=sum(p['r'] >= .7 for p in pairs), report=row['reserveAdmission']['report'])
 
 
-def reconcile(folder, cutoff=None):
+def reconcile(folder, cutoff=None, *, jobs=None):
     now = cutoff or datetime.now(timezone.utc)
     baseline = read(folder/'baseline.json')
-    jobs = read(folder/'results-state.json')
+    if jobs is None:
+        jobs = read(folder/'results-state.json')
     if not jobs:
         raise ValueError('No experiments')
     history = set(baseline['submitted'] + baseline['reserve'])
@@ -120,10 +121,13 @@ def reconcile(folder, cutoff=None):
     if constant and issues:
         raise ValueError(f'Reserve reference coverage: {issues[:2]}')
     elapsed = (now-start).total_seconds()
+    if elapsed <= 0:
+        raise ValueError('Empty timing interval')
     return dict(start=start.isoformat(), asOf=now.isoformat(), seconds=elapsed,
                 accepted=len(accepted), measured=sum(j['state']=='complete' for j in accepted),
                 distinctSimulations=len({j['simulation'] for j in accepted}),
                 outcomes=dict(Counter(outcome(j) for j in jobs)), additions=len(products),
+                withoutException=sum(p['exceptions'] == 0 for p in products),
                 perHour=len(products)*3600/elapsed, historical=historical, missingFromLatest=removed,
                 stableBaseline=constant, submitted=len(active), reserve=len(latest),
                 hours=windows(start, now, products), products=products)

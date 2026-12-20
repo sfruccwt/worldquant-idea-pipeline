@@ -3,7 +3,7 @@ import argparse
 import re
 from pathlib import Path
 
-from brain_v5_research import condition, read, stage
+from brain_v5_research import condition, outcome, read, stage
 
 
 def leg(signal, name):
@@ -43,6 +43,50 @@ def matched(plan, catalog):
         base['arm'], variant['arm'] = 'base', 'conditional'
         result.extend([base, variant] if index % 2 == 0 else [variant, base])
     return result
+
+
+def evaluate(rows):
+    """Compare completed pairs and keep queue delays separate from measured failures."""
+    from collections import Counter
+    from statistics import median
+    from brain_consultant import decision
+    paired = {r['id']:r for r in rows if r.get('arm') in ('base','conditional')}
+    included, waiting = [], []
+    for name, a in paired.items():
+        if a['arm'] != 'base':
+            continue
+        b = paired.get(a['pairedWith'])
+        if not b or any(r.get('state') != 'complete' or outcome(r) == 'waiting_local' for r in (a,b)):
+            waiting.append(name)
+            continue
+        if (b.get('pairedWith') != name or b['family'] != a['family'] or b['arm'] != 'conditional'
+                or a['request']['settings'] != b['request']['settings']):
+            raise ValueError('Mismatched pair ' + name)
+        record = {'family': a['family']}
+        for r, other in ((a,b), (b,a)):
+            m = r['detail']['is']
+            out = r['admission']
+            examined = bool(out.get('coexistenceChecked') or r.get('prodStarted') is not None
+                            or out['status'] == 'admitted')
+            hits = [v['against'] for v in out.get('pairs', []) if not v['allowed']]
+            record[r['arm']] = dict(id=r['id'], alpha=r['alpha'], sharpe=m['sharpe'], fitness=m['fitness'],
+                                    simulation=decision(m['checks'], simulation=True)=='passed',
+                                    local=examined, admitted=out['status']=='admitted',
+                                    blockedByPartner=other['alpha'] in hits,
+                                    status=out['status'])
+        included.append(record)
+    summary = {}
+    if included:
+        for arm in ('base','conditional'):
+            summary[arm] = {k:sum(r[arm][k] for r in included)
+                            for k in ('simulation','local','admitted','blockedByPartner')}
+        summary['localTransitions'] = dict(Counter(
+            ('both' if r['base']['local'] and r['conditional']['local'] else
+             'baseOnly' if r['base']['local'] else 'conditionalOnly' if r['conditional']['local']
+             else 'neither') for r in included))
+        summary['medianDelta'] = {k:median(r['conditional'][k]-r['base'][k] for r in included)
+                                  for k in ('sharpe','fitness')}
+    return dict(completed=len(included), waiting=waiting, summary=summary, pairs=included)
 
 
 if __name__ == '__main__':

@@ -105,6 +105,40 @@ class Pairs(unittest.TestCase):
             build({'legs': ['x','y'], 'id': 'T'}, {'x': {'formula':'d=close;d'},'y':{'formula':'d=open;d'}})
 
 
+class PairedResults(unittest.TestCase):
+    def measured(self):
+        import brain_consultant as rules
+        m = dict(sharpe=2., fitness=1.2, checks=[dict(name=k, result='PASS')
+                                                for k in rules.BASIC | {'LOW_2Y_SHARPE'}])
+        a = dict(id='a', alpha='X', state='complete', family='idea', arm='base', pairedWith='b',
+                 detail={'is': m}, request={'settings': {'decay': 8}},
+                 admission=dict(status='rejected', pairs=[dict(against='Y', allowed=False)]))
+        b = dict(a, id='b', alpha='Y', pairedWith='a', arm='conditional',
+                 admission=dict(status='pending', coexistenceChecked=True))
+        return a, b
+
+    def test_pending_local(self):
+        from brain_v5_pairs import evaluate
+        a, b = self.measured()
+        b['admission']['coexistenceChecked'] = False
+        self.assertEqual(evaluate([a, b])['waiting'], ['a'])
+
+    def test_pending_production(self):
+        from brain_v5_pairs import evaluate
+        s = evaluate(self.measured())['summary']
+        self.assertEqual(s['localTransitions'], {'conditionalOnly': 1})
+        self.assertEqual(s['base']['blockedByPartner'], 1)
+        self.assertEqual(s['conditional']['simulation'], 1)
+        self.assertEqual(s['conditional']['admitted'], 0)
+
+    def test_settings_must_match(self):
+        from brain_v5_pairs import evaluate
+        a, b = self.measured()
+        b['request'] = {'settings': {'decay': 4}}
+        with self.assertRaises(ValueError):
+            evaluate([a,b])
+
+
 class Panel(unittest.TestCase):
     def test_different_windows(self):
         import pandas as pd
