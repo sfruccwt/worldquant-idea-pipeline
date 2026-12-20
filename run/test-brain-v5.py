@@ -805,6 +805,23 @@ class Advisor(unittest.TestCase):
 
 
 class Ledger(unittest.TestCase):
+    def test_reference_groups_use_launch_ids_and_only_measured_candidates(self):
+        from brain_v5_ledger import source_outcomes
+        def item(key, ref):
+            return dict(id=key, alpha=key, state='complete', role='candidate', dispatch={'status':201},
+                        detail={'is':{'checks':[]}}, referenceId=ref)
+        a = dict(item('a','restudied'), admission={'status':'rejected','pairs':[
+            dict(against='original',allowed=False),dict(against='other',allowed=False)]})
+        b = dict(item('b','trial'), admission={'status':'admitted'}, economicReview={'retain':True})
+        c = dict(item('c',None), admission={'status':'economic_rejected'})
+        rows = [a,b,c,dict(b,role='control'),dict(b,dispatch={'status':429}),dict(c,state='running')]
+        with patch('brain_consultant.decision',return_value='passed'):
+            g = source_outcomes(rows,dict(submitted=[],reserve=['original']),
+                                {'restudied':'original'},[dict(alpha='b')])
+        self.assertEqual(dict(g['inBank']), dict(measured=1,simulation=1,conflictWithReference=1))
+        self.assertEqual(dict(g['outside']), dict(measured=1,simulation=1,coexistence=1,retained=1,added=1))
+        self.assertEqual(dict(g['unspecified']), dict(measured=1,simulation=1,coexistence=1))
+
     def test_hourly_count(self):
         from datetime import datetime, timezone, timedelta
         from brain_v5_ledger import windows

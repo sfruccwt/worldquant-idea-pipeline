@@ -202,6 +202,36 @@ def reconcile(folder, cutoff=None, *, jobs=None):
                 twentyMinutes=cohorts(start, now, products, accepted, minutes=20), products=products)
 
 
+def source_outcomes(jobs, baseline, aliases, products):
+    """Compare observed outcomes by the pre-registered reference, using the launch inventory."""
+    prior = set(baseline['submitted']) | set(baseline['reserve'])
+    ready = {r['alpha'] for r in products}
+    groups = {k:Counter() for k in ('inBank', 'outside', 'unspecified')}
+    for job in jobs:
+        if (job.get('role') != 'candidate' or job['state'] != 'complete'
+                or (job.get('dispatch') or {}).get('status') != 201):
+            continue
+        ref = job.get('referenceId')
+        references = {ref, aliases.get(ref)} - {None}
+        group = 'unspecified' if not ref else 'inBank' if references & prior else 'outside'
+        stats = groups[group]
+        stats['measured'] += 1
+        if consultant.decision(job['detail']['is']['checks'], simulation=True) != 'passed':
+            continue
+        stats['simulation'] += 1
+        result = job.get('admission') or {}
+        if any(not pair['allowed'] and pair['against'] in references for pair in result.get('pairs', [])):
+            stats['conflictWithReference'] += 1
+        if (result.get('coexistenceChecked') or job.get('checkHistory') or
+                result.get('status') in ('economic_rejected', 'admitted')):
+            stats['coexistence'] += 1
+        if (job.get('economicReview') or {}).get('retain'):
+            stats['retained'] += 1
+        if job['alpha'] in ready:
+            stats['added'] += 1
+    return groups
+
+
 def consultant_receipts(folder, cutoff=None):
     """Time the first proven daily shortlist readback. Keep previously submitted receipts."""
     from brain_v5_advisor import assess, identity, verified, readback, record
