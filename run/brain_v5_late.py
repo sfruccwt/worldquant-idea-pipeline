@@ -19,7 +19,7 @@ def recovered(folder, source):
             if (i != len(before) or len(row['checkHistory']) <= i
                     or row['checkHistory'][i]['response']['path'] != obs['path']
                     or row['checkHistory'][i]['at'] != obs['at']
-                    or obs['path'] != advisor.remaining_correlation(old)):
+                    or obs['path'] != delayed_path(old)):
                 raise ValueError('Inconsistent delayed measurement: ' + alpha)
         if (not eligible(old) or not (row.get('advisorTimeout') or obs)
                 or row['checkHistory'][:len(before)] != before
@@ -29,9 +29,25 @@ def recovered(folder, source):
     return updated
 
 
+def delayed_path(row):
+    """A high standalone prod value needs an explicit platform verdict, never a local waiver."""
+    if (row.get('admission') or {}).get('status') != 'correlation_review':
+        return advisor.remaining_correlation(row)
+    alpha = row['alpha']
+    conflict = advisor.blocked_measurement(alpha, row['checkHistory'])
+    if not conflict or conflict['test'] != advisor.PC or not conflict['fullCheck']:
+        return None
+    rows = advisor.rows_of(alpha, conflict['fullCheck'])
+    verdicts = {c['name']:c['result'] for c in rows}
+    if (verdicts.get(advisor.DD) == 'PASS' and verdicts.get(advisor.SC) == 'PASS'
+            and advisor.consultant.decision(rows,simulation=True) == 'passed'):
+        return advisor.path(alpha)
+
+
 def eligible(row):
     return (row.get('role') == 'candidate' and row.get('thesis') and reviewed(row)
-            and (row.get('admission') or {}).get('status') == 'advisor_deferred'
+            and ((row.get('admission') or {}).get('status') == 'advisor_deferred'
+                 or ((row.get('admission') or {}).get('status') == 'correlation_review' and delayed_path(row) is not None))
             and not row.get('advisorTimeout') and advisor.validate_new(row))
 
 
@@ -69,21 +85,27 @@ def final_read(rows, others, now):
     import brain_check_queue as checks
     options = []
     for row in rows:
-        if (row['admission']['status'] != 'advisor_deferred' or row.get('advisorTimeout')
-                or row.get('delayedRead')):
-            continue
         history = row.get('checkHistory', [])
-        if not history:
+        state = row['admission']['status']
+        if not history or row.get('advisorTimeout') or state not in ('advisor_deferred','correlation_review'):
             continue
         last = max(checks.seconds(history[-1]['at']), row['admission'].get('expiredAt', 0))
+        obs = row.get('delayedRead')
+        if obs:
+            if (state == 'correlation_review' and obs['index'] == len(history)-1
+                    and checks.blank(history[-1]) and now - last >= advisor.FULL_RETRY):
+                options.append((0, row['id'], row, obs['path']))
+            continue
         if now - last < 3600:
             continue
-        url = advisor.remaining_correlation(row)
-        if (url and url == row['admission'].get('next')
-                and any(e['response']['path'] == url and checks.blank(e) for e in history)):
+        url = delayed_path(row)
+        if url and (state == 'correlation_review' or (
+                url == row['admission'].get('next')
+                and any(e['response']['path'] == url and checks.blank(e) for e in history))):
             options.append((last, row['id'], row, url))
     if not options:
         return None
+    stamp, _, selected, url = min(options, key=lambda t:t[:2])
     all_rows = [*rows, *others]
     for row in all_rows:
         if (row.get('admission') or {}).get('status') == 'pending' or row.get('state') == 'pending':
@@ -91,11 +113,12 @@ def final_read(rows, others, now):
         history = row.get('checkHistory', [])
         if history:
             last = history[-1]
-            if now < checks.seconds(last['at']) + max(1800, last.get('retryAfter') or 0):
+            gap = advisor.FULL_RETRY if stamp == 0 and row is selected else 1800
+            if now < checks.seconds(last['at']) + max(gap, last.get('retryAfter') or 0):
                 return None
     if now < checks.health(all_rows, now)['nextProbeAt']:
         return None
-    return min(options, key=lambda t:t[:2])[2:]
+    return selected, url
 
 
 class LateReviews:
@@ -150,8 +173,15 @@ class LateReviews:
         receipt = get(url)
         h = advisor.check_event(job['alpha'], receipt, self.port, now)
         job['checkHistory'].append(h)
-        job['delayedRead'] = dict(index=len(job['checkHistory'])-1, path=url, at=h['at'])
-        if h['values']:
+        job.setdefault('delayedRead', dict(index=len(job['checkHistory'])-1, path=url, at=h['at']))
+        terminal = any(advisor.correlation(job['alpha'], test, receipt) is not None
+                       for test in advisor.ENDPOINT)
+        if url == advisor.path(job['alpha']):
+            rows = advisor.rows_of(job['alpha'],receipt)
+            terminal = (any(c['name'] == advisor.PC and c['result'] in ('PASS','FAIL') for c in rows)
+                        and advisor.assess(job['alpha'],[e['response'] for e in job['checkHistory']])['state']
+                        in ('passed','rejected'))
+        if terminal:
             job['advisorTimeout'] = dict(start=job.pop('advisorStarted'), admission=job['admission'],
                                          end=now, observedAt=h['at'])
             job['admission'] = dict(status='pending', alpha=job['alpha'], reason='复核当前名单')

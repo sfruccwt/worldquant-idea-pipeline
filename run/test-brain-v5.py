@@ -768,6 +768,45 @@ class Advisor(unittest.TestCase):
         x['checkHistory'][-1]['response']['body']=self.single('prod')['body']
         self.assertTrue(a.production_leads([x,y],now))
 
+    def test_high_prod_needs_explicit_platform_verdict(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from brain_v5_late import LateReviews,final_read,delayed_path
+        import brain_v5_advisor as a
+        from brain_check_queue import seconds
+        def sample(**changes):
+            row=self.final_sample(changes)
+            row['checkHistory'][-1]['response']=self.single('prod',.7006)
+            row['admission']=dict(status='correlation_review')
+            return row
+        self.assertIsNone(delayed_path(sample(SELF_CORRELATION='ERROR')))
+        self.assertIsNone(delayed_path(sample(DATA_DIVERSITY='PENDING')))
+        self.assertEqual(delayed_path(sample()),a.path('X'))
+        start='2026-03-01T02:00:00Z'
+        end='2026-03-01T02:05:11Z'
+        for state in ('PASS','FAIL','ERROR','PENDING','empty'):
+            port=SimpleNamespace(research=SimpleNamespace(now=Mock(side_effect=[start,end])),
+                  check_attempt=lambda r,t:dict(at=t,status=r['status'],response=r,verdicts={},values={a.SC:.4}))
+            late=LateReviews([],port)
+            late.rows=[sample()]
+            late.save=Mock()
+            late.owners['X']=None
+            blank=dict(self.full(),at=start,body='')
+            response=dict(self.full(PROD_CORRELATION=state),at=end)
+            if state=='empty':response['body']=''
+            get=Mock(side_effect=[blank,response])
+            t=seconds(start)
+            late.observe(get,[],t)
+            self.assertFalse(late.pending())
+            self.assertIsNone(final_read(late.rows,[],t+309))
+            late.observe(get,[],t+311)
+            self.assertEqual(bool(late.pending()),state in ('PASS','FAIL'))
+            self.assertEqual(get.call_count,2)
+            self.assertTrue(all(call.args==(a.path('X'),) for call in get.call_args_list))
+            self.assertIsNone(final_read(late.rows,[],t+8000))
+            proof=a.assess('X',[e['response']for e in late.rows[0]['checkHistory']])
+            self.assertEqual(a.verified('X',proof),state=='PASS')
+
     def test_delayed_read_only_for_idle_last_measurement(self):
         from brain_v5_late import final_read
         from brain_check_queue import seconds
