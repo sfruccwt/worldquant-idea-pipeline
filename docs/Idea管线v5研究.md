@@ -25,7 +25,7 @@
 
 在独立 Git 工作树执行。账户、研究提案、模拟与检查回执、盈亏、候选名单均保留在主工作区本地。先查账户使用和所有在途回执，在主工作区使用独立的 `output/alpha-idea-v5-*` 目录。每个试验独立计时，续跑沿用原目录。登录依照主工作区的 BRAIN 登录说明。
 
-`slot-allocation.json` 设置 pipeline 为 V5、slots 为可用模拟数、prodLanes 为 6，并在 shutdown 内填写带时区的 drainAt、pauseAt。全账户最多 8 项在途。只有已运行的目录可以设 0 单独核验。可用 reviewFolder 指定同一输出根目录下已暂停且没有在途模拟的历史批次。历史补查与当前验证共用浏览器和检查时间表。历史批次按原提案审阅，审核记录保存在其 `advisor-audit/economic-review.json`，未经经济审核的旧条目仅补全数据多样性结论。
+`slot-allocation.json` 设置 pipeline 为 V5、slots 为可用模拟数、prodLanes 为 6，并在 shutdown 内填写带时区的 drainAt、pauseAt。全账户最多 8 项在途。只有已运行的目录可以设 0 单独核验。连续复验时，previousTrial 指向上一轮已停机、无在途的目录名，延续顾问检查的间隔、限流和空响应记录。新轮次单独验收。可用 reviewFolder 指定同一输出根目录下已暂停且没有在途模拟的历史批次。历史补查与当前验证共用浏览器和检查时间表。历史批次按原提案审阅，审核记录保存在其 `advisor-audit/economic-review.json`，未经经济审核的旧条目仅补全数据多样性结论。
 
 在工作树根目录启动。$workdir 是当前运行目录的绝对路径，$history 是账户模拟历史缓存，首次可省略 --history。独立会话可离线提交研究提案，只有一个执行器请求模拟与顾问检查。
 

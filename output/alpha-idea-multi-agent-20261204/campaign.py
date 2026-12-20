@@ -473,6 +473,15 @@ def dispatch_queue(jobs, scoped, active_idea, now):
             and now >= job.get('dispatchDue', 0)]
 
 
+def previous_checks(folder):
+    """Carry over the account cooldown without importing prior candidates or decisions."""
+    cp = research.read(folder / 'checkpoint.json')
+    if cp['phase'] not in ('paused', 'completed') or cp['inflight']:
+        raise ValueError('Previous trial is still active')
+    return [dict(id=row['id'], alpha=row['alpha'], checkHistory=row['checkHistory'])
+            for row in research.read(folder / 'results-state.json') if row.get('checkHistory')]
+
+
 def check_health(jobs):
     return checks.health([*PREVIOUS_REVIEWS, *jobs], time.time())
 
@@ -592,14 +601,18 @@ def run(batch=None):
     waiting_parents = load('checkpoint.json', {}).get('waitingParents', [])
     global PREVIOUS_REVIEWS
     backlog = None
-    previous = load('slot-allocation.json', {}).get('reviewFolder')
+    policy = load('slot-allocation.json', {})
+    previous = policy.get('reviewFolder')
+    earlier = policy.get('previousTrial') if OPENING_STATE is None else None
+    carried = previous_checks(OUT / earlier) if earlier else []
+    PREVIOUS_REVIEWS = carried
     if previous and OPENING_STATE is None:
         from brain_v5_backlog import Backlog
         from types import SimpleNamespace
         port = SimpleNamespace(research=research, check_attempt=check_attempt)
         backlog = Backlog(OUT / previous, port)
-        PREVIOUS_REVIEWS = list(backlog.data.values())
-    next_check = max(resume_check_time(jobs), backlog.earliest() if backlog else 0)
+        PREVIOUS_REVIEWS = [*carried, *backlog.data.values()]
+    next_check = max(resume_check_time([*carried, *jobs]), backlog.earliest() if backlog else 0)
     next_activity_check = 0
     login_check_at = None
 
@@ -700,7 +713,7 @@ def run(batch=None):
                 dispatch.save(jobs)
         if backlog and checking and login_check_at is None and time.time() >= next_check:
             now = time.time()
-            review = backlog.choose(jobs, now)
+            review = backlog.choose([*carried, *jobs], now)
             current = next_correlation_check(jobs, now)
             if review and current and review.get('haveDiversity'):
                 review = None

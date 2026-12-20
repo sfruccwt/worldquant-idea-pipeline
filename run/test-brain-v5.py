@@ -794,6 +794,31 @@ class Advisor(unittest.TestCase):
         self.assertIsNone(a.due_choice([row],t+601,earlier))
 
 
+    def test_handoff_retains_rate_limits_without_importing_prior_candidates(self):
+        from brain_v5_session import worker
+        from brain_check_queue import seconds, queued
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            api = worker(folder)
+            event = dict(at='2026-03-01T00:59:00Z', kind='advisor', response={'body':''},
+                         retryAfter=240, status=429)
+            row = dict(id='sample', alpha='X', checkHistory=[event],
+                       admission=dict(coexistenceChecked=True, status='pending'))
+            api.save('results-state.json', [row,dict(id='other')])
+            api.save('checkpoint.json', dict(phase='running', inflight=['unfinished']))
+            with self.assertRaisesRegex(ValueError,'still active'):
+                api.previous_checks(folder)
+            api.save('checkpoint.json', dict(phase='paused', inflight=[]))
+            carried = api.previous_checks(folder)
+            now = seconds(event['at'])
+            self.assertEqual(api.resume_check_time(carried), now + 240)
+            self.assertEqual(len(carried),1)
+            self.assertFalse(queued(carried[0]))
+            api.PREVIOUS_REVIEWS = carried
+            with patch.object(api.time, 'time', return_value=now + 2):
+                self.assertEqual(api.check_health([])['recentStarts'],1)
+                self.assertEqual(api.check_health([])['newLimit'],2)
+
     def test_prior_audit_outage_blocks_refill_and_checkpoint_together(self):
         from brain_v5_session import worker
         from datetime import datetime
