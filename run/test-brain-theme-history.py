@@ -66,6 +66,39 @@ class HistoryTest(TestCase):
         with self.assertRaises(ValueError):
             history.check_comparison(dict(job, controlAlpha="missing"), rows)
 
+    def test_one_trading_change(self):
+        self.job["request"]["settings"].update(decay=4, truncation=.03)
+        self.job["detail"]["settings"].update(decay=4, truncation=.03)
+        records = self.measurements()
+        job = dict(copy.deepcopy(self.job), controlAlpha="a", changedSetting="decay")
+        with self.assertRaises(ValueError):
+            history.check_comparison(job, records)
+        job["request"]["settings"]["decay"] = 8
+        history.check_comparison(job, records)
+        for bad in (dict(truncation=.05), dict(region="BBB"), dict(newSetting=1)):
+            changed = dict(job["request"]["settings"], **bad)
+            with self.assertRaises(ValueError):
+                history.check_comparison(dict(job, request=dict(job["request"], settings=changed)), records)
+        with self.assertRaises(ValueError):
+            history.check_comparison(dict(job, changedSetting="truncation"), records)
+        with self.assertRaises(ValueError):
+            history.check_comparison(dict(job, controlAlpha=None), records)
+        job["request"]["regular"] = "rank(test_input)"
+        with self.assertRaises(ValueError):
+            history.check_comparison(job, records)
+
+    def test_compare_only_the_same_period(self):
+        ref = dict(name="IS_LADDER_SHARPE", year=2, startDate="2020-01-01", value=1.1)
+        j = dict(copy.deepcopy(self.job), controlAlpha="a")
+        base = {"a": dict(checks=[ref], sharpe=1.36)}
+        j["detail"]["is"]["checks"] = [dict(ref, value=1.24)]
+        measured = history.comparison(j, base)
+        self.assertEqual(measured["sharpe"], .4)
+        self.assertEqual(measured["checks"][0]["delta"], .14)
+        for updates in (dict(year=3), dict(startDate="2019-01-01"), dict(name="LOW_2Y_SHARPE")):
+            j["detail"]["is"]["checks"] = [dict(ref, **updates)]
+            self.assertEqual(history.comparison(j, base)["checks"], [])
+
     def test_local_parser(self):
         job = copy.deepcopy(self.job)
         job["request"]["settings"]["language"] = "FASTEXPR"

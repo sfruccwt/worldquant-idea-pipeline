@@ -165,7 +165,8 @@ def evaluate(job, *, themes, start, now, account, get, submitted, latest, all_re
         return "wrong_scope", {}
     match = evidence(d, themes, now)
     if target["theme"] not in match["themes"]:
-        return "theme_" + ("pending" if match["status"] == "pending" else "miss"), match
+        outcome = "theme_pending" if match["status"] == "pending" else "theme_miss"
+        return outcome, {"match": match}
     status, names = simulation(d)
     if status != "passed":
         return status, {"checks": names}

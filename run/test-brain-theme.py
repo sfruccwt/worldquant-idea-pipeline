@@ -77,6 +77,28 @@ class ThemeTest(unittest.TestCase):
         self.assertEqual(self.verdict(), "rule_changed")
         self.assertEqual(theme.plan(self.catalog, self.opts, at(0))["markets"], [])
 
+    def test_miss_and_pending_survive_ledger_write(self):
+        def get(path):
+            self.assertEqual(path, theme.CATALOG)
+            return dict(status=200, body=self.catalog)
+        with TemporaryDirectory() as folder, patch.object(trial, "version", return_value="test"), \
+                patch.object(trial, "now", side_effect=[at(n) for n in (0, 1, 1, 100, 110, 120)]):
+            ledger = trial.Trials(folder)
+            ledger.start(4, 4, "producer")
+            self.job.update(ledger.register(self.proposal, "primary", self.opts, get))
+            row = next(c for c in self.checks if c["name"] == theme.MATCH)
+            for verdict, expected, match in (("WARNING", "theme_miss", "unmatched"),
+                                             ("PENDING", "theme_pending", "pending")):
+                row["result"] = verdict
+                ledger.record(self.job, get=get, references=lambda: self.refs,
+                              curve=self.args["curve"])
+                saved = trial.read(ledger.path)[-1]
+                result = saved["results"][self.job["id"]]
+                self.assertEqual(result["status"], expected)
+                self.assertEqual(result["match"]["status"], match)
+                self.assertFalse(saved["admitted"])
+            ledger.close()
+
     def test_mixed_rows(self):
         self.assertEqual(self.verdict(), "eligible")
         self.checks.reverse()

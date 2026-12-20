@@ -50,11 +50,41 @@ def recent_requests(records, when):
 
 def check_comparison(proposal, records):
     alpha = proposal.get("controlAlpha")
-    if alpha is None:
+    change = proposal.get("changedSetting")
+    if alpha is None and change is None:
         return
     ref = records.get(alpha)
-    if (not ref or proposal["role"] != "candidate"
-            or ref["request"]["settings"] != proposal["request"]["settings"]):
-        raise ValueError("An archived control needs the same market, window and trading settings")
-    if request_key(ref["request"]) == request_key(proposal["request"]):
-        raise ValueError("The prediction must differ from its control")
+    if not ref or proposal["role"] != "candidate":
+        raise ValueError("A measured control is required for this candidate")
+    old, new = ref["request"], proposal["request"]
+    a, b = old["settings"], new["settings"]
+    same_code = request_key(old)[0] == request_key(new)[0]
+    if change is not None:
+        if (change not in {"neutralization", "truncation", "decay"} or not same_code
+                or a.keys() != b.keys() or {k for k in a if a[k] != b[k]} != {change}):
+            raise ValueError("Keep the formula and change only the declared trading setting")
+    elif a != b or same_code:
+        raise ValueError("A signal comparison needs the same settings and a different formula")
+
+
+def comparison(proposal, records):
+    """Show measured differences. Platform verdicts remain authoritative."""
+    alpha = proposal["controlAlpha"]
+    base = records[alpha]
+    observed = proposal["detail"]["is"]
+
+    def diff(x, y):
+        return round(x-y, 8) if isinstance(x, (float, int)) and isinstance(y, (float, int)) else None
+
+    def checks(rows):
+        return {(r["name"], r.get("year"), r.get("startDate"), r.get("endDate")): r.get("value")
+                for r in rows if r["name"] in
+                ("LOW_SUB_UNIVERSE_SHARPE", "LOW_2Y_SHARPE", "IS_LADDER_SHARPE")}
+
+    new = checks(observed["checks"])
+    prior = checks(base["checks"])
+    comparable = [dict(name=k[0], year=k[1], startDate=k[2], endDate=k[3],
+                       delta=diff(new[k], prior[k])) for k in new if k in prior]
+    return dict(controlAlpha=alpha, changedSetting=proposal.get("changedSetting"),
+                sharpe=diff(observed.get("sharpe"), base.get("sharpe")),
+                fitness=diff(observed.get("fitness"), base.get("fitness")), checks=comparable)

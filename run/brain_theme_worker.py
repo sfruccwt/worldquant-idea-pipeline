@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 import brain_theme as theme
 import brain_theme_runtime as rt
-from brain_theme_history import controls, check_comparison, recent_requests, request_key
+from brain_theme_history import controls, comparison, check_comparison, recent_requests, request_key
 from brain_theme_research import prod, simulation, pnl
 from brain_theme_transport import Transport
 from brain_theme_trial import Trials, curves, lib, references, write
@@ -220,7 +220,7 @@ class Worker:
             p.update(researcher=data["researcher"],origin=self.marker)
             if set(p)-{"id","family","title","role","request","thesis","prediction",
                        "researcher","origin","source","test","designReview","formulaReview","parent",
-                       "controlAlpha"}:
+                       "controlAlpha","changedSetting"}:
                 raise ValueError("Unknown proposal fields")
             check_comparison(p,self.controls)
         keys = [request_key(p["request"]) for p in items]
@@ -352,6 +352,8 @@ class Worker:
                     j.update(detail=detail,completedAt=now(),state="assess")
                     j["match"]=theme.evidence(detail,self.catalog["body"],j["completedAt"])
                     j["quality"],j["failures"]=simulation(detail)
+                    if j.get("controlAlpha"):
+                        j["comparison"]=comparison(j,self.controls)
                 else:
                     j["detailDue"]=time.time()+max(15,retry(response))
                 self.save()
