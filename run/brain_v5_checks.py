@@ -6,7 +6,7 @@ from brain_prod_check import GAP
 
 
 # Seconds from the first empty production response for this ID.
-PROD_LOOKS = (0, 32, 66, 165, 465)
+PROD_LOOKS = (0, 32, 165, 465)
 
 
 def production_delay(polls):

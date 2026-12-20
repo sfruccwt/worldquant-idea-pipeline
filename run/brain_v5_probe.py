@@ -10,13 +10,13 @@ import time
 import brain_prod_check as prod
 from brain_data import OUTPUT
 from brain_v5_advisor import PC, DD, SC, assess, correlation, rows_of, path
-from brain_v5_checks import PROD_LOOKS, daily_resume_after
+from brain_v5_checks import daily_resume_after
 from brain_v5_research import read
 from brain_v5_selection import reviewed
 from brain_v5_runtime import require_diagnostic
 
-# Times relative to the first reply for this ID. Both arms have the same last look.
-LOOKS = {'early': PROD_LOOKS, 'usual': (0, 165, 465)}
+# Fixed diagnostic arms. The live queue may adopt a subset of these looks.
+LOOKS = {'early': (0, 32, 66, 165, 465), 'usual': (0, 165, 465)}
 
 
 def now():

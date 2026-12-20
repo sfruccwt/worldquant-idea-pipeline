@@ -1760,9 +1760,11 @@ class Advisor(unittest.TestCase):
         now = seconds(raw['at'])
         row = dict(id='case',alpha='X',admission=dict(status='pending',coexistenceChecked=True),
                    checkHistory=[dict(at=raw['at'],status=200,kind='advisor',response=self.full(PROD_CORRELATION='PENDING'))])
-        for offset, due in [(0,32),(33,66),(67,165),(166,465),(466,766)]:
+        for offset, due in [(0,32),(33,165),(166,465),(466,766)]:
             at = datetime.fromtimestamp(now+offset,timezone.utc).isoformat()
             row['checkHistory'].append(dict(at=at,status=200,kind='advisor',response=dict(raw,at=at)))
+            if offset == 33:
+                self.assertIsNone(a.due_choice([row],now+66))
             self.assertIsNone(a.due_choice([row],now+due-1))
             self.assertIs(a.due_choice([row],now+due),row)
             self.assertEqual(row['advisorPath'],raw['path'])
