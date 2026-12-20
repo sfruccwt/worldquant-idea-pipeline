@@ -6,24 +6,22 @@ from brain_prod_check import GAP
 
 
 # Seconds from the first empty production response for this ID.
-PROD_LOOKS = (0, 30, 60, 90, 165, 465)
-SPARE_LOOKS = (60, 90)
+PROD_LOOKS = (0, 30, 60, 165, 465)
+SPARE_LOOK = 60
 
 
 def production_retry(polls, now):
     """Return the gap after the last reply and whether to yield to normal queue work."""
     from brain_check_queue import blank, seconds
     origin = last = seconds(polls[-1]['at'])
-    count = 1
     for p in reversed(polls[:-1]):
         at = seconds(p['at'])
         if not blank(p) or origin - at >= 1800:
             break
         origin = at
-        count += 1
     elapsed = last - origin
-    for offset in PROD_LOOKS[count:]:
-        spare = offset in SPARE_LOOKS
+    for offset in PROD_LOOKS[1:]:
+        spare = offset == SPARE_LOOK
         if offset <= elapsed or (spare and now >= origin + offset + GAP):
             continue
         return max(GAP, offset - elapsed), spare

@@ -384,7 +384,7 @@ class Timings(unittest.TestCase):
         from brain_v5_checks import PROD_LOOKS
         self.assertEqual(probes.LOOKS['early'],(0,32,66,165,465))
         self.assertEqual(probes.LOOKS['usual'],(0,165,465))
-        self.assertEqual(PROD_LOOKS,(0,30,60,90,165,465))
+        self.assertEqual(PROD_LOOKS,(0,30,60,165,465))
 
     def test_report_rejects_truncated_or_mistimed_measurements(self):
         plan,records=self.example_study()

@@ -1760,14 +1760,14 @@ class Advisor(unittest.TestCase):
         now = seconds(raw['at'])
         row = dict(id='case',alpha='X',admission=dict(status='pending',coexistenceChecked=True),
                    checkHistory=[dict(at=raw['at'],status=200,kind='advisor',response=self.full(PROD_CORRELATION='PENDING'))])
-        for offset, due in [(0,30),(32,62),(64,94),(96,165),(166,465),(466,766)]:
+        for offset, due in [(0,30),(32,62),(64,165),(166,465),(466,766)]:
             at = datetime.fromtimestamp(now+offset,timezone.utc).isoformat()
             row['checkHistory'].append(dict(at=at,status=200,kind='advisor',response=dict(raw,at=at)))
             self.assertIsNone(a.due_choice([row],now+due-1))
             self.assertIs(a.due_choice([row],now+due),row)
             self.assertEqual(row['advisorPath'],raw['path'])
 
-    def test_extra_prod_looks_yield_even_when_production_is_the_last_needed_check(self):
+    def test_extra_prod_look_yields_even_when_production_is_the_last_needed_check(self):
         from brain_check_queue import seconds
         from datetime import datetime, timezone
         import brain_v5_advisor as a
@@ -1788,7 +1788,8 @@ class Advisor(unittest.TestCase):
         self.assertIs(a.due_choice([row],t+61),row)
         blank(63)
         self.assertIs(a.due_choice([fresh,row],t+93),fresh)
-        self.assertIs(a.due_choice([row],t+93),row)
+        self.assertIsNone(a.due_choice([row],t+90))
+        self.assertIsNone(a.due_choice([row],t+93))
         self.assertIsNone(a.due_choice([row],t+120))
         self.assertIs(a.due_choice([fresh,row],t+165),row)
 
@@ -1799,7 +1800,8 @@ class Advisor(unittest.TestCase):
             return dict(at=datetime.fromtimestamp(t,timezone.utc).isoformat(),status=200,response={'body':''})
         h=[blank(0),blank(32)]
         self.assertEqual(production_retry(h,62),(30,True))
-        self.assertEqual(production_retry(h,90),(58,True))
+        self.assertEqual(production_retry(h,89),(30,True))
+        self.assertEqual(production_retry(h,90),(133,False))
         self.assertEqual(production_retry(h,120),(133,False))
         self.assertEqual(production_retry([blank(0),blank(92)],122),(73,False))
         import brain_v5_advisor as a
@@ -1813,7 +1815,15 @@ class Advisor(unittest.TestCase):
         self.assertIsNone(a.due_choice([row],t+132))
         self.assertIs(a.due_choice([row],t+165),row)
 
-    def test_extra_prod_looks_do_not_change_self_full_or_final_recovery(self):
+    def test_prod_resume_preserves_late_looks_after_extra_past_observations(self):
+        from datetime import datetime, timezone
+        from brain_v5_checks import production_retry
+        history=[dict(at=datetime.fromtimestamp(t,timezone.utc).isoformat(),status=200,response={'body':''})
+                 for t in (0,32,64,96,166)]
+        self.assertEqual(production_retry(history[:4],100),(69,False))
+        self.assertEqual(production_retry(history,170),(299,False))
+
+    def test_extra_prod_look_does_not_change_self_full_or_final_recovery(self):
         import brain_v5_advisor as a
         from brain_check_queue import seconds
         for service, test in [('self',a.SC),('prod',a.PC),('check',None)]:
