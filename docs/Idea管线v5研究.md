@@ -1,0 +1,47 @@
+# V5 美股 Idea 研究
+
+V5 从 `v4-consultant` 的 `8cceec3` 分出。V4.2 管理登录、账户历史、公式和字段预检、回测回执、入库核验。V5 在同一执行器中分散测试多项事先写清的经济预测，按回执安排下一批。一个会话持有一张工作页和全部获分配的模拟名额。
+
+## 选择下一条预测
+
+1. 从顾问窗口已有回执中拆出有经济含义的观察。解释信号方向、比较对象和预计作用期限。旧回执用来选题，成品需要独立的十年回执。
+2. 优先比较经济来源不同、共同指向同一预期的观察。基础版固定分项方向和相对权重。各分项横截面标准化，再以 `add(..., filter=true)` 相加。单项有值时可以建仓，因而不能把相加解释为严格的双条件事件。
+3. 条件版只改变信号生效的股票或持仓强度。研究者预先写明条件为何影响收益，给出位于 0 到 1 的截面分位。连续加权、只在高分组生效以及其他股票的对照，分别检验预期增强、分组收益和持仓覆盖。配对实验同时生成两个版本，交替安排送测，统一股票池、衰减、中性化、截断和分项权重。
+4. 每题优先取一个直接对照。对模拟过线却卡在共存或生产相关性的版本，`choose_parents` 优先选靠近边界的父版，已入库、有在途或待核结果的题暂缓。保留父版最相关的原对象，同时比较当时的全部名单。对由集中度、子池或低收益造成的失败，另查持仓和信号覆盖。
+5. 已测公式与设置核对顾问窗口账户历史。无新证据时不在相同持仓上连续调参。直接提案入口每个家族最多登记 30 条。研究者可以更早收口。
+
+## 执行
+
+代码在 V5 工作树。账户和完整回执留在主检出目录。先核对当前模拟进程及检查点，使用新的 `output/alpha-idea-v5-*` 运行目录。准备 `slot-allocation.json`，填写 `pipeline` 为 `V5`、实际可用 `slots`（至多 8）、`prodLanes`（常用 1）及本轮结束时间。研究目录不能与其他任务共用。主工作区保管传输脚本、目录和账户资料。原生产暂停标记不随 V5 改动。
+
+独立会话可在离线目录写研究提案。模拟和本地准入统一由同一执行器完成。使用主工作区 docs/brain-login.md 指定的专用无头登录入口。启动前检查配置中的时间和结束策略。任务结束时确认已受理模拟与待核结果的去向，再停止会话。
+
+在 V5 分支根目录运行，`$workdir` 是本轮主工作区绝对输出路径，`$history` 是前一轮已结清的顾问账户模拟历史。执行器从该历史增量补读。若无历史可省略 `--history`。
+
+```powershell
+python -B -X utf8 -u run/brain_v5_session.py "$workdir" --history "$history"
+```
+
+另一个终端提交预审后的独立题组，或使用成对实验入口。标签必须在该运行目录唯一。每个批次先整体预检再以完整文件交给执行器。
+
+```powershell
+python -B -X utf8 run/brain_v5_research.py "$workdir" 001 "$proposals"
+python -B -X utf8 run/brain_v5_pairs.py "$workdir" 002 "$plan" "$catalog"
+```
+
+- `proposals` 为 JSON 数组。每项包含 id、family、role、title、prediction、source、test、designReview、formulaReview、formula 和 settings。可用 parent 引用同一题中已测的直接父版。settings 只改 neutralization、decay 和 truncation。
+- `catalog` 为研究者本地的 signals 和 contexts 字典。signals 的各项至少含 formula。分项内部临时变量名在同式中互异，保留 legx、legy、cx 和 outv 给生成器。contexts 的各项包含 name、formula、prediction、review 和 formulaReview。
+- `plan` 为 JSON 数组。每项填写 id、variant、family、title、source、prediction、legs（两个分项键）、weight（第一项权重）、settings、context、mode、designReview、formulaReview。mode 取 tilt、concentrate、event、complement 或 persist。连续加权分别为 0.2+x 与 0.12+x³，事件组 x>0.65，补集 x≤0.65，持续组取事件组指示函数的 20 日均值。
+
+运行中 `checkpoint.json` 显示在途、待核和入库。需要收尾时先把 slots 调到 0，让执行器继续接收回执和核验。确认在途与待核为零后写 STOP。若需紧急停止，STOP 优先，保留待核和已受理记录。核对 `browser-cleanup.json` 和进程，再交回名额。重新启动沿用同一工作目录对账。
+
+## 验收
+
+按 [V4.2 顾问规则](Idea管线v4顾问验收.md) 核对 USA D1 REGULAR、2014–2023 FULL 模拟检查，逐对比较当前全部已交和最新 Idea，检验同一 Alpha ID 的生产相关性。保留同口径 Sharpe 例外、全库去重和研究标志 `submissionVerified=false`。每日正式提交归原有流程。
+
+```powershell
+python -B -X utf8 run/brain_v5_ledger.py "$workdir" --out "$workdir/ledger.json"
+python -B -X utf8 run/brain_v5_panel.py "$workdir" "$workdir/ledger.json" --out "$workdir/panel.json"
+```
+
+从首笔新模拟被平台接受开始连续计时，包含检查等待与空档。按储备真实写入时间划分左闭右开的整小时。最后一段保留实际时长。每个新 ID 与同式同设置只计一次，历史复用、仅回测、仅本地通过、生产相关性待核均不计。运行结束可将最后核对时刻以带时区时间传给台账的 `--end`。日盈亏复核独立对齐交易日，验证全部逐对结果和高相关例外。前后五年均为样本内观察。
