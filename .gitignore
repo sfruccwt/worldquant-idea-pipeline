@@ -56,3 +56,7 @@
 !/run/brain_check_queue.py
 !/run/test-brain-check-queue.py
 !/run/test-brain-idea-observation.py
+
+!/run/brain_v5_session.py
+!/run/brain_v5_research.py
+!/run/test-brain-v5.py

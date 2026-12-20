@@ -1,0 +1,87 @@
+"""Offline cases for admission-preserving, cross-family proposal selection."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import brain_v5_research as research
+
+
+def parent(name, *, r=.82, family=None):
+    return dict(id=name, family=family or name, source='study', title='spread',
+                prediction='Higher demand predicts a premium', test='contrast',
+                designReview='review', formulaReview='review',
+                formula='x=rank(close);x', state='complete',
+                settings={'decay': 4, 'neutralization': 'INDUSTRY', 'truncation': .02},
+                detail={'is': {'sharpe': 2.1, 'fitness': 1.5}},
+                admission={'status': 'rejected', 'issues': ['conflict'], 'pairs': [{'r': r}]})
+
+
+CONTEXT = dict(name='participation', formula='rank(volume)', prediction='Higher in active names',
+               review='compare both groups', formulaReview='same cutoff')
+
+
+class Research(unittest.TestCase):
+    def test_controls(self):
+        p = parent('P')
+        a, b = [research.condition(p, CONTEXT, version=k, mode=k) for k in ('event', 'complement')]
+        self.assertEqual(a['settings'], p['settings'])
+        self.assertEqual(a['family'], b['family'])
+        self.assertEqual(a['parent'], 'P')
+        self.assertIn('cx>0.65', a['formula'])
+        self.assertEqual(a['formula'].replace('cx>', 'cx<='), b['formula'])
+        self.assertEqual(b['role'], 'control')
+        self.assertNotIn('cx', p['formula'])
+
+    def test_outcomes(self):
+        a = parent('A')
+        self.assertEqual(research.outcome(a), 'conflict')
+        a['admission'] = {'status': 'pending', 'coexistenceChecked': True}
+        self.assertEqual(research.outcome(a), 'waiting_prod')
+        a['admission'] = {}
+        self.assertEqual(research.outcome(a), 'waiting_local')
+
+    def test_next(self):
+        a, b, c = parent('A'), parent('B', r=.72), parent('C', r=.73, family='B')
+        d = dict(parent('D'), admission=dict(status='prod_review', prodMax=.74))
+        chosen = research.choose_parents([a, b, c, d], limit=2)
+        self.assertEqual([r['id'] for r in chosen], ['B', 'D'])
+        self.assertFalse(research.choose_parents([dict(a, context='x')], limit=1))
+        self.assertFalse(research.choose_parents([dict(a, admission={'status': 'research_review'})], limit=1))
+
+    def test_pending_or_admitted_family_waits(self):
+        a, b = parent('A'), parent('B', family='A')
+        for state in ('admitted', 'pending'):
+            b['admission'] = dict(status=state)
+            self.assertFalse(research.choose_parents([a, b], limit=3))
+        b['state'] = 'running'
+        self.assertFalse(research.choose_parents([a, b], limit=3))
+
+    def test_duplicate_and_budget(self):
+        a, b = parent('A'), parent('B')
+        with patch.object(research, 'inspect_request', return_value={'errors': []}):
+            with self.assertRaisesRegex(ValueError, 'Repeated'):
+                research.precheck([a, b], [], {})
+            with self.assertRaisesRegex(ValueError, 'Existing'):
+                research.precheck([a], [a], {})
+            with self.assertRaisesRegex(ValueError, 'Review'):
+                research.precheck([a], [dict(b, family='A', id=str(i)) for i in range(30)], {})
+
+    def test_guardrails(self):
+        a = parent('A')
+        with self.assertRaisesRegex(ValueError, 'controls'):
+            research.precheck([dict(a, settings={'delay': 0})], [], {})
+        with self.assertRaisesRegex(ValueError, 'Missing measured'):
+            research.precheck([dict(a, parent='X')], [parent('X')], {})
+        with self.assertRaisesRegex(ValueError, 'missing prediction'):
+            research.precheck([dict(a, prediction=' ')], [], {})
+
+    def test_exclusive_directory(self):
+        with TemporaryDirectory() as temp:
+            from brain_v5_session import run
+            with self.assertRaisesRegex(ValueError, 'dedicated V5'):
+                run(Path(temp), None)
+
+
+if __name__ == '__main__':
+    unittest.main()

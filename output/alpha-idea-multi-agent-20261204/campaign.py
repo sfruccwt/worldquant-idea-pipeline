@@ -91,7 +91,7 @@ def progress(jobs, baseline, slots, active_idea=None):
     submitted, pending = reserve.reference()
     live = {row['id'] for row in submitted} | {row['alpha'] for row in pending}
     prior = set(baseline['submitted'] + baseline['reserve'])
-    admitted = {job['alpha']: 'V4' for job in jobs
+    admitted = {job['alpha']: 'V5' if OPENING_STATE is None else 'V4' for job in jobs
                 if job.get('admission', {}).get('status') == 'admitted' and job['alpha'] in live - prior}
     shared = dict(admitted)
     target = TARGET
@@ -108,7 +108,7 @@ def progress(jobs, baseline, slots, active_idea=None):
     return {'at': research.now(), 'target': target, 'admitted': admitted, 'sharedAdmitted': shared,
             'targetReached': target is not None and len(shared) >= target, 'removedCombinations': len(removed),
             'netCampaignIncrease': len(admitted) - len(removed), 'slots': slots,
-            'activeIdea': active_idea, 'pipeline': 'V4.2',
+            'activeIdea': active_idea, 'pipeline': 'V5' if OPENING_STATE is None else 'V4.2',
             'prodLanes': PROD_LANES,
             'prodActive': [r['id'] for r in jobs if prod.occupies(r)],
             'fieldReviews': [r['id'] for r in jobs if r['state'] == 'field_review'],
@@ -660,7 +660,7 @@ def run(batch=None):
                     break
             if evaluate_admission(job, get, allow_platform_check=checking and time.time() >= next_check, jobs=jobs):
                 if job['admission']['status'] == 'admitted':
-                    print('ADMITTED', job['id'], job['alpha'], 'V4', flush=True)
+                    print('ADMITTED', job['id'], job['alpha'], view['pipeline'], flush=True)
                 dispatch.save(jobs)
         view = progress(jobs, baseline, slots, active_idea)
         enough = view['targetReached']
