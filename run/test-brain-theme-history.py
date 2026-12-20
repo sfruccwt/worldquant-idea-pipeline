@@ -113,6 +113,12 @@ class HistoryTest(TestCase):
         self.assertEqual(stats["lastTwoYears"], {"days": 0})
         self.assertEqual(stats["full"]["days"], 990)
         self.assertAlmostEqual(stats["full"]["r"], -1)
+        self.assertIsNone(stats["full"]["equalCapital"])
+        from statistics import mean, stdev
+        doubled = {k:2*v+1 for k,v in left.items()}
+        mixed = history.paired_windows(left, doubled, "2014-01-01", "2023-12-31")
+        expected = [(3*v+1)/2 for v in left.values()]
+        self.assertAlmostEqual(mixed["full"]["equalCapital"],252**.5*mean(expected)/stdev(expected))
         self.assertEqual(stats["yearsObserved"], 4)
         self.assertEqual(stats["yearsAhead"], 4)
 

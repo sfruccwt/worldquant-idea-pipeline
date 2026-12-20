@@ -115,9 +115,12 @@ def paired_windows(x, y, start, end):
             return row
         a, b = [x[d] for d in days], [y[d] for d in days]
         sx, sy = stdev(a), stdev(b)
+        equal = [(u+v)/2 for u, v in zip(a, b)]
+        volatility = stdev(equal)
         row.update(r=correlation(a, b) if sx and sy else None,
                    annualized=[sqrt(252)*mean(a)/sx if sx else None,
-                               sqrt(252)*mean(b)/sy if sy else None])
+                               sqrt(252)*mean(b)/sy if sy else None],
+                   equalCapital=sqrt(252)*mean(equal)/volatility if volatility else None)
         return row
 
     annual = defaultdict(float)

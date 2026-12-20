@@ -66,6 +66,50 @@ class RuntimeTest(unittest.TestCase):
         with self.assertRaises(PermissionError):
             rt.require_executor(self.folder,"dispatch")
 
+    def test_receipt_recovery_requires_the_original_trial(self):
+        self.release()
+        self.who="producer"
+        with self.assertRaises(PermissionError):
+            rt.require_executor(self.folder,"readback")
+        marker=rt.marker(rt.state())
+        rt.persist(self.folder/"checkpoint.json",dict(origin=marker,account="owner"))
+        with self.assertRaises(PermissionError):
+            rt.require_executor(self.folder,"readback")
+        past=(datetime.now(timezone.utc)-timedelta(minutes=1)).isoformat()
+        self.cfg["shutdown"]=dict(drainAt=past,pauseAt=past)
+        self.save()
+        for self.who in ("owner","analyst","unbound"):
+            with self.assertRaises(PermissionError):
+                rt.require_executor(self.folder,"readback")
+        self.who="producer"
+        for action in ("run","dispatch","POST /simulations","admit","resume"):
+            with self.assertRaises(PermissionError):
+                rt.require_executor(self.folder,action)
+        self.assertEqual(rt.require_executor(self.folder,"readback"),marker)
+        with patch.object(worker,"BANK",self.folder):
+            def api(path):
+                if path=="/simulations/s":
+                    return dict(at=rt.now(),status=200,path=path,body={"alpha":"a"})
+                self.assertEqual(path,"/alphas/a")
+                return dict(status=200,body={"id":"a","author":"owner","is":{"checks":[]}})
+            w=worker.Worker(self.folder,api,marker)
+            w.jobs=[dict(id="test",state="running",simulation="/simulations/s",dispatch=dict(status=201)),
+                    dict(id="queue",state="queued")]
+            rt.persist(self.folder/"catalog.json",dict(body=[]))
+            live=dict(start=rt.state()["release"]["start"],producer="producer",origin=marker)
+            with patch.object(w.trials,"current",return_value=live), \
+                    patch.object(worker.lib,"simulation_poll_wait",return_value=0), \
+                    patch.object(worker.time,"sleep"):
+                w.readback()
+            self.assertEqual([j["state"] for j in w.jobs],["unreviewed_tail","not_dispatched"])
+            self.assertEqual(rt.read(self.folder/"checkpoint.json")["admitted"],[])
+            w.jobs[0]["state"]="uncertain"
+            with patch.object(w.trials,"current",return_value=live), self.assertRaises(RuntimeError):
+                w.readback()
+        rt.persist(self.folder/"checkpoint.json",dict(origin={}))
+        with self.assertRaises(PermissionError):
+            rt.require_executor(self.folder,"readback")
+
     def test_hold_and_unfinished(self):
         self.release()
         with self.assertRaises(ValueError):

@@ -74,6 +74,29 @@ class TransportTest(unittest.TestCase):
             api("/simulations", "OPTIONS")
             self.assertEqual([c["method"] for c in self.calls], ["GET", "OPTIONS"])
 
+    def test_readback_uses_original_receipts(self):
+        self.guard.return_value = {"cycle": 3}
+        path = "/simulations/test"
+        job = dict(state="running", origin={"cycle":3}, simulation=path,
+                   dispatch=dict(status=201,headers={"location":"https://example.org"+path}))
+        target = self.folder/"results-state.json"
+        write(target, [job])
+        with transport.Transport(self.folder, readback=True) as api:
+            self.guard.assert_called_once_with(self.folder, "readback")
+            api(path)
+            for req in [("/simulations", "POST"), ("/simulations","OPTIONS"),
+                        ("/simulations/other",), ("/users/self/themes",), ("/alphas/a",)]:
+                with self.assertRaises(PermissionError):
+                    api(*req)
+            job.update(state="detail", alpha="a", progress=dict(path=path,status=200,body={"alpha":"a"}))
+            write(target,[job])
+            api("/alphas/a")
+            for edit in [dict(origin={"cycle":1}),dict(alpha="b"),dict(simulation="/simulations/y")]:
+                write(target,[dict(job,**edit)])
+                with self.assertRaises(PermissionError):
+                    api("/alphas/a")
+        self.assertEqual([c["path"] for c in self.calls],[path,"/alphas/a"])
+
     def test_refuse_before_connecting(self):
         self.guard.side_effect = PermissionError("not assigned")
         with self.assertRaises(PermissionError):

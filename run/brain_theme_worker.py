@@ -488,15 +488,46 @@ class Worker:
         self.save("completed")
 
 
-def execute(folder):
-    marker=rt.require_executor(folder,"run")
+    def readback(self):
+        """Finish original receipt reads after dispatch closes. No admission or new work."""
+        check=read(self.folder/"checkpoint.json")
+        trial=self.trials.current()
+        if (check["origin"]!=self.marker or trial["origin"]!=self.marker
+                or trial["producer"]!=rt.actor() or self.grant["start"]!=trial["start"]):
+            raise PermissionError("No open trial for this executor")
+        self.account=check["account"]
+        self.catalog=read(self.folder/"catalog.json")
+        self.controls=read(self.folder/"controls.json",{})
+        while True:
+            if any(j["state"] in ("uncertain","sending") for j in self.jobs):
+                self.save("reconcile")
+                raise RuntimeError("Reconcile unknown dispatch receipts before readback")
+            if not any(j["state"] in ("running","detail") for j in self.jobs):
+                break
+            self.poll()
+            time.sleep(.6)
+        for j in self.jobs:
+            if j["state"]=="queued":
+                j["state"]="not_dispatched"
+            elif j["state"]=="assess":
+                j["state"]="unreviewed_tail"
+        self.save("completed")
+
+
+def execute(folder, *, readback=False):
+    marker=rt.require_executor(folder,"readback" if readback else "run")
     with (folder/"worker.lock").open("a+b") as lock:
         msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
-        if read(folder/"checkpoint.json",{}).get("phase")=="completed":
+        if not readback and read(folder/"checkpoint.json",{}).get("phase")=="completed":
             raise ValueError("Already closed")
-        with Transport(folder) as api:
-            worker=Worker(folder,api,marker)
-            worker.run()
+        worker=Worker(folder,Transport(folder,readback=readback),marker)
+        if readback:
+            worker.trials.current()
+        with worker.api:
+            if readback:
+                worker.readback()
+            else:
+                worker.run()
         worker.trials.close()
 
 
@@ -504,6 +535,7 @@ def main():
     cli=argparse.ArgumentParser()
     cmds=cli.add_subparsers(dest="command",required=True)
     cmds.add_parser("run")
+    cmds.add_parser("readback")
     for action in ("batch","lookup","review","pair"):
         sub=cmds.add_parser(action)
         sub.add_argument("input",type=Path)
@@ -514,8 +546,8 @@ def main():
     if not grant:
         cli.error("No released experiment")
     folder=rt.OUTPUT/grant["folder"]
-    if args.command=="run":
-        execute(folder)
+    if args.command in ("run","readback"):
+        execute(folder,readback=args.command=="readback")
     else:
         print(queue(folder,args.command,read(args.input),getattr(args,"target",None)))
 

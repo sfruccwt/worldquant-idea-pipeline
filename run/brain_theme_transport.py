@@ -1,5 +1,6 @@
 """Single-page Theme transport using the workspace's BRAIN file runner."""
 import os
+import re
 from pathlib import Path
 import subprocess
 import time
@@ -11,7 +12,8 @@ from brain_theme_trial import read, write
 class Transport:
     """Only the bound experiment worker may connect or send a simulation."""
 
-    def __init__(self, folder):
+    def __init__(self, folder, *, readback=False):
+        self.readback = readback
         self.folder = Path(folder).resolve()
         self.command = self.folder / "command.json"
         self.cleanup = self.folder / "browser-cleanup.json"
@@ -19,7 +21,7 @@ class Transport:
 
     def __enter__(self):
         from brain_theme_runtime import require_executor
-        require_executor(self.folder, "run")
+        self.marker = require_executor(self.folder, "readback" if self.readback else "run")
         root = self.folder.parent.parent
         node = root.parent / "research-reach/runtime/node/node.exe"
         runner = root / "run/brain-factor-library-runner.mjs"
@@ -44,8 +46,29 @@ class Transport:
                 self.close()
             raise
 
+    def accepted_paths(self):
+        """Restrict recovery to a receipt and the Alpha it identifies."""
+        for job in read(self.folder / "results-state.json"):
+            dispatch = job.get("dispatch") or {}
+            if job.get("origin") != self.marker or dispatch.get("status") != 201:
+                continue
+            path = urlsplit(dispatch["headers"]["location"]).path
+            if job.get("simulation") != path or not re.fullmatch(r"/simulations/[A-Za-z0-9_-]+", path):
+                continue
+            if job["state"] == "running":
+                yield path
+            elif job["state"] == "detail":
+                receipt = job.get("progress") or {}
+                alpha = job.get("alpha", "")
+                if (receipt.get("path") == path and receipt.get("status") == 200
+                        and re.fullmatch(r"[A-Za-z0-9_-]+", alpha)
+                        and (receipt.get("body") or {}).get("alpha") == alpha):
+                    yield "/alphas/" + alpha
+
     def __call__(self, path, method="GET", body=None):
         from brain_theme_runtime import require_executor
+        if self.readback and (method != "GET" or body is not None or path not in self.accepted_paths()):
+            raise PermissionError("Only the original simulation and its detail may be retrieved")
         route = urlsplit(path).path.rstrip("/")
         if (not path.startswith("/") or path.startswith("//")
                 or route.endswith(("/check", "/submit"))

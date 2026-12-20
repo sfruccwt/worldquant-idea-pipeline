@@ -92,6 +92,12 @@ def view(s):
                     require_executor(folder,'status')
                 except PermissionError as exc:
                     data['next']=str(exc)
+                    try:
+                        require_executor(folder,'readback')
+                    except PermissionError:
+                        pass
+                    else:
+                        data['next']='已停派。如运行中断，确认原进程退出后用 readback 收回已有回执。'
                 else:
                     data.update(next='执行已登记的独立实验，只在授权目录和期限内工作。',production=True)
     if r=='researcher':
@@ -164,9 +170,15 @@ def permission(folder,action,research=False):
     if not in_scope(alloc,grant) or (target/'STOP').exists():
         deny(action,'本轮已停止或名额越界。',s)
     drain,end=window(alloc,grant)
-    starting = action not in ('admit','review','resume')
-    if (starting and not alloc['slots']) or datetime.now(timezone.utc).timestamp()>=(drain if starting else end):
-        deny(action,'超出派发或复核时段。',s)
+    current=datetime.now(timezone.utc).timestamp()
+    if action=='readback':
+        check=read(target/'checkpoint.json',{})
+        if role(s)!='executor' or (alloc['slots'] and current<drain) or check.get('origin')!=marker(s):
+            deny(action,'仅原执行者可在停派后收回本轮已有回执。',s)
+    else:
+        starting = action not in ('admit','review','resume')
+        if (starting and not alloc['slots']) or current>=(drain if starting else end):
+            deny(action,'超出派发或复核时段。',s)
     if clean_version()!=grant['version']:
         deny(action,'版本与发布时的 Git 提交不同。',s)
     return marker(s)
