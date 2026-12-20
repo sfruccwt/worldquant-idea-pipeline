@@ -105,6 +105,33 @@ class Pairs(unittest.TestCase):
             build({'legs': ['x','y'], 'id': 'T'}, {'x': {'formula':'d=close;d'},'y':{'formula':'d=open;d'}})
 
 
+class Panel(unittest.TestCase):
+    def test_different_windows(self):
+        import pandas as pd
+        from brain_v5_panel import compare
+        days = pd.bdate_range('2018-01-01','2023-12-31')
+        x = pd.Series(range(len(days)), index=days, dtype=float)
+        y = -x.copy()
+        y.loc[:'2019'] += 1000
+        recent = dict(group='submitted', days=len(x.loc['2020':]), r=-1)
+        self.assertAlmostEqual(compare(x, y, recent), -1)
+        self.assertAlmostEqual(compare(x, y, dict(group='reserve', days=len(x), r=x.corr(y))), x.corr(y))
+        with self.assertRaises(ValueError):
+            compare(x, y, dict(recent, r=.42))
+
+    def test_direction(self):
+        import pandas as pd
+        from brain_v5_panel import compare
+        days = pd.bdate_range('2022-01-01','2023-12-31')
+        x = pd.Series(range(len(days)), index=days, dtype=float)
+        p = dict(group='reserve', comparable=True, candidateSharpe=2., counterpartSharpe=2.3, days=len(x), r=1.)
+        self.assertAlmostEqual(compare(x, x, p), 1)
+        with self.assertRaises(ValueError):
+            compare(x, x, dict(p, group='submitted'))
+        with self.assertRaises(ValueError):
+            compare(x, x, dict(p, comparable=False))
+
+
 class Ledger(unittest.TestCase):
     def test_hourly_count(self):
         from datetime import datetime, timezone, timedelta
