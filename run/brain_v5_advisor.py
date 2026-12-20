@@ -432,7 +432,10 @@ def evaluate(job, get, port, allow):
         return True
 
     if job['role']=='control':
-        return finish('control','预先指定的机制对照')
+        from brain_v5_late import read_control_curves
+        finish('control','预先指定的机制对照')
+        read_control_curves(port.HERE, [job], port.research, only=job['id'])
+        return True
     if job['state']!='complete' or not job.get('simulation') or (job.get('dispatch') or {}).get('status')!=201:
         return finish('historical','历史回执不计新增')
     if not previous.get('coexistenceChecked'):

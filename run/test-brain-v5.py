@@ -605,6 +605,26 @@ class Advisor(unittest.TestCase):
             late.step(None,[],now,current=[waiting])
             call.assert_not_called()
 
+    def test_control_panel_at_completion_never_runs_another_simulation(self):
+        import brain_v5_advisor as a
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        with TemporaryDirectory() as temp:
+            d=Path(temp)
+            (d/'control-pnl.json').write_text('["T","OTHER"]',encoding='utf8')
+            port=SimpleNamespace(HERE=d,save=Mock(),research=Mock())
+            job=dict(id='T',alpha='A',detail=dict(id='A'),state='complete',role='control',
+                     dispatch=dict(status=201))
+            port.research.get.return_value=dict(path='/alphas/A/recordsets/daily-pnl',status=200,
+                body=dict(schema=dict(name='daily-pnl'),records=[['2018-01-02',42]]))
+            forbidden=Mock(side_effect=AssertionError('No admission request for controls'))
+            self.assertTrue(a.evaluate(dict(job,id='B'),forbidden,port,True))
+            port.research.get.assert_not_called()
+            self.assertTrue(a.evaluate(job,forbidden,port,True))
+            self.assertEqual(job['admission']['status'],'control')
+            port.research.get.assert_called_once_with('/alphas/A/recordsets/daily-pnl')
+            self.assertEqual(port.research.write.call_args.args[0],d/'late/curve-A.json')
+
     def test_delayed_control_curves_requested_once_in_the_trial(self):
         import json
         from types import SimpleNamespace

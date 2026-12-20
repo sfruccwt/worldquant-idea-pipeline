@@ -27,11 +27,13 @@ def eligible(row):
             and not row.get('advisorTimeout') and advisor.validate_new(row))
 
 
-def read_control_curves(folder, source, research):
+def read_control_curves(folder, source, research, only=None):
     """Collect daily PnL for specified finished controls without adding them to the reserve."""
     names = read(folder / 'control-pnl.json', [])
-    if not names:
+    if not names or (only is not None and only not in names):
         return
+    if only is not None:
+        names = [only]
     jobs = {r['id']:r for r in source}
     out = folder / 'late'
     out.mkdir(exist_ok=True)
