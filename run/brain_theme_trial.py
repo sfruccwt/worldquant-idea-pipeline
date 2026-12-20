@@ -3,6 +3,7 @@ import argparse
 from copy import deepcopy
 from collections import Counter
 from datetime import datetime, timezone
+import importlib.util
 import json
 from functools import lru_cache
 from pathlib import Path
@@ -16,10 +17,10 @@ def read(path):
     return json.loads(Path(path).read_text(encoding="utf-8-sig"))
 
 
-def write(path, data):
-    temp = path.with_suffix(".tmp")
-    temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    temp.replace(path)
+spec = importlib.util.spec_from_file_location("polling", Path(__file__).with_name("brain-factor-library.py"))
+lib = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(lib)
+write = lib.write
 
 
 def now():

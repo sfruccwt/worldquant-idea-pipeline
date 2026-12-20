@@ -88,6 +88,20 @@ class RuntimeTest(unittest.TestCase):
         self.assertAlmostEqual(worker.pc_due(history[:2],base+91)[0]-base,165,places=4)
         self.assertAlmostEqual(worker.pc_due([attempt(0,80)],base)[0]-base,80,places=4)
 
+    def test_retry_local_command_replacement(self):
+        target=self.folder/"command.json"
+        real=Path.replace
+        calls=[]
+        def replace(path,dest):
+            calls.append(dest)
+            if len(calls)==1:
+                raise PermissionError("File in use")
+            return real(path,dest)
+        with patch.object(Path,"replace",replace):
+            trial.write(target,dict(id="one"))
+        self.assertEqual(calls,[target,target])
+        self.assertEqual(rt.read(target),dict(id="one"))
+
     def test_full_cycle(self):
         example=runpy.run_path(str(Path(__file__).with_name("test-brain-theme.py")))["ThemeTest"]()
         example.setUp()
@@ -105,7 +119,7 @@ class RuntimeTest(unittest.TestCase):
             elif path=="/users/self/themes":
                 obj=example.catalog
             elif path.startswith("/data-fields/"):
-                obj=dict(id="test_input")
+                obj=dict(id="test_input",data=[dict(region="AAA",delay=1,universe="POOL")])
             elif path=="/simulations":
                 self.assertEqual(method,"POST")
                 return dict(example.job["dispatch"],at=rt.now())

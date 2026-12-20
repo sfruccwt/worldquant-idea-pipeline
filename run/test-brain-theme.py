@@ -234,7 +234,8 @@ class ThemeTest(unittest.TestCase):
         calls = []
         def get(path):
             calls.append(path)
-            return dict(status=200, body={"id": "test_input"})
+            return dict(status=200, body={"id": "test_input", "data": [
+                dict(region=r, delay=1, universe="POOL") for r in ("AAA", "BBB")]})
         send, hold = theme.select([self.job, second, other], [], [request("CCC")], get, 3,
                                   self.catalog, at(0))
         self.assertEqual(send, [self.job, second, other])
@@ -253,8 +254,27 @@ class ThemeTest(unittest.TestCase):
         self.assertFalse(theme.select([other], [], [], lambda p: dict(status=404), 3,
                                       self.catalog, at(0))[0])
 
+    def test_fields_require_one_row_with_full_scope(self):
+        # Every requested value exists separately, never together in one row.
+        rows = [dict(region="AAA", delay=0, universe="POOL"),
+                dict(region="AAA", delay=1, universe="OTHER"),
+                dict(region="BBB", delay=1, universe="POOL")]
+        def get(path):
+            return dict(status=200, body=dict(id="test_input", data=rows))
+        other = copy.deepcopy(self.job)
+        other["id"] = "local"
+        other["request"]["settings"]["region"] = "BBB"
+        other["binding"]["region"] = "BBB"
+        jobs = [self.job, dict(self.job, id="shared"), other]
+        send, hold = theme.select(jobs, [], [], get, 2, self.catalog, at(0))
+        self.assertEqual(send, [other])
+        self.assertEqual(hold, {j["id"]: "outside_coverage:test_input" for j in jobs[:2]})
+        rows.clear()
+        self.assertFalse(theme.select(jobs, [], [], get, 2, self.catalog, at(0))[0])
+
     def test_unconfirmed_shared_input(self):
-        for status, body in ((200, {"id": "different"}), (429, None), (404, None)):
+        for status, body in ((200, {"id": "different"}), (200, {"id": "test_input"}),
+                             (429, None), (404, None)):
             jobs = [self.job, dict(self.job, id="second")]
             send, hold = theme.select(jobs, [], [], lambda _: dict(status=status, body=body),
                                       2, self.catalog, at(0))

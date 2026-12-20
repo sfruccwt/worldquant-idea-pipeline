@@ -2,7 +2,6 @@
 import argparse
 from collections import Counter
 from datetime import datetime
-import importlib.util
 import json
 import msvcrt
 from pathlib import Path
@@ -13,12 +12,9 @@ import brain_theme as theme
 import brain_theme_runtime as rt
 from brain_theme_research import prod, simulation, pnl
 from brain_theme_transport import Transport
-from brain_theme_trial import Trials, curves, references
+from brain_theme_trial import Trials, curves, lib, references, write
 
-spec = importlib.util.spec_from_file_location("polling", rt.CODE / "run/brain-factor-library.py")
-lib = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(lib)
-read, write, now = rt.read, lib.write, rt.now
+read, now = rt.read, rt.now
 BANK = rt.OUTPUT / "alpha-submit-ready-40-20261121"
 LIVE = {"sending", "uncertain", "running", "detail"}
 PC_LOOKS = (30, 60, 165, 465)
@@ -161,8 +157,12 @@ class Worker:
         if path==theme.CATALOG and response["status"]==200 and isinstance(response["body"], list):
             self.catalog, self.catalog_at = response, time.time()
             write(self.folder/"catalog.json",response)
-        if path.startswith("/data-fields/") and response["status"] in (200,404):
-            self.field_cache[path] = response
+        if path.startswith("/data-fields/"):
+            body = response.get("body")
+            if response["status"] == 404 or (response["status"] == 200 and isinstance(body, dict)
+                    and body.get("id") == urlsplit(path).path.split("/")[-1]
+                    and isinstance(body.get("data"), list)):
+                self.field_cache[path] = response
         return response
 
     def roster(self):
@@ -286,7 +286,7 @@ class Worker:
         selected,hold=theme.select(queued,running,measured,self.get,slots,catalog["body"],now())
         for j in queued:
             reason=hold.get(j["id"],"")
-            if reason.startswith(("unknown_field:","refresh_theme")):
+            if reason.startswith(("unknown_field:","outside_coverage:","refresh_theme")):
                 j.update(state="unavailable",reason=reason)
             if reason.startswith("field_pending:"):
                 self.pause=time.time()+60
@@ -436,6 +436,8 @@ class Worker:
         for j in self.jobs:
             if j["state"]=="queued":
                 j["state"]="not_dispatched"
+            elif j["state"]=="assess" and j.get("completedAt") and seconds(j["completedAt"])>=end:
+                j["state"]="late_control" if j["role"]=="control" else "late_result"
         self.save("completed")
 
 

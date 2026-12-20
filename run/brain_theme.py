@@ -138,9 +138,15 @@ def select(registered, running, measured, get, slots, themes, when):
                 hold[pid] = "unknown_field:" + field
                 break
             body = receipt.get("body")
-            if receipt["status"] != 200 or not isinstance(body, dict) or body.get("id") != field:
+            if (receipt["status"] != 200 or not isinstance(body, dict)
+                    or body.get("id") != field or not isinstance(body.get("data"), list)):
                 hold[pid] = "field_pending:" + field
                 return send, hold
+            # The detail endpoint can return every market even for a scoped query.
+            if not any((row.get("region"), row.get("delay"), row.get("universe")) == key[:3]
+                       for row in body["data"]):
+                hold[pid] = "outside_coverage:" + field
+                break
         else:
             send.append(proposal)
     return send, hold
