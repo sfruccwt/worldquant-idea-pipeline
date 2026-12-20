@@ -103,13 +103,21 @@ def final_read(rows, others, now):
     """One delayed observation of the last missing value in an otherwise idle queue."""
     import brain_check_queue as checks
     options = []
+    all_rows = [*rows, *others]
+    last_idle = max(((row.get('finalRecovery') or {}).get('idleAt', 0)
+                     for row in all_rows), default=0)
     for row in rows:
         history = row.get('checkHistory', [])
         state = row['admission']['status']
-        if not history or row.get('advisorTimeout') or state not in ('advisor_deferred','correlation_review'):
+        if not history or row.get('finalRecovery') or state not in ('advisor_deferred','correlation_review'):
             continue
         last = max(checks.seconds(history[-1]['at']), row['admission'].get('expiredAt', 0))
         obs = row.get('delayedRead')
+        if row.get('advisorTimeout'):
+            # Without new work there may be no independent receipt to signal a recovery.
+            if (obs or state != 'advisor_deferred' or now - max(last, last_idle) < 7200
+                    or advisor.blocked_measurement(row['alpha'], history)):
+                continue
         if obs:
             if (state == 'correlation_review' and obs['index'] == len(history)-1
                     and checks.blank(history[-1]) and now - last >= advisor.FULL_RETRY):
@@ -125,7 +133,6 @@ def final_read(rows, others, now):
     if not options:
         return None
     stamp, _, selected, url = min(options, key=lambda t:t[:2])
-    all_rows = [*rows, *others]
     for row in all_rows:
         if (row.get('admission') or {}).get('status') == 'pending' or row.get('state') == 'pending':
             return None
@@ -194,6 +201,15 @@ class LateReviews:
         if not option:
             return
         job, url = option
+        if job.get('advisorTimeout'):
+            # Spend the same two-read budget, starting with a fresh local coexistence check.
+            job['finalRecovery'] = dict(start=job.pop('advisorStarted'), idleAt=now,
+                                        service=url.rsplit('/',1)[-1], index=len(job['checkHistory']),
+                                        admission=job['admission'])
+            job['admission'] = dict(status='pending', alpha=job['alpha'], reason='复核当前名单')
+            job['checkDue'] = 0
+            self.save(self.owners[job['alpha']])
+            return
         receipt = get(url)
         h = advisor.check_event(job['alpha'], receipt, self.port, now)
         job['checkHistory'].append(h)

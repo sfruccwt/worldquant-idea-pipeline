@@ -1025,6 +1025,58 @@ class Advisor(unittest.TestCase):
         row['checkHistory'][-1]['retryAfter']=4000
         self.assertIsNone(final_read([row], [], now))
 
+    def test_idle_review_after_two_timeouts_observes_queue_and_item_delays(self):
+        from brain_v5_late import final_read
+        from brain_check_queue import seconds
+        now = seconds('2026-03-01T02:05:00Z')
+        row = dict(self.final_sample(), advisorTimeout={'start':1})
+        self.assertIsNone(final_read([row],[], now-1))
+        self.assertEqual(final_read([row],[], now),(row,self.single('prod')['path']))
+        self.assertIsNone(final_read([row],[dict(state='pending')],now))
+        recent = dict(checkHistory=[dict(at='2026-03-01T01:35:01Z')])
+        self.assertIsNone(final_read([row],[recent],now))
+        self.assertIsNone(final_read([row],[dict(finalRecovery={'idleAt':now-7199})],now))
+        row['admission']['expiredAt']=now-7150
+        self.assertIsNone(final_read([row],[],now))
+        row['checkHistory'][-1]['retryAfter']=9000
+        self.assertIsNone(final_read([row],[],now+100))
+
+    def test_idle_review_requires_exactly_one_unresolved_number(self):
+        from brain_v5_late import final_read
+        from brain_check_queue import seconds
+        now = seconds('2026-03-01T04:05:00Z')
+        row = dict(self.final_sample(),advisorTimeout={'start':1})
+        for other in (dict(self.final_sample(dict(SELF_CORRELATION='ERROR')),advisorTimeout={'start':1}),
+                      dict(row,delayedRead={'index':1}),dict(row,finalRecovery={'index':2})):
+            self.assertIsNone(final_read([other],[],now))
+        row['checkHistory'][-1]['response']=self.single('prod',.73)
+        self.assertIsNone(final_read([row],[],now))
+
+    def test_idle_review_rechecks_current_holdings_and_shares_last_attempt(self):
+        import brain_v5_advisor as a
+        from brain_v5_late import LateReviews,final_read
+        from brain_check_queue import seconds
+        from unittest.mock import Mock
+        now = seconds('2026-03-01T03:00:00Z')
+        row = dict(self.final_sample(),advisorTimeout={'start':1})
+        old, get = row['admission'], Mock()
+        late = LateReviews([],None)
+        late.rows=[row]
+        late.owners={'X':'proof'}
+        late.save=Mock()
+        late.observe(get,[],now)
+        get.assert_not_called()
+        late.save.assert_called_once_with('proof')
+        self.assertNotIn('advisorStarted',row)
+        self.assertFalse(row['admission'].get('coexistenceChecked'))
+        self.assertEqual(late.pending(),[row])
+        self.assertEqual(row['finalRecovery']['index'],2)
+        self.assertEqual(row['finalRecovery']['service'],'prod')
+        self.assertEqual(row['finalRecovery']['idleAt'],now)
+        row['admission']=old
+        self.assertFalse(a.resume_after_recovery([row]))
+        self.assertIsNone(final_read([row],[],now+9000))
+
     def test_closed_economic_veto_blocks_recovery_but_preserves_prior_observations(self):
         import json
         from brain_v5_late import LateReviews

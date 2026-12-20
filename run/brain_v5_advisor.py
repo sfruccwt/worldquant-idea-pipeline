@@ -259,7 +259,7 @@ def resume_after_recovery(jobs, previous=()):
         final = remaining_correlation(row)
         exhausted = bool(row.get('advisorTimeout'))
         if exhausted:
-            # No third full review. A later successful service can finish just one missing number.
+            # A later successful service can finish just the one missing number.
             if (not final or final != admission.get('next') or row.get('delayedRead')
                     or not any(e['response']['path'] == final and checks.blank(e) for e in history)):
                 continue
