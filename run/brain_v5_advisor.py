@@ -242,20 +242,31 @@ def expire_checks(jobs, now):
 
 
 def resume_after_recovery(jobs, previous=()):
-    """Recheck a timeout once, only after another ID confirms that endpoint works."""
+    """Spend each new service observation on one timeout, preferring the final missing item."""
     import brain_check_queue as checks
-    reopened = []
+    rows = [*jobs, *previous]
+    used = {(r['advisorTimeout'].get('service'), r['advisorTimeout']['recoveredAt'])
+            for r in rows if 'recoveredAt' in (r.get('advisorTimeout') or {})}
+    choices = []
     for row in jobs:
         admission = row.get('admission') or {}
         if admission.get('status') != 'advisor_deferred' or row.get('advisorTimeout'):
             continue
         last = max(checks.seconds(row['checkHistory'][-1]['at']), admission.get('expiredAt', 0))
-        recovered = max(recovery_time([*jobs, *previous], row['alpha'], service)
-                        for service in recovery_endpoints(row))
-        if recovered <= last:
+        for service in recovery_endpoints(row):
+            at = recovery_time(rows, row['alpha'], service)
+            if at <= last or (service, at) in used or (None,at) in used:
+                continue
+            final = remaining_correlation(row)
+            choices.append((not final, last, row['id'], -at, service, row))
+    reopened = []
+    for _, last, _, neg, service, row in sorted(choices, key=lambda item:item[:-1]):
+        at = -neg
+        if row.get('advisorTimeout') or (service,at) in used:
             continue
-        row['advisorTimeout'] = dict(start=row.pop('advisorStarted'), end=last,
-                                     admission=admission, recoveredAt=recovered)
+        used.add((service,at))
+        row['advisorTimeout'] = dict(start=row.pop('advisorStarted'), end=last, service=service,
+                                     admission=row['admission'], recoveredAt=at)
         row['admission'] = dict(status='pending', alpha=row['alpha'], reason='复核当前名单')
         row['checkDue'] = 0
         reopened.append(row['id'])
@@ -263,15 +274,16 @@ def resume_after_recovery(jobs, previous=()):
 
 
 def recent_turnaround(rows, now):
-    """Use a short next poll only when a real correlation came back recently."""
+    """A direct measurement on one endpoint says nothing about the other two."""
     import brain_check_queue as checks
+    measured = set()
     for row in rows:
         for event in reversed(row.get('checkHistory', [])):
             if checks.seconds(event['at']) <= now - 600:
                 break
             if event.get('status') == 200 and event.get('values'):
-                return True
-    return False
+                measured.add(event['response']['path'].rsplit('/',1)[-1])
+    return measured
 
 
 def production_leads(rows, now):
@@ -295,11 +307,27 @@ def production_leads(rows, now):
             if alpha not in latest or stamp > latest[alpha][0]:
                 latest[alpha] = stamp, stalled
             break
-    recent = sorted(latest.values(), reverse=True)[:2]
-    return len(recent) == 2 and all(delayed for _, delayed in recent)
+    recent = sorted(latest, key=lambda a:latest[a][0], reverse=True)[:2]
+    if len(recent) != 2 or not all(latest[a][1] for a in recent):
+        return False
+    stalled_prod = set()
+    for row in rows:
+        alpha = row.get('alpha')
+        if alpha not in recent:
+            continue
+        for event in reversed(row.get('checkHistory', [])):
+            at = checks.seconds(event['at'])
+            if at < now - 3600:
+                break
+            if event['response'].get('path') == path(alpha,PC):
+                if correlation(alpha,PC,event['response']) is not None:
+                    return True
+                if checks.blank(event):
+                    stalled_prod.add(alpha)
+    return len(stalled_prod) < 2
 
 
-def route_options(row, now, responsive=False, lead=False):
+def route_options(row, now, responsive=(), lead=False):
     """Collect an independent prod result during a slow full check or self check."""
     import brain_check_queue as checks
     alpha = row['alpha']
@@ -330,6 +358,11 @@ def route_options(row, now, responsive=False, lead=False):
                         for x in responses) for key in ENDPOINT)
             and not any(correlation(alpha, key, x) is not None for x in responses for key in ENDPOINT)):
         routes.append(path(alpha))
+    service = (row.get('advisorTimeout') or {}).get('service')
+    if service in ENDPOINT.values() and routes[0] != primary:
+        target = path(alpha, next(name for name, suffix in ENDPOINT.items() if suffix == service))
+        if target in routes:
+            routes = [target]
     options = []
     for url in routes:
         polls = [h for h in history if h['response'].get('path') == url]
@@ -341,7 +374,7 @@ def route_options(row, now, responsive=False, lead=False):
                 delay = 120
             elif checks.blank(last):
                 # The check continues computing across requests. Poll the same URL sparingly.
-                if responsive and len(prior) == 1:
+                if url.rsplit('/',1)[-1] in responsive and len(prior) == 1:
                     delay = 40
                 elif screening and not checks_sent and len(prior) == 1:
                     delay = 90

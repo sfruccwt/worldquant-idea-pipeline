@@ -707,6 +707,47 @@ class Advisor(unittest.TestCase):
                     checkHistory=[event(full),event(failed)],advisorStarted=1,
                     admission=dict(status='advisor_deferred',next=failed['path']))
 
+    def test_one_recovery_precedes_other_pending_services(self):
+        import brain_v5_advisor as a
+        from brain_check_queue import seconds
+        from copy import deepcopy
+        first = self.final_sample(dict(SELF_CORRELATION='ERROR'))
+        first['admission']['next']=a.path('X',a.SC)
+        final = self.final_sample()
+        final['alpha']='F'
+        final['id']='Z'
+        final['admission']['next']=a.path('F',a.PC)
+        for event in final['checkHistory']:
+            r=event['response']
+            r['path']=r['path'].replace('/X/','/F/')
+        def live(at):
+            raw=dict(self.single('prod'),at=at,path=a.path('Y',a.PC))
+            return dict(alpha='Y',checkHistory=[dict(response=raw,at=at,status=200)])
+        one = live('2026-03-01T01:00:00Z')
+        self.assertEqual(a.resume_after_recovery([first,final],[one]),['Z'])
+        self.assertFalse(a.resume_after_recovery([first],[one,deepcopy(final)]))
+        two = live('2026-03-01T01:10:00Z')
+        self.assertEqual(a.resume_after_recovery([first],[two,final]),['trial'])
+        now=seconds('2026-03-01T01:15:00Z')
+        self.assertEqual([t[2] for t in a.route_options(first,now)],[a.path('X',a.PC)])
+        raw=dict(self.single('prod'),at='2026-03-01T01:15:00Z')
+        first['checkHistory'].append(dict(response=raw,at=raw['at'],status=200))
+        self.assertEqual([t[2] for t in a.route_options(first,now+61)],[a.path('X',a.SC)])
+
+    def test_two_stalled_direct_measurements_revert_to_full_check_first(self):
+        import brain_v5_advisor as a
+        from brain_check_queue import seconds
+        def prior(alpha):
+            full=dict(self.full(SELF_CORRELATION='ERROR',PROD_CORRELATION='PENDING'),path=a.path(alpha))
+            blank=dict(self.single('prod'),path=a.path(alpha,a.PC),body='')
+            return dict(alpha=alpha,checkHistory=[dict(at=r['at'],response=r,status=200)
+                                                  for r in (full,blank)])
+        x,y = prior('A'),prior('B')
+        now=seconds('2026-03-01T00:10:00Z')
+        self.assertFalse(a.production_leads([x,y],now))
+        x['checkHistory'][-1]['response']['body']=self.single('prod')['body']
+        self.assertTrue(a.production_leads([x,y],now))
+
     def test_delayed_read_only_for_idle_last_measurement(self):
         from brain_v5_late import final_read
         from brain_check_queue import seconds
@@ -866,7 +907,10 @@ class Advisor(unittest.TestCase):
         result = dict(at=raw['at'],response=self.single(),values={a.SC:.61},status=200)
         self.assertTrue(a.recent_turnaround([dict(checkHistory=[result])],t+60))
         self.assertFalse(a.recent_turnaround([dict(checkHistory=[result])],t+660))
-        self.assertIn(raw['path'],[x[2] for x in a.route_options(row,t+50,True)])
+        quick = a.recent_turnaround([dict(checkHistory=[result])],t+60)
+        self.assertEqual(quick,{'self'})
+        self.assertNotIn(raw['path'],[x[2] for x in a.route_options(row,t+50,quick)])
+        self.assertIn(raw['path'],[x[2] for x in a.route_options(row,t+50,{'check'})])
 
     def test_try_full_again_only_if_both_direct_results_are_missing(self):
         import brain_v5_advisor as a
