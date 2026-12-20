@@ -40,3 +40,10 @@
 !/output/alpha-idea-independent-20261122/
 /output/alpha-idea-independent-20261122/*
 !/output/alpha-idea-independent-20261122/dispatch.py
+
+!/run/brain_theme.py
+!/run/brain_theme_research.py
+!/run/brain_theme_trial.py
+!/run/test-brain-theme.py
+!/docs/Theme研究管线.md
+!/README.md

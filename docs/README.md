@@ -2,6 +2,8 @@
 
 基于经济想法的 Alpha 因子挖掘管线，使用 [WorldQuant BRAIN](https://platform.worldquantbrain.com/) 进行模拟回测和研究迭代。
 
+[限时 Theme 研究分支](Theme研究管线.md) 记录当期主题的筛选、研究入库与独立试验口径。
+
 ## Motivation
 
 我们希望探索怎样将经济学研究中的想法、对股票市场的观察以及对数据含义的理解，转化为有经济逻辑、可检验的选股信号，并在 WorldQuant BRAIN 上持续验证和改进这些信号。
