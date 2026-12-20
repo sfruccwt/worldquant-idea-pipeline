@@ -41,6 +41,18 @@ class Research(unittest.TestCase):
         a['admission'] = {}
         self.assertEqual(research.outcome(a), 'waiting_local')
 
+    def test_new_arrival_reopens_only_conflicts(self):
+        rows = [dict(parent(k), alpha=k, checkDue=20,
+                     admission=dict(status='pending', coexistenceChecked=True)) for k in 'abcde']
+        rows[3]['prodStarted'] = 1
+        rows[4]['checkHistory'] = [{'status':429}]
+        cases = [({'allowed': False, 'r': .72}, False), ({'allowed': False, 'r': .86}, True),
+                 ({'allowed': True, 'r': .52}, False)]
+        with patch('brain_parallel_reserve.coexistence_pair', side_effect=cases):
+            self.assertEqual(research.revisit_waiting(rows, {'alpha': 'X'}), ['a'])
+        self.assertEqual([research.outcome(r) for r in rows], ['waiting_local'] + ['waiting_prod']*4)
+        self.assertEqual([r['checkDue'] for r in rows], [0, 20, 20, 20, 20])
+
     def test_next(self):
         a, b, c = parent('A'), parent('B', r=.72), parent('C', r=.73, family='B')
         d = dict(parent('D'), admission=dict(status='prod_review', prodMax=.74))

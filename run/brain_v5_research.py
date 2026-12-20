@@ -51,6 +51,22 @@ def outcome(row):
     return a.get('status', 'waiting_local')
 
 
+def revisit_waiting(jobs, addition):
+    """Flag stale local verdicts before starting another production check."""
+    from brain_parallel_reserve import coexistence_pair
+    revisited = []
+    for row in jobs:
+        if outcome(row) != 'waiting_prod' or row.get('prodStarted') is not None or row.get('checkHistory'):
+            continue
+        pair, reverse = coexistence_pair(row, addition, 'reserve')
+        if pair['r'] is None or (not pair['allowed'] and not reverse):
+            row['admission'] = dict(status='pending', alpha=row['alpha'],
+                                    reason='复核新增储备 ' + addition['alpha'])
+            row['checkDue'] = 0
+            revisited.append(row['id'])
+    return revisited
+
+
 def families(rows):
     groups = {}
     for row in rows:

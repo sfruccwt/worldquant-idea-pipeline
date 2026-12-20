@@ -661,6 +661,9 @@ def run(batch=None):
             if evaluate_admission(job, get, allow_platform_check=checking and time.time() >= next_check, jobs=jobs):
                 if job['admission']['status'] == 'admitted':
                     print('ADMITTED', job['id'], job['alpha'], view['pipeline'], flush=True)
+                    if view['pipeline'] == 'V5':
+                        from brain_v5_research import revisit_waiting
+                        revisit_waiting(jobs, job)
                 dispatch.save(jobs)
         view = progress(jobs, baseline, slots, active_idea)
         enough = view['targetReached']
