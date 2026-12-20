@@ -958,6 +958,84 @@ class Advisor(unittest.TestCase):
         first['checkHistory'].append(dict(response=raw,at=raw['at'],status=200))
         self.assertEqual([t[2] for t in a.route_options(first,now+61)],[a.path('X',a.SC)])
 
+    def double_missing(self):
+        row = self.final_sample(dict(SELF_CORRELATION='ERROR'))
+        single = dict(self.single('self'),body='')
+        row['checkHistory'].append(dict(at=single['at'],response=single,status=200))
+        row['admission']['next'] = single['path']
+        row['advisorTimeout'] = dict(start=0,service='self',recoveredAt=1)
+        return row
+
+    def test_two_unresolved_services_need_an_unused_joint_receipt(self):
+        import brain_v5_advisor as a
+        from brain_check_queue import seconds
+        from brain_v5_late import eligible, final_read
+        from copy import deepcopy
+        now = '2026-03-01T01:05:00Z'
+        def witness(when=now, other='Y', **more):
+            raw = dict(self.full(**more), at=when, path=a.path(other))
+            return dict(alpha=other, checkHistory=[dict(response=raw,at=when,status=200)])
+        job = self.double_missing()
+        with patch('brain_v5_advisor.validate_new',return_value=True):
+            self.assertTrue(eligible(job))
+        self.assertIsNone(final_read([job], [], seconds(now)+86400))
+        for proof in (witness(other='X'),witness('2026-03-01T01:04:59Z'),
+                      witness(SELF_CORRELATION='ERROR'),witness(PROD_CORRELATION='PENDING'),
+                      witness(DATA_DIVERSITY='PENDING')):
+            self.assertFalse(a.resume_after_recovery([job],[proof]))
+        used = dict(advisorTimeout=dict(service='self',recoveredAt=seconds(now)))
+        self.assertFalse(a.resume_after_recovery([job],[witness(),used]))
+        other = dict(deepcopy(job),id='z')
+        self.assertEqual(a.resume_after_recovery([other,job],[witness()]),['trial'])
+        self.assertEqual(job['finalRecovery']['service'],'full')
+        self.assertEqual(job['finalRecovery']['index'],3)
+        self.assertFalse(a.resume_after_recovery([other],[job,witness()]))
+        self.assertFalse(a.resume_after_recovery([self.final_sample()],[job,witness()]))
+        self.assertNotIn('coexistenceChecked',job['admission'])
+
+    def test_last_number_precedes_joint_recovery_and_excludes_both_services(self):
+        import brain_v5_advisor as a
+        t = '2026-03-01T01:05:00Z'
+        witness = dict(self.full(),at=t,path=a.path('Y'))
+        observed = dict(alpha='Y',checkHistory=[dict(response=witness,at=t,status=200)])
+        both = self.double_missing()
+        prod = dict(self.final_sample(),id='last')
+        self.assertEqual(a.resume_after_recovery([both,prod],[observed]),['last'])
+        self.assertFalse(both.get('finalRecovery'))
+        for key in ('self','prod'):
+            invalid = self.double_missing()
+            invalid['checkHistory'][-1 if key=='self' else -2]['response']=self.single(key)
+            self.assertFalse(a.waiting_for_both(invalid))
+
+    def test_joint_verdict_can_only_follow_one_blank_and_waits_for_check(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        import brain_v5_advisor as a
+        from brain_check_queue import seconds
+        def event(r,t):
+            return dict(at=t,status=r['status'],response=r,verdicts={},values={})
+        when='2026-03-01T03:00:00Z'
+        for result,state in (('PENDING','advisor_deferred'),('FAIL','rejected')):
+            job=self.double_missing()
+            job.update(state='complete',simulation='ref',dispatch=dict(status=201),
+                       admission=dict(status='pending',coexistenceChecked=True),
+                       finalRecovery=dict(index=3,service='full'))
+            job.pop('advisorStarted')
+            port=SimpleNamespace(save=Mock(),research=SimpleNamespace(now=lambda:when),
+                                 check_attempt=event,dispatch=SimpleNamespace(retry=lambda r:1))
+            first=dict(self.full(),body='',at=when)
+            final=dict(self.full(PROD_CORRELATION=result),at=when)
+            get=Mock(side_effect=[first,final])
+            self.assertEqual([r[2] for r in a.route_options(job,seconds(when))],[a.path('X')])
+            with patch('time.time',return_value=seconds(when)):
+                a.evaluate(job,get,port,True)
+            self.assertFalse(a.route_options(job,seconds(when)+309))
+            self.assertEqual([r[2] for r in a.route_options(job,seconds(when)+310)],[a.path('X')])
+            a.evaluate(job,get,port,True)
+            self.assertEqual([r.args for r in get.call_args_list],[(a.path('X'),)]*2)
+            self.assertEqual(job['admission']['status'],state)
+            self.assertNotIn('advisorReadyAt',job)
+
     def test_recovered_service_can_finish_one_remaining_item_after_two_timeouts(self):
         import brain_v5_advisor as a
         from brain_check_queue import seconds

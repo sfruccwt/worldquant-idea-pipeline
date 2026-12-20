@@ -49,7 +49,7 @@ def eligible(row):
             and ((row.get('admission') or {}).get('status') == 'advisor_deferred'
                  or ((row.get('admission') or {}).get('status') == 'correlation_review' and delayed_path(row) is not None))
             and (not row.get('advisorTimeout') or (not row.get('finalRecovery')
-                 and advisor.remaining_correlation(row) is not None))
+                 and (advisor.remaining_correlation(row) is not None or advisor.waiting_for_both(row))))
             and advisor.validate_new(row))
 
 

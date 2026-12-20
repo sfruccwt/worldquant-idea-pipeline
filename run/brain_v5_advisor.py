@@ -143,7 +143,10 @@ def next_review(job, get):
     proof = for_portfolio(assess(alpha, history), job.get('selfAfter'))
     if proof['state'] != 'pending':
         return proof, None
-    response = get(job.pop('advisorPath', None) or proof['next'])
+    target = job.pop('advisorPath', None) or proof['next']
+    if (job.get('finalRecovery') or {}).get('service') == 'full':
+        target = path(alpha)
+    response = get(target)
     return for_portfolio(assess(alpha, [*history, response]), job.get('selfAfter')), response
 
 
@@ -170,7 +173,9 @@ def recovery_time(rows, alpha, endpoint):
             verdicts = {c['name']: c['result'] for c in rows_of(other, raw)}
             if ((name and (correlation(other, name, raw) is not None or
                            verdicts.get(name) in ('PASS','FAIL'))) or
-                    (endpoint == 'check' and verdicts.get(DD) in ('PASS','FAIL'))):
+                    (endpoint == 'check' and verdicts.get(DD) in ('PASS','FAIL')) or
+                    (endpoint == 'full' and verdicts.get(DD) == 'PASS'
+                     and all(verdicts.get(k) in ('PASS','FAIL') for k in ENDPOINT))):
                 latest = at
                 break
     return latest
@@ -242,6 +247,29 @@ def expire_checks(jobs, now):
     return expired
 
 
+def waiting_for_both(row):
+    """A full check can answer both missing tests if the two direct reads have stalled."""
+    import brain_check_queue as checks
+    alpha = row['alpha']
+    history = row['checkHistory']
+    if row.get('delayedRead') or blocked_measurement(alpha, history):
+        return False
+    responses = [h['response'] for h in history]
+    latest = next((r for r in reversed(responses) if rows_of(alpha, r)), None)
+    if not latest or assess(alpha, responses)['state'] != 'pending':
+        return False
+    rows = rows_of(alpha, latest)
+    tests = {r['name']: r['result'] for r in rows}
+    basic = [r for r in rows if r['name'] not in ENDPOINT]
+    return (tests.get(DD) == 'PASS' and len(tests) == len(rows)
+            and consultant.decision(basic, simulation=True) == 'passed'
+            and all(tests.get(name) in ('PENDING','ERROR')
+                    and any(h['response']['path'] == path(alpha, name) and checks.blank(h)
+                            for h in history)
+                    and not any(correlation(alpha, name, r) is not None for r in responses)
+                    for name in ENDPOINT))
+
+
 def resume_after_recovery(jobs, previous=()):
     """Spend one independent result on one candidate lacking a reading on that service."""
     import brain_check_queue as checks
@@ -259,11 +287,13 @@ def resume_after_recovery(jobs, previous=()):
         final = remaining_correlation(row)
         exhausted = bool(row.get('advisorTimeout'))
         if exhausted:
-            # A later successful service can finish just the one missing number.
-            if (not final or final != admission.get('next') or row.get('delayedRead')
-                    or not any(e['response']['path'] == final and checks.blank(e) for e in history)):
+            if (final and final == admission.get('next') and not row.get('delayedRead')
+                    and any(e['response']['path'] == final and checks.blank(e) for e in history)):
+                services = [final.rsplit('/',1)[-1]]
+            elif not final and waiting_for_both(row):
+                services = ['full']
+            else:
                 continue
-            services = [final.rsplit('/',1)[-1]]
         else:
             services = recovery_endpoints(row)
         for service in services:
@@ -275,7 +305,8 @@ def resume_after_recovery(jobs, previous=()):
     reopened = []
     for _, exhausted, last, _, neg, service, row in sorted(choices, key=lambda item:item[:-1]):
         at = -neg
-        if row['admission']['status'] != 'advisor_deferred' or (service,at) in used:
+        if (row['admission']['status'] != 'advisor_deferred' or (service,at) in used
+                or ('full',at) in used or (service == 'full' and any(t == at for _, t in used))):
             continue
         used.add((service,at))
         receipt = dict(start=row.pop('advisorStarted'), end=last, service=service,
@@ -377,7 +408,7 @@ def route_options(row, now, responsive=(), lead=False):
         routes.append(path(alpha))
     followup = row.get('finalRecovery')
     if followup:
-        routes = [proof['next']]
+        routes = [primary if followup.get('service') == 'full' else proof['next']]
     service = (followup or row.get('advisorTimeout') or {}).get('service')
     if service in ENDPOINT.values() and routes[0] != primary:
         target = path(alpha, next(name for name, suffix in ENDPOINT.items() if suffix == service))
@@ -577,7 +608,7 @@ def evaluate(job, get, port, allow):
             import brain_check_queue as checks
             if (len(job['checkHistory']) > recovery['index'] + 1
                     or not checks.blank(job['checkHistory'][-1])):
-                return finish('advisor_deferred','恢复后单项仍缺终判',next=proof['next'])
+                return finish('advisor_deferred','恢复补查后仍缺终判',next=proof['next'])
         if time.time()-job['advisorStarted'] >= prod.BUDGET:
             return finish('advisor_deferred','单轮 25 分钟尚缺终判',next=proof['next'])
         job['checkDue'] = time.time() + max(60 if receipt.get('status') == 429 else 30,
