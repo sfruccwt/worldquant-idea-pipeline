@@ -869,6 +869,38 @@ class Advisor(unittest.TestCase):
                     checkHistory=[event(full),event(failed)],advisorStarted=1,
                     admission=dict(status='advisor_deferred',next=failed['path']))
 
+    def test_recovery_uses_one_priority_across_open_and_closed_trials(self):
+        from brain_v5_late import LateReviews
+        from brain_check_queue import seconds
+        from unittest.mock import Mock
+        for older_first in [True,False]:
+            waiting=self.final_sample({'SELF_CORRELATION':'ERROR'})
+            waiting['alpha']='B'
+            waiting['id']='B'
+            waiting['admission']['next']='/alphas/B/correlations/self'
+            for event in waiting['checkHistory']:
+                response=event['response']
+                response['path']=response['path'].replace('/X/','/B/')
+            last=dict(self.final_sample(),advisorTimeout={'start':0})
+            proof=dict(self.single('prod'),path='/alphas/Y/correlations/prod',at='2026-03-01T02:00:00Z')
+            live=dict(alpha='Y',checkHistory=[dict(at=proof['at'],response=proof,status=200)])
+            port=Mock()
+            late=LateReviews([],port)
+            late.rows=[last if older_first else waiting]
+            current=[waiting if older_first else last]
+            late.owners={late.rows[0]['alpha']:Path('older')}
+            late.save=Mock()
+            with patch('brain_v5_advisor.evaluate',return_value=False):
+                late.step(None,[live],seconds(proof['at'])+60,current=current)
+            self.assertEqual(last['finalRecovery']['recoveredAt'],seconds(proof['at']))
+            self.assertEqual(waiting['admission']['status'],'advisor_deferred')
+            if older_first:
+                late.save.assert_called_once_with(Path('older'))
+                port.dispatch.save.assert_not_called()
+            else:
+                late.save.assert_not_called()
+                port.dispatch.save.assert_called_once_with(current)
+
     def test_one_recovery_precedes_other_pending_services(self):
         import brain_v5_advisor as a
         from brain_check_queue import seconds

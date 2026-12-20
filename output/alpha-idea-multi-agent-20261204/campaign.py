@@ -730,7 +730,7 @@ def run(batch=None):
             if assessed:
                 print('Reviewed economic predictions', assessed, flush=True)
                 dispatch.save(jobs)
-        if checking and login_check_at is None and time.time() >= next_check and any(
+        if not late and checking and login_check_at is None and time.time() >= next_check and any(
                 (row.get('admission') or {}).get('status') == 'advisor_deferred' for row in jobs):
             from brain_v5_advisor import resume_after_recovery
             reopened = resume_after_recovery(jobs, PREVIOUS_REVIEWS)

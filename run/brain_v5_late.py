@@ -230,9 +230,14 @@ class LateReviews:
         print('Delayed observation', job['id'], h['status'], h['values'], flush=True)
 
     def step(self, get, extra, now, current=()):
-        if advisor.resume_after_recovery(self.rows, [*extra, *current]):
-            for d in {self.owners[j['alpha']] for j in self.pending()}:
+        # Allocate each independent result once, regardless of which trial owns the candidate.
+        reopened = advisor.resume_after_recovery([*current, *self.rows], extra)
+        if reopened:
+            for d in {self.owners[j['alpha']] for j in self.pending() if j['id'] in reopened}:
                 self.save(d)
+            if any(j['id'] in reopened for j in current):
+                self.port.dispatch.save(current)
+            print('Review after service recovery', reopened, flush=True)
         target = advisor.due_choice([*current, *self.rows], now, extra)
         if not any(target is row for row in self.rows):
             target = next((r for r in self.pending() if not r['admission'].get('coexistenceChecked')
