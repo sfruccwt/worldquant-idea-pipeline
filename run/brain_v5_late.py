@@ -53,6 +53,23 @@ def eligible(row):
             and advisor.validate_new(row))
 
 
+def withdrawals(folder, source, updates):
+    """Keep an economic veto on a closed trial separate from the original review."""
+    from datetime import datetime
+    entries = read(folder / 'late' / 'withdrawals.json', {})
+    index = {row['id']:row for row in source}
+    for ident, decision in entries.items():
+        row = index[ident]
+        alpha = row['alpha']
+        latest = updates.get(alpha,row)
+        if (decision['alpha'] != alpha or not decision.get('finding','').strip()
+                or not reviewed(row) or row.get('role') != 'candidate'
+                or datetime.fromisoformat(decision['at']) < datetime.fromisoformat(row['economicReview']['reviewedAt'])
+                or latest['admission']['status'] not in ('advisor_deferred','correlation_review')):
+            raise ValueError('Unmatched withdrawal of a closed candidate: ' + ident)
+    return entries
+
+
 def read_control_curves(folder, source, research, only=None):
     """Collect daily PnL for specified finished controls without adding them to the reserve."""
     names = read(folder / 'control-pnl.json', [])
@@ -136,14 +153,16 @@ class LateReviews:
                 raise ValueError('Recovery requires a closed trial')
             source = read(folder / 'results-state.json')
             updates = recovered(folder, source)
+            withdrawn = withdrawals(folder,source,updates)
             read_control_curves(folder, source, port.research)
             for original in source:
                 if not original.get('checkHistory'):
                     continue
                 alpha = original['alpha']
-                if not eligible(original):
-                    self.others.append({k:original[k] for k in (
-                        'id','alpha','checkHistory','advisorTimeout','finalRecovery') if k in original})
+                if original['id'] in withdrawn or not eligible(original):
+                    prior = updates.get(alpha,original)
+                    self.others.append({k:prior[k] for k in (
+                        'id','alpha','checkHistory','advisorTimeout','finalRecovery') if k in prior})
                     continue
                 if alpha in self.owners:
                     raise ValueError('Duplicate recovery: ' + alpha)
@@ -152,9 +171,12 @@ class LateReviews:
 
     def save(self, directory):
         directory.mkdir(exist_ok=True)
-        self.port.research.write(directory / 'reviews.json', {
-            j['alpha']: j for j in self.rows
-            if (j.get('advisorTimeout') or j.get('delayedRead')) and self.owners[j['alpha']] == directory})
+        target = directory / 'reviews.json'
+        records = read(target,{})
+        records.update({j['alpha']: j for j in self.rows
+                        if (j.get('advisorTimeout') or j.get('delayedRead'))
+                        and self.owners[j['alpha']] == directory})
+        self.port.research.write(target,records)
 
     def pending(self):
         return [r for r in self.rows if r['admission']['status'] == 'pending']

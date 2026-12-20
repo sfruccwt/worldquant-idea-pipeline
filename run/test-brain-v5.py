@@ -940,6 +940,40 @@ class Advisor(unittest.TestCase):
         row['checkHistory'][-1]['retryAfter']=4000
         self.assertIsNone(final_read([row], [], now))
 
+    def test_closed_economic_veto_blocks_recovery_but_preserves_prior_observations(self):
+        import json
+        from brain_v5_late import LateReviews
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        row=self.final_sample()
+        def write(p,r):
+            p.write_text(json.dumps(r),encoding='utf8')
+        port=SimpleNamespace(research=SimpleNamespace(write=write))
+        with TemporaryDirectory() as temp,patch('brain_v5_advisor.validate_new',return_value=True):
+            folder=Path(temp)
+            late=folder/'late'
+            late.mkdir()
+            write(folder/'checkpoint.json',dict(phase='paused',inflight=[],pendingAdmissions=[]))
+            write(folder/'trial-end.json',dict(endedAt='2026-03-01T01:00:00Z'))
+            write(folder/'results-state.json',[row])
+            updated=dict(row,advisorTimeout=dict(start=0,end=1))
+            write(late/'reviews.json',{'X':updated})
+            record=dict(alpha='X',at='2026-03-01T02:00:00Z',finding='A matched control contradicts the premise')
+            write(late/'withdrawals.json',{'trial':record})
+            q=LateReviews([folder],port)
+            self.assertFalse(q.rows)
+            self.assertEqual(q.others[0]['checkHistory'],row['checkHistory'])
+            get=Mock()
+            q.step(get,[],10**10)
+            get.assert_not_called()
+            q.save(late)
+            self.assertEqual(research.read(late/'reviews.json'),{'X':updated})
+            self.assertEqual(research.read(folder/'results-state.json'),[row])
+            for change in [dict(alpha='Y'),dict(finding=''),dict(at='2026-02-01T00:00:00Z')]:
+                write(late/'withdrawals.json',{'trial':dict(record,**change)})
+                with self.assertRaisesRegex(ValueError,'withdrawal'):
+                    LateReviews([folder],port)
+
     def test_delayed_read_survives_restart_and_never_places_a_trade(self):
         from brain_v5_late import LateReviews
         from brain_check_queue import seconds
