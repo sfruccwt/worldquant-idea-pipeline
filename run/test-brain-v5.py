@@ -587,6 +587,90 @@ class Advisor(unittest.TestCase):
         self.assertNotIn(raw['path'],[x[2] for x in a.route_options(row,t+750)])
 
 
+    def test_economic_plan_through_consultant_shortlist_and_time_ledger(self):
+        """Exercise real admission, category writer, daily reader and ledger on an isolated bank."""
+        from datetime import datetime, timedelta
+        from types import SimpleNamespace
+        from copy import deepcopy
+        import json
+        import brain_consultant as rules
+        import brain_consultant_daily as daily
+        import brain_parallel_reserve as reserve
+        import brain_v5_advisor as advisor
+        from brain_v5_session import worker
+        from brain_v5_ledger import consultant_receipts
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            bank, folder = root/'bank', root/'trial'
+            bank.mkdir()
+            folder.mkdir()
+            def save(path, obj):
+                self.assertTrue(path.is_relative_to(root))
+                path.write_text(json.dumps(obj),encoding='utf8')
+            api = worker(folder)
+            source = Selection().idea()
+            for k in ('detail','state','admission'):
+                source.pop(k)
+            plan = '2026-03-01T00:00:00Z'
+            source['thesis']['plannedAt'] = plan
+            save(folder/'batch-a.json',[source])
+            settings = api.research.BASE_SETTINGS | source['settings']
+            sim = self.full(SELF_CORRELATION='PENDING',PROD_CORRELATION='PENDING',DATA_DIVERSITY='PENDING')
+            metrics = dict(sharpe=2.1,fitness=1.5,turnover=.15,checks=sim['body']['is']['checks'])
+            detail = dict(id='X',author='sample',regular={'code':source['formula']},type='REGULAR',
+                          settings=settings | api.research.FULL_WINDOW)
+            detail['is'] = metrics
+            req = dict(type='REGULAR',regular=source['formula'],settings=settings)
+            stamp = '2026-03-01T00:01:00Z'
+            row = dict(deepcopy(source),alpha='X',state='complete',request=req,detail=detail,
+                       registeredAt=plan,requestStartedAt=stamp,simulation='one',
+                       dispatch={'status':201,'at':stamp},completedAt='2026-03-01T00:02:00Z',
+                       reserveByAlpha=True)
+            now = '2026-03-01T00:11:00Z'
+            before = dict(id='Y',author='sample')
+            save(folder/'baseline.json',dict(submitted=['Y'],reserve=[]))
+            save(folder/'trial-start.json',dict(startedAt=plan))
+            save(bank/'representatives.json',[])
+            save(bank/'submitted-current.json',{'body':{'results':[before]}})
+            port = SimpleNamespace(HERE=folder, save=lambda name,obj:save(folder/name,obj),
+                                   check_attempt=api.check_attempt,dispatch=api.dispatch,
+                                   research=SimpleNamespace(read=research.read,now=lambda:now))
+            full = dict(self.full(SELF_CORRELATION='ERROR', PROD_CORRELATION='PENDING'),
+                        at='2026-03-01T00:03:00Z')
+            pack = [full, self.single(), self.single('prod'),dict(body=detail,path='/alphas/X')]
+            def get(path):
+                value = pack.pop(0)
+                self.assertEqual(value['path'],path)
+                return value
+            pair = dict(r=.61,days=850,allowed=True)
+            policy = SimpleNamespace(read=research.read,write=save,hard_reason=lambda *x:None,
+                        tools=SimpleNamespace(daily=SimpleNamespace(family=lambda x:('idea','one')),
+                        evidence=SimpleNamespace(series=lambda x:[],research=api.research)))
+            with (patch.object(reserve,'BANK',bank),patch.object(daily,'BANK',bank),
+                  patch.object(daily,'RESULTS',root/'old'),patch.object(reserve,'policy',return_value=policy),
+                  patch.object(reserve,'sync_submitted',return_value=[before]),
+                  patch.object(reserve,'curve',return_value=True),
+                  patch.object(reserve,'coexistence_pair',return_value=(pair,False)),
+                  patch.object(rules,'portfolio_change',return_value={})):
+                for _ in range(3):
+                    self.assertTrue(advisor.evaluate(row,get,port,True))
+                    self.assertEqual(row['admission']['status'],'pending')
+                    self.assertFalse(research.read(bank/'representatives.json'))
+                self.assertTrue(advisor.evaluate(row,get,port,True))
+                self.assertFalse(pack)
+                self.assertEqual(row['admission']['status'],'admitted')
+                self.assertEqual(advisor.readback(research.read,{'X'}),{'X'})
+                save(folder/'results-state.json',[row])
+                end = datetime.fromisoformat(now)
+                self.assertEqual(consultant_receipts(folder,end)['additions'],0)
+                measured = consultant_receipts(folder,end+timedelta(minutes=9))
+                self.assertEqual(measured['additions'],1)
+                self.assertEqual(measured['twentyMinutes'][0]['added'],1)
+                self.assertEqual(measured['products'][0]['mode'],'same_id')
+                self.assertEqual(measured['products'][0]['prod'],.61)
+                self.assertEqual(measured['products'][0]['submitted'],1)
+
+
 class Ledger(unittest.TestCase):
     def test_hourly_count(self):
         from datetime import datetime, timezone, timedelta
