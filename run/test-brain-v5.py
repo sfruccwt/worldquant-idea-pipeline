@@ -337,6 +337,17 @@ class Selection(unittest.TestCase):
                                 rejectIf='no stronger reversal with high activity',
                                 observations=[dict(fields=['close'], meaning='closing price')]))
 
+    def test_worker_requires_forecast_for_custom_version_names(self):
+        from brain_v5_session import worker
+        with TemporaryDirectory() as tmp:
+            api = worker(Path(tmp)/'alpha-idea-v5-custom')
+            api.save('batch-first.json', [dict(parent('sample'),role='candidate')])
+            with self.assertRaisesRegex(ValueError,'missing economic premise'):
+                api.register([], {}, [api.HERE/'batch-first.json'])
+            api.save('batch-first.json', [self.idea()])
+            with self.assertRaisesRegex(ValueError,'Stage the research plan'):
+                api.register([], {}, [api.HERE/'batch-first.json'])
+
     def test_missing_premise(self):
         from brain_v5_selection import register
         item = self.idea()

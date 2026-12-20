@@ -360,7 +360,7 @@ def register(jobs, history, batches, active_idea=None, *, account_details=None, 
                 if not local_formula_error(recorded) or all(
                         recorded.get(key) == value for key, value in proposal.items()):
                     continue
-            if proposal['id'].startswith('V5-'):
+            if HERE.name.startswith('alpha-idea-v5-') or proposal['id'].startswith('V5-'):
                 from brain_v5_selection import validate
                 validate(proposal)
                 if not proposal['thesis'].get('plannedAt'):
