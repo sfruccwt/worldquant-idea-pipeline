@@ -322,8 +322,13 @@ def due_choice(jobs, now, previous=()):
             if target:
                 key = target.split('/')[-1]
                 started = any(h.get('status') == 200 and h['response']['path'] == target for h in history)
-                if not started and active[key] >= {'check': 3, 'self': 3, 'prod': 3}[key]:
-                    continue
+                if not started and active[key] >= 3:
+                    # Keep a scarce first observation from waiting behind repeated empty polls.
+                    first = next((h for h in history if rows_of(r['alpha'], h['response'])), None)
+                    if (key == 'check' or active[key] >= 6 or not first
+                            or now - checks.seconds(first['at']) < 600):
+                        continue
+                    priority, due = 0, checks.seconds(first['at'])
             choices.append((priority, due, r['id'], target or '', r))
     if choices:
         _, _, _, url, row = min(choices)

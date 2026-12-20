@@ -725,6 +725,25 @@ class Advisor(unittest.TestCase):
         self.assertIsNone(a.blocked_measurement('X',h+[dict(response=self.single('prod',.67))]))
 
 
+    def test_rare_first_read_waits_for_slow_lane_but_does_not_starve(self):
+        from datetime import datetime
+        import brain_v5_advisor as a
+        def event(raw):
+            return dict(response=raw, at=raw['at'],status=raw['status'],kind='advisor')
+        c = self.full(SELF_CORRELATION='ERROR')
+        t = datetime.fromisoformat(c['at']).timestamp()
+        row = dict(id='current',alpha='X',admission={'status':'pending','coexistenceChecked':True},
+                   checkHistory=[event(c)])
+        earlier=[]
+        for k in 'ABCDEF':
+            raw = dict(self.single(),path=a.path(k,a.SC),body='')
+            earlier.append(dict(id=k,alpha=k,checkHistory=[event(raw)]))
+        self.assertIsNone(a.due_choice([row],t+500,earlier[:3]))
+        self.assertIs(a.due_choice([row],t+601,earlier[:3]),row)
+        self.assertEqual(row['advisorPath'],a.path('X',a.SC))
+        self.assertIsNone(a.due_choice([row],t+601,earlier))
+
+
 class Ledger(unittest.TestCase):
     def test_hourly_count(self):
         from datetime import datetime, timezone, timedelta
