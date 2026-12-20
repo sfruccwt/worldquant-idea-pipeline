@@ -69,4 +69,5 @@
 !/run/brain_v5_checks.py
 !/run/brain_v5_advisor.py
 !/run/brain_v5_backlog.py
+!/run/brain_v5_late.py
 !/run/brain_v5_promote.py

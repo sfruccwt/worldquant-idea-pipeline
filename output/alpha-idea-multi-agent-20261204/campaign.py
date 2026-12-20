@@ -604,15 +604,24 @@ def run(batch=None):
     policy = load('slot-allocation.json', {})
     previous = policy.get('reviewFolder')
     earlier = policy.get('previousTrial') if OPENING_STATE is None else None
-    carried = previous_checks(OUT / earlier) if earlier else []
-    PREVIOUS_REVIEWS = carried
+    recover = policy.get('recoverTrials', []) if OPENING_STATE is None else []
+    carried = previous_checks(OUT / earlier) if earlier and earlier not in recover else []
+    late = None
+    if recover:
+        from brain_v5_late import LateReviews
+        from types import SimpleNamespace
+        port = SimpleNamespace(research=research, check_attempt=check_attempt, dispatch=dispatch)
+        late = LateReviews([OUT / name for name in recover], port)
+        carried.extend(late.others)
+    prior = [*carried, *late.rows] if late else carried
+    PREVIOUS_REVIEWS = prior
     if previous and OPENING_STATE is None:
         from brain_v5_backlog import Backlog
         from types import SimpleNamespace
         port = SimpleNamespace(research=research, check_attempt=check_attempt)
         backlog = Backlog(OUT / previous, port)
-        PREVIOUS_REVIEWS = [*carried, *backlog.data.values()]
-    next_check = max(resume_check_time([*carried, *jobs]), backlog.earliest() if backlog else 0)
+        PREVIOUS_REVIEWS = [*prior, *backlog.data.values()]
+    next_check = max(resume_check_time([*prior, *jobs]), backlog.earliest() if backlog else 0)
     next_activity_check = 0
     login_check_at = None
 
@@ -713,12 +722,19 @@ def run(batch=None):
                 dispatch.save(jobs)
         if backlog and checking and login_check_at is None and time.time() >= next_check:
             now = time.time()
-            review = backlog.choose([*carried, *jobs], now)
+            review = backlog.choose([*prior, *jobs], now)
             current = next_correlation_check(jobs, now)
             if review and current and review.get('haveDiversity'):
                 review = None
             if review and backlog.step(review, get) in (401, 403):
                 raise RuntimeError('Review requires account verification')
+        if late and checking and login_check_at is None and time.time() >= next_check:
+            now = time.time()
+            if not next_correlation_check(jobs, now):
+                extra = [*carried, *jobs]
+                if backlog:
+                    extra.extend(backlog.data.values())
+                late.step(get, extra, now)
         for job in admission_turns(jobs, lambda now: checking and now >= next_check, refill=refill):
             if login_check_at is not None or time.time() >= pause_at:
                 break
@@ -774,6 +790,9 @@ def run(batch=None):
             view['phase'] = 'waiting_for_login'
             can_open = False
         view['waitingParents'] = waiting_parents
+        if late:
+            view['latePending'] = [r['id'] for r in late.pending()]
+            view['lateAdmitted'] = [r['alpha'] for r in late.rows if r['admission']['status'] == 'admitted']
         if scoped is not None:
             view['scope'] = sorted(scoped)
         save('checkpoint.json', view)

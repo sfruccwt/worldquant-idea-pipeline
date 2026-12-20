@@ -560,6 +560,49 @@ class Advisor(unittest.TestCase):
         row['admission']=timeout
         self.assertFalse(a.resume_after_recovery([row],[evidence]))
 
+    def test_late_queue_binds_unchanged_receipts_and_reopens_once(self):
+        import json
+        from types import SimpleNamespace
+        from brain_v5_late import LateReviews
+        from brain_v5_advisor import resume_after_recovery
+        at = '2026-03-01T00:05:00Z'
+        def event(raw):
+            return dict(at=raw['at'], response=raw, status=200)
+        failed = dict(self.single(),body='')
+        old = dict(id='trial',alpha='X',role='candidate',completedAt=at,
+                   thesis=dict(rejectIf='reversal'),
+                   economicReview=dict(alpha='X',retain=True,finding='kept',reviewedAt=at,rejectIf='reversal'),
+                   checkHistory=[event(failed)],advisorStarted=1,
+                   admission=dict(status='advisor_deferred',next=failed['path']))
+        def write(p,r):
+            p.write_text(json.dumps(r), encoding='utf8')
+        port = SimpleNamespace(research=SimpleNamespace(write=write))
+        with TemporaryDirectory() as temp, patch('brain_v5_advisor.validate_new',return_value=True):
+            d = Path(temp)
+            write(d/'results-state.json',[old,dict(old,id='skip',alpha='Z',role='control')])
+            write(d/'checkpoint.json',dict(phase='paused',inflight=[],pendingAdmissions=[]))
+            with self.assertRaises(ValueError):
+                LateReviews([d],port)
+            write(d/'trial-end.json',dict(endedAt=at))
+            late = LateReviews([d],port)
+            self.assertEqual([j['id'] for j in late.rows],['trial'])
+            self.assertFalse(late.pending())
+            self.assertEqual(len(late.others),1)
+            renewed = dict(self.single(),path='/alphas/Y/correlations/self',at='2026-03-01T01:00:00Z')
+            live = dict(id='other',alpha='Y',checkHistory=[event(renewed)])
+            with patch('brain_v5_advisor.evaluate',return_value=True) as call:
+                late.step(None,[live],2)
+                self.assertEqual(call.call_count,1)
+            late = LateReviews([d],port)
+            self.assertEqual(len(late.pending()),1)
+            self.assertEqual(research.read(d/'results-state.json')[0],old)
+            late.rows[0]['admission']=old['admission']
+            self.assertFalse(resume_after_recovery(late.rows,[live]))
+            late.rows[0]['economicReview']['finding']='changed'
+            late.save(d/'late')
+            with self.assertRaises(ValueError):
+                LateReviews([d],port)
+
     def test_prior_timeout_uses_final_full_check_once(self):
         from brain_v5_backlog import Backlog
         from brain_check_queue import seconds

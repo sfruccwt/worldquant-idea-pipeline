@@ -1,0 +1,80 @@
+"""Single recovery of an earlier V5 trial with the running session's shared check queue."""
+from types import SimpleNamespace
+
+import brain_v5_advisor as advisor
+from brain_v5_research import read
+from brain_v5_selection import reviewed
+
+
+def recovered(folder, source):
+    """Keep the original simulation and interpretation immutable during the extra review."""
+    updated = read(folder / 'late' / 'reviews.json', {})
+    originals = {r.get('alpha'): r for r in source}
+    for alpha, row in updated.items():
+        old = originals[alpha]
+        before = old['checkHistory']
+        if (not eligible(old) or not row.get('advisorTimeout')
+                or row['checkHistory'][:len(before)] != before
+                or any(row.get(k) != old.get(k) for k in (
+                    'id','alpha','request','dispatch','simulation','detail','role','thesis','economicReview'))):
+            raise ValueError('Inconsistent delayed consultant review: ' + alpha)
+    return updated
+
+
+def eligible(row):
+    return (row.get('role') == 'candidate' and row.get('thesis') and reviewed(row)
+            and (row.get('admission') or {}).get('status') == 'advisor_deferred'
+            and not row.get('advisorTimeout') and advisor.validate_new(row))
+
+
+class LateReviews:
+    def __init__(self, folders, port):
+        self.port = port
+        self.owners = {}
+        self.rows = []
+        self.others = []
+        for folder in folders:
+            cp = read(folder / 'checkpoint.json')
+            if (cp['phase'] != 'paused' or cp['inflight'] or cp['pendingAdmissions']
+                    or not read(folder / 'trial-end.json')):
+                raise ValueError('Recovery requires a closed trial')
+            source = read(folder / 'results-state.json')
+            updates = recovered(folder, source)
+            for original in source:
+                if not original.get('checkHistory'):
+                    continue
+                alpha = original['alpha']
+                if not eligible(original):
+                    self.others.append(dict(id=original['id'], alpha=alpha,
+                                            checkHistory=original['checkHistory']))
+                    continue
+                if alpha in self.owners:
+                    raise ValueError('Duplicate recovery: ' + alpha)
+                self.owners[alpha] = folder / 'late'
+                self.rows.append(updates.get(alpha, original))
+
+    def save(self, directory):
+        directory.mkdir(exist_ok=True)
+        self.port.research.write(directory / 'reviews.json', {
+            j['alpha']: j for j in self.rows
+            if j.get('advisorTimeout') and self.owners[j['alpha']] == directory})
+
+    def pending(self):
+        return [r for r in self.rows if r['admission']['status'] == 'pending']
+
+    def step(self, get, extra, now):
+        if advisor.resume_after_recovery(self.rows, extra):
+            for d in {self.owners[j['alpha']] for j in self.pending()}:
+                self.save(d)
+        target = next((r for r in self.pending() if not r['admission'].get('coexistenceChecked')
+                       and r.get('checkDue', 0) <= now), None)
+        if not target:
+            target = advisor.due_choice(self.rows, now, extra)
+        if not target:
+            return
+        directory = self.owners[target['alpha']]
+        port = SimpleNamespace(**vars(self.port), HERE=directory,
+                               save=lambda name, data: self.port.research.write(directory/name, data))
+        if advisor.evaluate(target, get, port, True):
+            self.save(directory)
+            print('Late consultant review', target['id'], target['admission']['status'], flush=True)

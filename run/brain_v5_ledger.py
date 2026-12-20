@@ -232,7 +232,7 @@ def source_outcomes(jobs, baseline, aliases, products):
     return groups
 
 
-def consultant_receipts(folder, cutoff=None):
+def consultant_receipts(folder, cutoff=None, *, late_only=False):
     """Time the first proven daily shortlist readback. Keep previously submitted receipts."""
     from brain_v5_advisor import assess, identity, verified, readback, record
     from brain_v5_selection import reviewed, validate
@@ -240,6 +240,11 @@ def consultant_receipts(folder, cutoff=None):
     now = cutoff or datetime.now(timezone.utc)
     jobs = read(folder/'results-state.json')
     accepted, measured = simulation_counts(jobs,now)
+    proof_folder = folder
+    if late_only:
+        from brain_v5_late import recovered
+        updates = recovered(folder, jobs)
+        proof_folder = folder / 'late'
     baseline = read(folder/'baseline.json')
     historical = set(baseline['submitted'] + baseline['reserve'])
     first = min(time_of(j['dispatch']['at']) for j in accepted)
@@ -258,7 +263,11 @@ def consultant_receipts(folder, cutoff=None):
         a = j.get('alpha')
         if not a or a in historical or j['state']!='complete' or j.get('role')!='candidate':
             continue
-        receipt=read(folder/f'advisor-{a}.json')
+        if late_only:
+            if a not in updates:
+                continue
+            j = updates[a]
+        receipt=read(proof_folder/f'advisor-{a}.json')
         if not receipt or time_of(receipt['readbackAt'])>=now:
             continue
         if a not in live and (a not in selected or a not in master or latest[a]!=master[a]):
@@ -283,7 +292,7 @@ def consultant_receipts(folder, cutoff=None):
         proof=assess(a,[e['response'] for e in history])
         if not verified(a,proof) or proof!=receipt['proof']:
             raise ValueError('Platform proof mismatch: '+a)
-        report=read(folder/f'admission-{a}.json')
+        report=read(proof_folder/f'admission-{a}.json')
         if report['status']!='admitted' or report['alpha']!=a:
             raise ValueError('Admission mismatch: '+a)
         pairs=receipt.get('pairs',report['pairs'])
