@@ -48,7 +48,9 @@ def eligible(row):
     return (row.get('role') == 'candidate' and row.get('thesis') and reviewed(row)
             and ((row.get('admission') or {}).get('status') == 'advisor_deferred'
                  or ((row.get('admission') or {}).get('status') == 'correlation_review' and delayed_path(row) is not None))
-            and not row.get('advisorTimeout') and advisor.validate_new(row))
+            and (not row.get('advisorTimeout') or (not row.get('finalRecovery')
+                 and advisor.remaining_correlation(row) is not None))
+            and advisor.validate_new(row))
 
 
 def read_control_curves(folder, source, research, only=None):
@@ -140,8 +142,8 @@ class LateReviews:
                     continue
                 alpha = original['alpha']
                 if not eligible(original):
-                    self.others.append(dict(id=original['id'], alpha=alpha,
-                                            checkHistory=original['checkHistory']))
+                    self.others.append({k:original[k] for k in (
+                        'id','alpha','checkHistory','advisorTimeout','finalRecovery') if k in original})
                     continue
                 if alpha in self.owners:
                     raise ValueError('Duplicate recovery: ' + alpha)

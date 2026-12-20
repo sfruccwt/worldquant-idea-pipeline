@@ -243,31 +243,47 @@ def expire_checks(jobs, now):
 
 
 def resume_after_recovery(jobs, previous=()):
-    """Spend each new service observation on one timeout, preferring the final missing item."""
+    """Spend one independent result on one candidate lacking a reading on that service."""
     import brain_check_queue as checks
     rows = [*jobs, *previous]
-    used = {(r['advisorTimeout'].get('service'), r['advisorTimeout']['recoveredAt'])
-            for r in rows if 'recoveredAt' in (r.get('advisorTimeout') or {})}
+    used = {(receipt.get('service'), receipt['recoveredAt'])
+            for row in rows for key in ('advisorTimeout', 'finalRecovery')
+            if (receipt := row.get(key)) and 'recoveredAt' in receipt}
     choices = []
     for row in jobs:
         admission = row.get('admission') or {}
-        if admission.get('status') != 'advisor_deferred' or row.get('advisorTimeout'):
+        if admission.get('status') != 'advisor_deferred' or row.get('finalRecovery'):
             continue
-        last = max(checks.seconds(row['checkHistory'][-1]['at']), admission.get('expiredAt', 0))
-        for service in recovery_endpoints(row):
-            at = recovery_time(rows, row['alpha'], service)
-            if at <= last or (service, at) in used or (None,at) in used:
+        history = row['checkHistory']
+        last = max(checks.seconds(history[-1]['at']), admission.get('expiredAt', 0))
+        final = remaining_correlation(row)
+        exhausted = bool(row.get('advisorTimeout'))
+        if exhausted:
+            # No third full review. A later successful service can finish just one missing number.
+            if (not final or final != admission.get('next') or row.get('delayedRead')
+                    or not any(e['response']['path'] == final and checks.blank(e) for e in history)):
                 continue
-            final = remaining_correlation(row)
-            choices.append((not final, last, row['id'], -at, service, row))
+            services = [final.rsplit('/',1)[-1]]
+        else:
+            services = recovery_endpoints(row)
+        for service in services:
+            at = recovery_time(rows, row['alpha'], service)
+            if (at <= last or (exhausted and at - last < 3600)
+                    or (service, at) in used or (None, at) in used):
+                continue
+            choices.append((not final, exhausted, last, row['id'], -at, service, row))
     reopened = []
-    for _, last, _, neg, service, row in sorted(choices, key=lambda item:item[:-1]):
+    for _, exhausted, last, _, neg, service, row in sorted(choices, key=lambda item:item[:-1]):
         at = -neg
-        if row.get('advisorTimeout') or (service,at) in used:
+        if row['admission']['status'] != 'advisor_deferred' or (service,at) in used:
             continue
         used.add((service,at))
-        row['advisorTimeout'] = dict(start=row.pop('advisorStarted'), end=last, service=service,
-                                     admission=row['admission'], recoveredAt=at)
+        receipt = dict(start=row.pop('advisorStarted'), end=last, service=service,
+                       admission=row['admission'], recoveredAt=at)
+        if exhausted:
+            row['finalRecovery'] = dict(receipt,index=len(row['checkHistory']))
+        else:
+            row['advisorTimeout'] = receipt
         row['admission'] = dict(status='pending', alpha=row['alpha'], reason='复核当前名单')
         row['checkDue'] = 0
         reopened.append(row['id'])
@@ -359,7 +375,10 @@ def route_options(row, now, responsive=(), lead=False):
                         for x in responses) for key in ENDPOINT)
             and not any(correlation(alpha, key, x) is not None for x in responses for key in ENDPOINT)):
         routes.append(path(alpha))
-    service = (row.get('advisorTimeout') or {}).get('service')
+    followup = row.get('finalRecovery')
+    if followup:
+        routes = [proof['next']]
+    service = (followup or row.get('advisorTimeout') or {}).get('service')
     if service in ENDPOINT.values() and routes[0] != primary:
         target = path(alpha, next(name for name, suffix in ENDPOINT.items() if suffix == service))
         if target in routes:
@@ -546,6 +565,13 @@ def evaluate(job, get, port, allow):
         conflict = blocked_measurement(alpha, job.get('checkHistory', []))
         if conflict:
             return finish('correlation_review','单项相关性达到限值，未确认平台例外',conflict=conflict)
+        recovery = job.get('finalRecovery')
+        if recovery:
+            # A correlation first read normally starts the calculation and has no body.
+            import brain_check_queue as checks
+            if (len(job['checkHistory']) > recovery['index'] + 1
+                    or not checks.blank(job['checkHistory'][-1])):
+                return finish('advisor_deferred','恢复后单项仍缺终判',next=proof['next'])
         if time.time()-job['advisorStarted'] >= prod.BUDGET:
             return finish('advisor_deferred','单轮 25 分钟尚缺终判',next=proof['next'])
         job['checkDue'] = time.time() + max(60 if receipt.get('status') == 429 else 30,

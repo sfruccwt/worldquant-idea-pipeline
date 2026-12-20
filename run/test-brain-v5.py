@@ -754,6 +754,66 @@ class Advisor(unittest.TestCase):
         first['checkHistory'].append(dict(response=raw,at=raw['at'],status=200))
         self.assertEqual([t[2] for t in a.route_options(first,now+61)],[a.path('X',a.SC)])
 
+    def test_recovered_service_can_finish_one_remaining_item_after_two_timeouts(self):
+        import brain_v5_advisor as a
+        from brain_check_queue import seconds
+        from brain_v5_late import eligible
+        def witness(name='prod', when='2026-03-01T01:05:00Z', other='Y'):
+            raw = dict(self.single(name),at=when,path='/alphas/'+other+'/correlations/'+name)
+            return dict(alpha=other,checkHistory=[dict(response=raw,at=when,status=200)])
+        row = self.final_sample()
+        first = dict(start=0, service='self', recoveredAt=1)
+        row['advisorTimeout'] = first
+        self.assertFalse(a.resume_after_recovery([row], [witness('self')]))
+        self.assertFalse(a.resume_after_recovery([row], [witness(other='X')]))
+        self.assertFalse(a.resume_after_recovery([row], [witness(when='2026-03-01T01:04:59Z')]))
+        blocked = dict(self.final_sample(dict(SELF_CORRELATION='ERROR')),advisorTimeout=first)
+        self.assertFalse(a.resume_after_recovery([blocked],[witness()]))
+        used = dict(advisorTimeout=dict(recoveredAt=seconds('2026-03-01T01:05:00Z')))
+        self.assertFalse(a.resume_after_recovery([row],[witness(),used]))
+        with patch('brain_v5_advisor.validate_new',return_value=True):
+            self.assertTrue(eligible(row))
+            self.assertFalse(eligible(blocked))
+        self.assertEqual(a.resume_after_recovery([row],[witness()]),['trial'])
+        self.assertIs(row['advisorTimeout'],first)
+        self.assertEqual(row['finalRecovery']['service'],'prod')
+        self.assertNotIn('coexistenceChecked',row['admission'])
+        self.assertNotIn('advisorStarted',row)
+        self.assertEqual([r[2] for r in a.route_options(row,seconds('2026-03-01T01:06:00Z'))],
+                         [a.path('X',a.PC)])
+        another = self.final_sample()
+        self.assertFalse(a.resume_after_recovery([another],[witness(),row]))
+        row['admission']=row['finalRecovery']['admission']
+        self.assertFalse(a.resume_after_recovery([row],[witness(when='2026-03-01T03:00:00Z')]))
+
+    def test_recovered_missing_item_has_only_one_blank_retry_and_no_exception_waiver(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        import brain_v5_advisor as a
+        def event(r,t):
+            return dict(at=t,status=r['status'],response=r,verdicts={},values={})
+        for limited,above in ((False,False),(True,False),(False,True)):
+            row = self.final_sample()
+            row.update(state='complete',simulation='ref',dispatch=dict(status=201),
+                       admission=dict(status='pending',coexistenceChecked=True),
+                       advisorTimeout=dict(start=0,service='self'),
+                       finalRecovery=dict(index=2,service='prod'))
+            row.pop('advisorStarted')
+            when='2026-03-01T03:00:00Z'
+            port=SimpleNamespace(save=Mock(),research=SimpleNamespace(now=lambda:when),
+                                 check_attempt=event,dispatch=SimpleNamespace(retry=lambda r:1))
+            blank=dict(self.single('prod'),body='',at=when,status=429 if limited else 200)
+            second=dict(self.single('prod',.7004),at=when) if above else blank
+            get=Mock(side_effect=[blank,second])
+            a.evaluate(row,get,port,True)
+            if not limited:
+                self.assertEqual(row['admission']['status'],'pending')
+                a.evaluate(row,get,port,True)
+            self.assertEqual(get.call_count,1 if limited else 2)
+            self.assertTrue(all(call.args==(a.path('X',a.PC),) for call in get.call_args_list))
+            self.assertEqual(row['admission']['status'],'correlation_review' if above else 'advisor_deferred')
+            self.assertNotIn('advisorReadyAt',row)
+
     def test_two_stalled_direct_measurements_revert_to_full_check_first(self):
         import brain_v5_advisor as a
         from brain_check_queue import seconds

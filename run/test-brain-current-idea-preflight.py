@@ -671,8 +671,8 @@ class AutomaticAdmissionTests(unittest.TestCase):
             self.assertEqual(send.call_count, 8)
 
     def test_unlimited_run_refills_after_due_check_before_local_review(self):
-        for target in (None, 1):
-            with self.subTest(target=target), tempfile.TemporaryDirectory() as directory:
+        for target, busy in ((None, False), (1, False), (None, True)):
+            with self.subTest(target=target, busy=busy), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 visits = []
                 waiting = self.measured('waiting')
@@ -694,6 +694,7 @@ class AutomaticAdmissionTests(unittest.TestCase):
                     job['state'] = 'running'
 
                 with (patch.object(campaign, 'HERE', root), patch.object(campaign, 'TARGET', target),
+                      patch.object(campaign.prod, 'daily_busy', return_value=busy),
                       patch.object(campaign, 'simulation_history', return_value={
                           'prior': dict(self.measured('prior')['detail'], regular={'code': 'rank(open-close)'})}),
                       patch.object(campaign, 'sample_activity', return_value={'accountActivity': {'httpStatus': 200}}),
@@ -710,6 +711,10 @@ class AutomaticAdmissionTests(unittest.TestCase):
                       patch.object(campaign.time, 'sleep', side_effect=StopIteration)):
                     with self.assertRaises(StopIteration):
                         campaign.run()
+                    if busy:
+                        api.assert_not_called()
+                        self.assertCountEqual(visits, ['local', 'one', 'two'])
+                        continue
                     api.assert_called_once_with('/alphas/waiting/check')
                 if target is None:
                     self.assertEqual(visits, ['waiting', 'one', 'two', 'local'])
@@ -865,6 +870,7 @@ class AutomaticAdmissionTests(unittest.TestCase):
             campaign.research.write(root / 'results-state.json', [waiting, planned])
             campaign.research.write(root / 'slot-allocation.json', {'slots': 8})
             with (patch.object(campaign, 'HERE', root), patch.object(campaign, 'OUT', root),
+                  patch.object(campaign.prod, 'OUTPUT', root),
                   patch.object(campaign.time, 'time', return_value=1000) as clock,
                   patch.object(campaign.time, 'sleep', side_effect=advance),
                   patch.object(campaign.reserve, 'reference', return_value=([waiting['detail']], [])),
