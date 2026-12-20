@@ -549,6 +549,45 @@ class Advisor(unittest.TestCase):
         row['admission']=timeout
         self.assertFalse(a.resume_after_recovery([row],[evidence]))
 
+    def test_prior_timeout_uses_final_full_check_once(self):
+        from brain_v5_backlog import Backlog
+        from brain_check_queue import seconds
+        from unittest.mock import Mock
+        b = Backlog.__new__(Backlog)
+        b.port = Mock()
+        b.reviewed = {'current':'approved'}
+        b.jobs = {'X':{'id':'current'}}
+        def evt(raw, when, retry=1):
+            raw = dict(raw, at='2026-03-01T'+when+'Z')
+            return dict(at=raw['at'], status=raw['status'], response=raw, retryAfter=retry)
+        initial = self.full(SELF_CORRELATION='ERROR')
+        empty = dict(self.single(), body='')
+        h = [evt(initial,'00:00:00'), evt(empty,'00:02:00'), evt(empty,'00:26:59')]
+        r = dict(id='current', alpha='X', checkHistory=h)
+        b.refresh(r)
+        self.assertEqual(r['next'], empty['path'])
+        h.append(evt(empty,'00:27:00',400))
+        b.refresh(r)
+        self.assertEqual(r['next'], initial['path'])
+        self.assertEqual(r['due'], seconds(h[-1]['at']) + 400)
+        h.append(evt(dict(initial,status=429,body=''),'00:34:00',500))
+        b.refresh(r)
+        self.assertEqual(r['due'], seconds(h[-1]['at']) + 500)
+        h.append(evt(dict(initial,body=''),'00:43:00'))
+        b.refresh(r)
+        self.assertEqual(r['due'], seconds(h[-1]['at']) + 315)
+        for last, expected in [(initial,'deferred'),(dict(initial,body=''),'deferred'),
+                               (self.full(),'passed'),(self.full(SELF_CORRELATION='FAIL'),'rejected')]:
+            h.append(evt(last,'00:49:00'))
+            b.refresh(r)
+            self.assertEqual(r['state'], expected)
+            h.pop()
+        h.append(evt(initial,'00:49:00'))
+        r['priorPolls'] = len(h)
+        h.extend([evt(empty,'00:50:00'), evt(empty,'01:15:00')])
+        b.refresh(r)
+        self.assertEqual(r['state'],'deferred')
+
     def test_previous_awaits_diversity_before_correlations(self):
         from brain_v5_backlog import Backlog
         b = Backlog.__new__(Backlog)

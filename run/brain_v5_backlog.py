@@ -66,8 +66,33 @@ class Backlog:
                 else:
                     gap = checks.delay(polls)
             r['due'] = checks.seconds(last['at'])+max(gap,last.get('retryAfter') or 0)
-        if len(seen)>=6 or len(polls)>=12:
-            r['state']='deferred'
+        elapsed = (checks.seconds(seen[-1]['at']) - checks.seconds(seen[0]['at'])
+                   if len(seen) > 1 else 0)
+        timed_out = len(seen) >= 6 or len(polls) >= 12 or elapsed >= prod.BUDGET
+        if timed_out:
+            r['state'] = 'deferred'
+            if '/correlations/' in url and r['haveDiversity'] and seen:
+                self.final_check(r, h, seen[0])
+
+    @staticmethod
+    def final_check(r, history, first):
+        """One full decision after a stalled direct measurement, including one delayed read."""
+        check = f"/alphas/{r['alpha']}/check"
+        # The fallback is per ID. Restarts or a later recovery must not create a new budget.
+        direct = next(e for e in history if '/correlations/' in e['response']['path'])
+        attempts = [e for e in history if e['response']['path'] == check and e['at'] > direct['at']]
+        if attempts:
+            last = attempts[-1]
+            received = [e for e in attempts if e['status'] == 200]
+            if (any(rows_of(r['alpha'], e['response']) for e in attempts) or len(received) >= 2
+                    or len(attempts) >= 4 or last['at'] < first['at']):
+                return
+            gap = 315 if checks.blank(last) else 90
+            r['due'] = checks.seconds(last['at']) + max(gap, last.get('retryAfter') or 0)
+        else:
+            last = history[-1]
+            r['due'] = checks.seconds(last['at']) + max(300, last.get('retryAfter') or 0)
+        r.update(state='pending', next=check)
 
     def open(self):
         return [r for r in self.data.values() if r['state']=='pending']
