@@ -5,7 +5,7 @@ from html import unescape
 from zoneinfo import ZoneInfo
 from urllib.parse import urlencode
 
-from brain_formula_preflight import LITERALS, operator_count, tokens
+from brain_formula_preflight import LITERALS, operator_count, tokens, validate_request
 
 ET = ZoneInfo("America/New_York")
 CATALOG = "/users/self/themes"
@@ -101,6 +101,7 @@ def validate_fields(proposal):
     request = proposal["request"]
     if not observed or inputs(request) != observed:
         raise ValueError("Formula and observed fields differ")
+    validate_request(request)
     if operator_count(request["regular"]) > 64:
         raise ValueError("Operator limit exceeded")
 

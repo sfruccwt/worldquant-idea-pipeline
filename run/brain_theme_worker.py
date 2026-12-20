@@ -2,7 +2,6 @@
 import argparse
 from collections import Counter
 from datetime import datetime
-import json
 import msvcrt
 from pathlib import Path
 import time
@@ -10,6 +9,7 @@ from urllib.parse import urlsplit
 
 import brain_theme as theme
 import brain_theme_runtime as rt
+from brain_theme_history import controls, check_comparison, recent_requests, request_key
 from brain_theme_research import prod, simulation, pnl
 from brain_theme_transport import Transport
 from brain_theme_trial import Trials, curves, lib, references, write
@@ -115,10 +115,6 @@ def get_submitted(get):
             raise RuntimeError("Empty intermediate page")
 
 
-def request_key(req):
-    return (req["regular"].strip(), json.dumps(req["settings"], sort_keys=True))
-
-
 class Worker:
     def __init__(self, folder, api, marker):
         self.folder, self.api, self.marker = folder, api, marker
@@ -131,6 +127,7 @@ class Worker:
         self.pause = 0
         self.pc_after = read(rt.HOME / "pc-next.json", {}).get("after", 0)
         self.submitted = None
+        self.controls = {}
 
     def save(self, phase="running"):
         write(self.folder/"results-state.json", self.jobs)
@@ -193,6 +190,8 @@ class Worker:
         if len(members)!=1 or members!=baseline:
             raise RuntimeError("Unexpected account")
         self.account=next(iter(members))
+        self.controls=controls(self.trials.runs,rt.state()["history"],self.account,rt.OUTPUT,read)
+        write(self.folder/"controls.json",self.controls)
         themes = theme.refresh(self.get)
         opts=self.api("/simulations","OPTIONS")
         fields=opts["body"]["actions"]["POST"]["settings"]["children"]
@@ -220,11 +219,16 @@ class Worker:
         for p in items:
             p.update(researcher=data["researcher"],origin=self.marker)
             if set(p)-{"id","family","title","role","request","thesis","prediction",
-                       "researcher","origin","source","test","designReview","formulaReview","parent"}:
+                       "researcher","origin","source","test","designReview","formulaReview","parent",
+                       "controlAlpha"}:
                 raise ValueError("Unknown proposal fields")
+            check_comparison(p,self.controls)
         keys = [request_key(p["request"]) for p in items]
         if len(set(keys))!=len(keys) or set(keys).intersection(request_key(j["request"]) for j in self.jobs):
             raise ValueError("Repeated formula with the same settings")
+        for alpha,row in self.controls.items():
+            if (row["binding"]["theme"]==data["target"] and request_key(row["request"]) in keys):
+                raise ValueError(f"Existing measurement {alpha}. Use it as an archived control.")
         accepted=self.trials.batch(items,data["target"],self.choices,self.get)
         self.jobs.extend(dict(p,state="queued") for p in accepted)
         return [p["id"] for p in accepted]
@@ -278,7 +282,8 @@ class Worker:
         running=[j["request"] for j in self.jobs if j["state"] in LIVE]
         if not queued or len(running)>=slots:
             return
-        measured=[j["request"] for j in self.jobs if j.get("detail")]
+        measured=recent_requests(self.controls,now())
+        measured.extend(j["request"] for j in self.jobs if j.get("detail"))
         catalog=self.get(theme.CATALOG)
         if catalog["status"]!=200 or not isinstance(catalog["body"],list):
             self.pause=time.time()+max(60,retry(catalog))

@@ -52,3 +52,6 @@
 !/run/brain_theme_runtime.py
 !/run/test-brain-theme-runtime.py
 !/run/brain_theme_worker.py
+!/run/brain_data.py
+!/run/brain_theme_history.py
+!/run/test-brain-theme-history.py
