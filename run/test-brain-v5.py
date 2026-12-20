@@ -22,6 +22,37 @@ CONTEXT = dict(name='participation', formula='rank(volume)', prediction='Higher 
 
 
 class Research(unittest.TestCase):
+    def test_ten_percent_uses_decimal_sharpes_in_the_reserve_and_selection(self):
+        from brain_correlation import correlation_allowed
+        from brain_parallel_reserve import policy
+        import math
+        self.assertTrue(correlation_allowed(.7,1.76,1.6,True))
+        self.assertFalse(correlation_allowed(.7,math.nextafter(1.76,0),1.6,True))
+        self.assertFalse(correlation_allowed(.7,1.76,1.6,False))
+        self.assertFalse(correlation_allowed(.7,1.76,0,True))
+        self.assertFalse(correlation_allowed(.7,1.76,float('nan'),True))
+        self.assertFalse(correlation_allowed(.7,float('inf'),1.6,True))
+        self.assertTrue(correlation_allowed(.699999))
+        a,b=[{'detail':{'is':{'sharpe':n}}} for n in (1.76,1.60)]
+        rules=policy()
+        with patch.object(rules.brain,'comparable_sharpe',return_value=True):
+            ab=rules.exception(a,b,dict(r=.7404))
+            self.assertTrue(ab['allowed'])
+            self.assertEqual(ab['requiredSharpe'],1.76)
+            self.assertFalse(rules.exception(b,a,dict(r=.7404))['allowed'])
+
+    def test_ten_percent_order_is_reversible_only_for_reserves(self):
+        from brain_v5_panel import compare
+        import pandas as pd
+        x=pd.Series(range(900),dtype=float,index=pd.date_range('2021-01-01',periods=900))
+        pair=dict(candidateSharpe=1.60,counterpartSharpe=1.76,days=900,
+                  r=1.,group='reserve',comparable=True)
+        self.assertAlmostEqual(compare(x,x,pair),1.)
+        with self.assertRaisesRegex(ValueError,'No comparable Sharpe exception'):
+            compare(x,x,dict(pair,group='submitted'))
+        with self.assertRaisesRegex(ValueError,'No comparable Sharpe exception'):
+            compare(x,x,dict(pair,comparable=False))
+
     def test_daily_handoff_keeps_the_latest_account_deadline(self):
         import json
         from brain_v5_checks import daily_resume_after

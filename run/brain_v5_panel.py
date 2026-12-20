@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 
 from brain_parallel_reserve import policy
+from brain_correlation import correlation_allowed
 from brain_v5_research import read
 
 
@@ -31,9 +32,9 @@ def compare(x, y, p):
         raise ValueError('Recomputed correlation differs')
     if correlation >= .70:
         a, b = p['candidateSharpe'], p['counterpartSharpe']
-        forward = b > 0 and a >= 1.1*b
-        reverse = p['group'] == 'reserve' and a > 0 and b >= 1.1*a
-        if not p['comparable'] or not (forward or reverse):
+        forward = correlation_allowed(float(correlation), a, b, p['comparable'])
+        reverse = p['group'] == 'reserve' and correlation_allowed(float(correlation), b, a, p['comparable'])
+        if not (forward or reverse):
             raise ValueError('No comparable Sharpe exception')
     return float(correlation)
 

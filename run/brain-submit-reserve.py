@@ -11,6 +11,7 @@ from itertools import combinations
 from pathlib import Path
 
 from brain_reserve_categories import write_categories
+from brain_correlation import correlation_allowed, required_sharpe
 
 from brain_data import ROOT
 OUT = ROOT / 'output'
@@ -179,9 +180,10 @@ def exception(candidate, other, pair):
     a, b = candidate['detail'], other['detail']
     comparable = brain.comparable_sharpe(a, b)
     first, second = a['is'].get('sharpe'), b['is'].get('sharpe')
+    limit = required_sharpe(second)
     return {**pair, 'candidateSharpe': first, 'counterpartSharpe': second,
-            'comparable': comparable, 'requiredSharpe': second * 1.10 if isinstance(second, (int, float)) else None,
-            'allowed': brain.correlation_allowed(pair['r'], first, second, comparable)}
+            'comparable': comparable, 'requiredSharpe': float(limit) if limit is not None else None,
+            'allowed': correlation_allowed(pair['r'], first, second, comparable)}
 
 
 def build(apply=False):

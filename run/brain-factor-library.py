@@ -1,6 +1,5 @@
 import argparse
 import json
-import math
 import re
 import statistics
 import sys
@@ -10,6 +9,7 @@ from pathlib import Path
 from urllib.parse import quote
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from brain_formula_preflight import local_rejection
+from brain_correlation import correlation_allowed
 
 OUT = Path(__file__).resolve().parents[1] / 'output/brain-factor-library-20261114'
 PREFIX = str(time.time_ns())
@@ -253,16 +253,6 @@ def sharpe_basis(detail):
 def comparable_sharpe(one, other):
     basis = sharpe_basis(one)
     return all(value is not None for value in basis.values()) and basis == sharpe_basis(other)
-
-
-def correlation_allowed(r, candidate_sharpe=None, counterpart_sharpe=None, comparable=False):
-    if not isinstance(r, (int, float)) or not math.isfinite(r) or not -1 <= r <= 1:
-        return False
-    if r < .70:
-        return True
-    values = (candidate_sharpe, counterpart_sharpe)
-    return (comparable and all(isinstance(x, (int, float)) and math.isfinite(x) for x in values)
-            and counterpart_sharpe > 0 and candidate_sharpe >= 1.10 * counterpart_sharpe)
 
 
 def self_correlation_unavailable(job):
