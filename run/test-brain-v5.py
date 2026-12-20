@@ -794,6 +794,52 @@ class Advisor(unittest.TestCase):
         self.assertIsNone(a.due_choice([row],t+601,earlier))
 
 
+    def test_cold_production_screen_depends_on_distinct_recent_failed_checks(self):
+        import brain_v5_advisor as a
+        from brain_check_queue import seconds
+        def previous(alpha, at, failed):
+            c = self.full(SELF_CORRELATION='ERROR', PROD_CORRELATION='PENDING') if failed else self.full()
+            c.update(at=at,path=a.path(alpha))
+            return dict(alpha=alpha, checkHistory=[dict(at=at, status=200, response=c, kind='advisor')])
+        x = previous('A','2026-03-01T00:00:00Z',True)
+        y = previous('B','2026-03-01T00:10:00Z',True)
+        fresh = previous('B','2026-03-01T00:21:00Z',False)
+        now = seconds('2026-03-01T00:25:00Z')
+        row = dict(id='x',alpha='X',admission=dict(status='pending',coexistenceChecked=True))
+        self.assertFalse(a.production_leads([x,x],now))
+        self.assertFalse(a.production_leads([x,y],now + 2101))
+        self.assertTrue(a.production_leads([x,y],now))
+        self.assertIs(a.due_choice([row],now,[x,y]),row)
+        self.assertEqual(row['advisorPath'],a.path('X',a.PC))
+        self.assertFalse(a.production_leads([x,fresh,y],now))
+        self.assertIs(a.due_choice([row],now,[x,y,fresh]),row)
+        self.assertEqual(row['advisorPath'],a.path('X'))
+
+    def test_production_screen_cannot_replace_data_diversity_or_extend_wait(self):
+        import brain_v5_advisor as a
+        from brain_check_queue import seconds
+        raw = self.single('prod',.53)
+        now = seconds(raw['at'])
+        row = dict(id='case',alpha='X',admission=dict(status='pending',coexistenceChecked=True))
+        def event(r):
+            return dict(at=r['at'],status=r['status'],response=r,kind='advisor')
+        self.assertEqual(a.assess('X',[raw])['state'],'pending')
+        row['checkHistory'] = [event(dict(raw,body=''))]
+        self.assertEqual(a.route_options(row,now+89),[])
+        self.assertEqual(a.route_options(row,now+105)[0][2],raw['path'])
+        self.assertEqual(a.route_options(row,now+300)[0][2],a.path('X'))
+        row['checkHistory'] = [event(raw)]
+        self.assertEqual(a.route_options(row,now+40)[0][2],a.path('X'))
+        row['checkHistory'] = [event(self.single('prod',.70))]
+        self.assertEqual(a.blocked_measurement('X',row['checkHistory'])['test'],a.PC)
+        self.assertIsNone(a.blocked_measurement('Y',row['checkHistory']))
+        self.assertIsNone(a.blocked_measurement('X',[event(dict(raw,body=''))]))
+        row['checkHistory'] = [event(dict(raw,body='',status=429))]
+        row['checkDue'] = now+420
+        self.assertIsNone(a.due_choice([row],now+390))
+        self.assertIs(a.due_choice([row],now+421),row)
+        self.assertEqual(row['advisorPath'],a.path('X'))
+
     def test_handoff_retains_rate_limits_without_importing_prior_candidates(self):
         from brain_v5_session import worker
         from brain_check_queue import seconds, queued

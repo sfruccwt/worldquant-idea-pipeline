@@ -183,6 +183,11 @@ def blocked_measurement(alpha, history):
     responses = [h['response'] for h in history]
     latest = next((x for x in reversed(responses) if rows_of(alpha,x)), None)
     if not latest:
+        # A high direct value warrants review even before the first complete check.
+        sample = next((x for x in reversed(responses) if correlation(alpha, PC, x) is not None), None)
+        if sample and correlation(alpha, PC, sample) >= .70:
+            return dict(test=PC, value=correlation(alpha, PC, sample), limit=.70,
+                        response=sample, fullCheck=None)
         return None
     rows = {c['name']:c for c in rows_of(alpha,latest)}
     for name in ENDPOINT:
@@ -233,7 +238,32 @@ def recent_turnaround(rows, now):
     return False
 
 
-def route_options(row, now, responsive=False):
+def production_leads(rows, now):
+    """Prefer an independent production screen while two recent full checks stalled."""
+    import brain_check_queue as checks
+    latest = {}
+    for row in rows:
+        alpha = row.get('alpha')
+        if not alpha:
+            continue
+        for event in reversed(row.get('checkHistory', [])):
+            stamp = checks.seconds(event['at'])
+            if stamp < now - 3600:
+                break
+            tests = rows_of(alpha, event['response'])
+            if not tests:
+                continue
+            status = {t['name']:t['result'] for t in tests}
+            stalled = (status.get(DD) == 'PASS' and status.get(SC) == 'ERROR'
+                       and status.get(PC) == 'PENDING')
+            if alpha not in latest or stamp > latest[alpha][0]:
+                latest[alpha] = stamp, stalled
+            break
+    recent = sorted(latest.values(), reverse=True)[:2]
+    return len(recent) == 2 and all(delayed for _, delayed in recent)
+
+
+def route_options(row, now, responsive=False, lead=False):
     """Collect an independent prod result during a slow full check or self check."""
     import brain_check_queue as checks
     alpha = row['alpha']
@@ -244,6 +274,13 @@ def route_options(row, now, responsive=False):
         return [(0, 0, None)]
     routes = [proof['next']]
     pc = path(alpha, PC)
+    primary = path(alpha)
+    screening = (history[0]['response']['path'] == pc if history else lead)
+    checks_sent = any(x['path'] == primary for x in responses)
+    measured = any(correlation(alpha, PC, x) is not None for x in responses)
+    if screening and not checks_sent and not measured:
+        if not history or now < checks.seconds(history[0]['at']) + 300:
+            routes = [pc]
     checked = next((rows_of(alpha, x) for x in reversed(responses) if rows_of(alpha, x)), [])
     verdict = next((r.get('result') for r in checked if r['name'] == PC), None)
     if (pc not in routes and any(x['status'] == 200 and x['path'] == path(alpha) for x in responses)
@@ -270,6 +307,8 @@ def route_options(row, now, responsive=False):
                 # The check continues computing across requests. Poll the same URL sparingly.
                 if responsive and len(prior) == 1:
                     delay = 40
+                elif screening and not checks_sent and len(prior) == 1:
+                    delay = 90
                 else:
                     delay = 310 if url.endswith('/check') else (165 if len(prior) == 1 else 300)
             elif last.get('status') == 200:
@@ -278,7 +317,7 @@ def route_options(row, now, responsive=False):
                 delay = 90
             due = max(due, checks.seconds(last['at']) + max(delay, last.get('retryAfter') or 0))
         if due <= now:
-            priority = 0 if prior else 1 if checked else 2 if not history else 3
+            priority = 0 if prior or (screening and not checks_sent and url == primary) else 1 if checked else 2 if not history else 3
             options.append((priority, due, url))
     return options
 
@@ -311,6 +350,7 @@ def due_choice(jobs, now, previous=()):
         return None
     active = active_routes(rows, now)
     responsive = recent_turnaround(rows, now)
+    lead = production_leads(rows, now)
     choices = []
     for r in ready:
         if r.get('checkDue', 0) > now:
@@ -318,7 +358,7 @@ def due_choice(jobs, now, previous=()):
         history = r.get('checkHistory', [])
         if checks.fresh(r, now) and state['recentStarts'] >= state['newLimit']:
             continue
-        for priority, due, target in route_options(r, now, responsive):
+        for priority, due, target in route_options(r, now, responsive, lead):
             if target:
                 key = target.split('/')[-1]
                 started = any(h.get('status') == 200 and h['response']['path'] == target for h in history)
