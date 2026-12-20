@@ -793,6 +793,8 @@ def run(batch=None):
                     if view['pipeline'] == 'V5':
                         from brain_v5_research import revisit_waiting
                         revisit_waiting(jobs, job)
+                        if late:
+                            late.revisit_after(job)
                 dispatch.save(jobs)
         view = progress(jobs, baseline, slots, active_idea)
         enough = view['targetReached']

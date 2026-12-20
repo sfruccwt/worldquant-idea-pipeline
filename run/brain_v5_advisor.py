@@ -306,13 +306,22 @@ def waiting_for_both(row):
                     for name in ENDPOINT))
 
 
+def unspent(row, receipt):
+    """A local conflict found before any request leaves the recovery opportunity available."""
+    import brain_check_queue as checks
+    local = row.get('admission') or {}
+    return (local.get('status') == 'rejected' and bool(local.get('issues'))
+            and not any(checks.seconds(e['at']) >= receipt['recoveredAt']
+                        for e in row.get('checkHistory', [])))
+
+
 def resume_after_recovery(jobs, previous=()):
     """Spend one independent result on one candidate lacking a reading on that service."""
     import brain_check_queue as checks
     rows = [*jobs, *previous]
     used = {(receipt.get('service'), receipt['recoveredAt'])
             for row in rows for key in ('advisorTimeout', 'finalRecovery')
-            if (receipt := row.get(key)) and 'recoveredAt' in receipt}
+            if (receipt := row.get(key)) and 'recoveredAt' in receipt and not unspent(row, receipt)}
     choices = []
     for row in jobs:
         admission = row.get('admission') or {}
@@ -565,7 +574,7 @@ def production_available(rows, active, now):
 
 
 def start_self_while_waiting(row, now, responsive):
-    """Use a spare slot while the first full report with a low measured PC is computing."""
+    """Use an idle gap before the full report, preserving regular production lookups."""
     import brain_check_queue as checks
     alpha = row['alpha']
     if row.get('finalRecovery') or row.get('advisorTimeout'):
@@ -581,7 +590,17 @@ def start_self_while_waiting(row, now, responsive):
         return False
     value = next((v for h in reversed(history)
                   if (v := correlation(alpha, PC, h['response'])) is not None), None)
-    return value is not None and value < .70
+    if value is not None:
+        return value < .70
+    # A blank production retry at or beyond 165 seconds leaves a gap before the next regular lookup.
+    issued = [e for e in history if e['response'].get('path') == path(alpha,PC)]
+    if not issued or not checks.blank(issued[-1]):
+        return False
+    latest = checks.seconds(issued[-1]['at'])
+    if latest - blank_origin(issued) < PROD_LOOKS[-2]:
+        return False
+    gap, _ = production_retry(issued, now)
+    return now + prod.GAP < latest + gap
 
 
 def wait_to_start(row, now, pending):

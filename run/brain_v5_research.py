@@ -56,7 +56,8 @@ def revisit_waiting(jobs, addition):
     from brain_parallel_reserve import coexistence_pair
     revisited = []
     for row in jobs:
-        if outcome(row) != 'waiting_prod' or row.get('prodStarted') is not None or row.get('checkHistory'):
+        if (outcome(row) != 'waiting_prod' or row.get('prodStarted') is not None
+                or (row.get('checkHistory') and row.get('advisorStarted') is None)):
             continue
         pair, reverse = coexistence_pair(row, addition, 'reserve')
         if pair['r'] is None or (not pair['allowed'] and not reverse):

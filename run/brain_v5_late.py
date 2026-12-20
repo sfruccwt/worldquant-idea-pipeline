@@ -318,6 +318,17 @@ class LateReviews:
                 self.observe(get, [*extra, *current], now)
             return
         self.evaluate(target,get,bool(target['admission'].get('coexistenceChecked')))
+        if target['admission']['status']=='admitted':
+            self.revisit_after(target,current)
+
+    def revisit_after(self, addition, current=()):
+        """A new reserve member can invalidate a local comparison in either queue."""
+        from brain_v5_research import revisit_waiting
+        changed = set(revisit_waiting(self.rows,addition))
+        for directory in {self.owners[r['alpha']] for r in self.rows if r['id'] in changed}:
+            self.save(directory)
+        if current and revisit_waiting(current,addition):
+            self.port.dispatch.save(current)
 
     def evaluate(self, target, get, allow):
         directory = self.owners[target['alpha']]

@@ -65,12 +65,14 @@ def connected(folder, mod):
 
 
 def supervise(folder, mod):
-    """Reconnect once after a transport timeout. The campaign reconciles uncertain POSTs."""
+    """Reconnect once after a transport timeout or an interrupted initial account check. The campaign reconciles uncertain POSTs."""
     previous = mod.load('browser-cleanup.json', {})
     try:
         connected(folder, mod)
     except RuntimeError as exc:
-        if 'MCP request timeout' not in str(exc) or (folder / 'STOP').exists():
+        lost_startup = ('SHARED_TOOL_FAILED' in str(exc) and 'no command was replayed' in str(exc)
+                        and not (folder/'baseline.json').exists() and not (folder/'results-state.json').exists())
+        if (not lost_startup and 'MCP request timeout' not in str(exc)) or (folder / 'STOP').exists():
             raise
         cleanup = mod.load('browser-cleanup.json', {})
         if not released(cleanup if previous != cleanup else {}):

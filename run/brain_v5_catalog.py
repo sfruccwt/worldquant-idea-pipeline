@@ -91,7 +91,7 @@ def compare_curves(curves, details, references, group, end):
     return summary
 
 
-def production_neighbors(curves, subjects, notes):
+def comparison_neighbors(curves, subjects, notes):
     """Local co-movement with a measured peer is a research clue, never a platform check."""
     peers = sorted(set(notes).intersection(curves.columns))
     if not peers or not subjects:
@@ -165,7 +165,26 @@ def local_pnl(tools, subjects):
             tools.evidence._curves[alpha] = path
 
 
-def overlap(details, submitted, pending, end, notes):
+def pending_studies(folder):
+    """Economically retained controls whose consultant verdict may still arrive."""
+    pending = {}
+    previous = read(folder/'slot-allocation.json',{}).get('recoverTrials',[])
+    for root in [folder, *(folder.parent/name for name in previous)]:
+        late = read(root/'late/reviews.json',{})
+        withdrawn = read(root/'late/withdrawals.json',{})
+        for original in read(root/'results-state.json',[]):
+            key = original.get('alpha')
+            row = late.get(key,original)
+            state = (row.get('admission') or {}).get('status')
+            if (not key or row.get('role')!='candidate' or row['id'] in withdrawn
+                    or state not in ('advisor_deferred','window_pending','pending')
+                    or not (row.get('economicReview') or {}).get('retain')):
+                continue
+            pending[key] = dict(id=row['id'],title=row.get('title'),outcome=state)
+    return pending
+
+
+def overlap(details, submitted, pending, end, notes, waiting):
     """Report coverage separately from the count of blocked reference IDs."""
     tools = reserve.policy().tools
     local_pnl(tools, details)
@@ -181,7 +200,8 @@ def overlap(details, submitted, pending, end, notes):
             out[alpha][group] = row
     return dict(asOf=datetime.now(timezone.utc).isoformat(),
                 submitted=sorted(submitted),reserve=sorted(pending),comparisons=out,
-                productionNeighbors=production_neighbors(curves, details, notes))
+                productionNeighbors=comparison_neighbors(curves, details, notes),
+                pendingNeighbors=comparison_neighbors(curves, details, waiting))
 
 
 def note_production(notes, alpha, receipt):
@@ -236,11 +256,14 @@ def build(folder, directory, archive):
     controls = list(observations(measured,history['account'],config,study,aliases,origins,
                                  set(submitted),live,bank))
     basis = {r['alpha'] for r in controls if r['simPass'] and not r['active']}
-    data = overlap({r['id']:r for r in measured if r['id'] in basis},submitted,active,config['endDate'],notes)
+    waiting = pending_studies(folder)
+    data = overlap({r['id']:r for r in measured if r['id'] in basis},submitted,active,config['endDate'],notes,waiting)
     link_comparisons(controls)
     for row in controls:
         row['historicalProduction'] = notes.get(row['alpha'])
         row['productionNeighbor'] = data['productionNeighbors'].get(row['alpha'])
+        row['awaiting'] = row['alpha'] in waiting
+        row['pendingNeighbor'] = data['pendingNeighbors'].get(row['alpha'])
         row['overlap'] = data['comparisons'].get(row['alpha'])
     persist(directory/'overlap.json',data)
     persist(directory/'controls.json',controls)
@@ -303,6 +326,12 @@ def inspect_draft(row, references):
     config = dict(FIELD_SCOPE, language='FASTEXPR', unitHandling='VERIFY')
     inspected = inspect_request(dict(type='REGULAR', regular=row['formula'], settings=config))
     report['operatorCount'] = inspected['operatorCount']
+    # Validity checks that mix field units can fail even when used only for masking.
+    import re
+    sums = [part.strip() for part in row['formula'].split(';')
+            if re.search(r'\bis_nan\s*\(\s*(?:add\s*\(|\w+\s*\+)', part)]
+    if sums:
+        report['verifySameUnits'] = sums
     problems.extend(e['message'] for e in inspected['errors'])
     if row['settings'].keys() - TRADING:
         problems.append('Only trading controls may vary')
@@ -311,7 +340,7 @@ def inspect_draft(row, references):
     if reference:
         report['reference'] = {k:reference[k] for k in (
             'alpha','title','review','comparedBy','settings','historicalProduction','productionNeighbor',
-            'conflicts','overlap','simPass','failed','sharpe','sub','returns','bookSize') if reference.get(k) is not None}
+            'awaiting','pendingNeighbor','conflicts','overlap','simPass','failed','sharpe','sub','returns','bookSize') if reference.get(k) is not None}
         report['changes'] = changes(reference['formula'],row['formula'])
         if not report['changes']:
             problems.append('No change in formula from the measured reference')
@@ -349,11 +378,12 @@ def precedents(controls, reference):
             relation = '同源'
         else:
             continue
-        if not r.get('review') and not r.get('rejectIf'):
+        if not any(r.get(k) for k in ('review','rejectIf','awaiting','pendingNeighbor')):
             continue
         yield dict(relation=relation,alpha=r['alpha'],reference=link,
                    title=r.get('title'),prediction=r.get('prediction'),rejectIf=r.get('rejectIf'),
-                   retain=r.get('retain'),review=r.get('review'),outcome=r.get('outcome'))
+                   retain=r.get('retain'),review=r.get('review'),outcome=r.get('outcome'),
+                   awaiting=bool(r.get('awaiting')),pendingNeighbor=r.get('pendingNeighbor'))
 
 
 def show_precedents(directory, reference):

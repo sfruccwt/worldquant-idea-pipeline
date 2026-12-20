@@ -194,6 +194,38 @@ class Reconnect(unittest.TestCase):
                 start.assert_called_with(path, new.return_value)
                 new.assert_called_once_with(path)
 
+    def test_lost_transport_before_first_account_check(self):
+        from unittest.mock import Mock
+        from brain_v5_session import supervise
+        failure=RuntimeError('SHARED_TOOL_FAILED: inspect this task page before retrying; no command was replayed.')
+        for exists in ('','baseline.json','results-state.json','STOP'):
+            with TemporaryDirectory() as tmp, patch('brain_v5_session.worker') as fresh, \
+                    patch('brain_v5_session.connected',side_effect=[failure,None]) as connect, patch('builtins.print'):
+                root=Path(tmp)
+                if exists:
+                    (root/exists).touch()
+                mod=Mock()
+                mod.load.side_effect=[{},dict(closed=True,remaining=0)]
+                if exists:
+                    with self.assertRaises(RuntimeError):
+                        supervise(root,mod)
+                    fresh.assert_not_called()
+                else:
+                    supervise(root,mod)
+                    fresh.assert_called_once_with(root)
+                    self.assertEqual(connect.call_count,2)
+
+    def test_lost_transport_must_release_the_old_page_before_reconnecting(self):
+        from unittest.mock import Mock
+        from brain_v5_session import supervise
+        failure=RuntimeError('SHARED_TOOL_FAILED: no command was replayed.')
+        with TemporaryDirectory() as tmp, patch('brain_v5_session.connected',side_effect=failure) as start, \
+                patch('brain_v5_session.released',return_value=False) as released:
+            with self.assertRaises(RuntimeError):
+                supervise(Path(tmp),Mock())
+            released.assert_called_once()
+            start.assert_called_once()
+
     def test_no_reconnect_with_live_pages(self):
         from unittest.mock import Mock
         from brain_v5_session import supervise
@@ -759,6 +791,15 @@ class HistoricalComparisons(unittest.TestCase):
             write(trial/'batch-02.json',[k])
             self.assertEqual([r['rows'][0]['id'] for r in incoming(trial,d,11)],['B'])
 
+    def test_review_points_out_sums_in_nan_masks_without_assuming_a_unit_mismatch(self):
+        from brain_v5_catalog import inspect_draft
+        a = Selection().idea()
+        code = 'm=is_nan(add(x,vwap,close,filter=false)); n=!is_nan(ap + ad); is_nan(volume)'
+        view = inspect_draft(dict(a,formula=code),{})
+        self.assertEqual(view['verifySameUnits'],[v.strip() for v in code.split(';')[:2]])
+        separate = 'is_nan(close) || is_nan(volume)'
+        self.assertNotIn('verifySameUnits',inspect_draft(dict(a,formula=separate),{}))
+
     def test_review_bundle_exposes_unknown_reference_and_forecast_errors(self):
         from brain_v5_catalog import inspect_draft
         a = dict(Selection().idea(), referenceId='unknown',formula='x=rank(volume);x')
@@ -858,24 +899,59 @@ class HistoricalComparisons(unittest.TestCase):
             with self.assertRaises(ValueError):
                 panel.references(Path('test'))
 
-    def test_production_neighbors_preserve_distinct_evidence(self):
+    def test_waiting_studies_follow_late_verdicts_and_withdrawals(self):
+        import json
+        from brain_v5_catalog import pending_studies
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            old,trial=root/'old',root/'trial'
+            (old/'late').mkdir(parents=True)
+            trial.mkdir()
+            def save(p,x):
+                p.write_text(json.dumps(x),encoding='utf8')
+            def sample(k):
+                return dict(id=k,alpha=k,role='candidate',economicReview=dict(retain=True),
+                            admission=dict(status='advisor_deferred'))
+            save(trial/'slot-allocation.json',dict(recoverTrials=['old']))
+            save(old/'results-state.json',[sample(k) for k in 'ABCD'])
+            save(old/'late'/'reviews.json',{'A':dict(sample('A'),admission=dict(status='admitted')),
+                    'D':dict(sample('D'),admission=dict(status='rejected'))})
+            save(old/'late'/'withdrawals.json',{'B':dict(alpha='B')})
+            save(trial/'results-state.json',[dict(sample('E'),role='control'),
+                 dict(sample('F'),economicReview=dict(retain=False)),
+                 dict(sample('G'),admission=dict(status='window_pending'))])
+            self.assertEqual(set(pending_studies(trial)),{'C','G'})
+
+    def test_pending_similarity_never_substitutes_for_measured_checks(self):
+        from brain_v5_catalog import precedents,inspect_draft
+        peer=dict(peer='other',r=.96,days=1200,peerObservation=dict(id='waiting'))
+        reference=dict(alpha='R',formula='-close',pendingNeighbor=peer,awaiting=True)
+        report=list(precedents([reference],'R'))
+        self.assertEqual(report[0]['pendingNeighbor'],peer)
+        review=inspect_draft(dict(Selection().idea(),referenceId='R'),{'R':reference})
+        self.assertEqual(review['reference']['pendingNeighbor'],peer)
+        self.assertNotIn('historicalProduction',review['reference'])
+        self.assertNotIn('productionNeighbor',review['reference'])
+        self.assertFalse(review['issues'])
+
+    def test_comparison_neighbors_preserve_distinct_evidence(self):
         import numpy as np
         import pandas as pd
-        from brain_v5_catalog import production_neighbors
+        from brain_v5_catalog import comparison_neighbors
         data = np.arange(751, dtype=float)
         pnl = pd.DataFrame(dict(A=data, B=data*2, C=-data, D=data, E=data),
                            index=pd.bdate_range('2016-01-01',periods=len(data)))
         pnl.loc[pnl.index[:251],'D'] = np.nan
         pnl.loc[pnl.index[:252],'E'] = np.nan
         notes = {'B':dict(value=.79), 'unseen':dict(value=.71)}
-        result = production_neighbors(pnl, list(pnl), notes)
+        result = comparison_neighbors(pnl, list(pnl), notes)
         self.assertEqual(set(result),{'A','D'})
         self.assertEqual(result['A']['peer'],'B')
         self.assertEqual(result['A']['peerObservation'],notes['B'])
         self.assertEqual(result['D']['days'],500)
         self.assertEqual(result['D']['first'],pnl.index[251].date().isoformat())
         self.assertEqual(result['A']['last'],pnl.index[-1].date().isoformat())
-        self.assertEqual(production_neighbors(pnl,['A'],{}),{})
+        self.assertEqual(comparison_neighbors(pnl,['A'],{}),{})
 
     def test_prior_challenges_keep_their_own_id(self):
         from brain_v5_catalog import link_comparisons
@@ -1580,6 +1656,54 @@ class Advisor(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'Inconsistent delayed'):
                 recovered(Path('work'),[row])
 
+    def test_idle_self_start_during_prolonged_blank_production(self):
+        import brain_v5_advisor as a
+        from brain_check_queue import seconds
+        from datetime import datetime,timezone
+        t=seconds(self.full()['at'])
+        def blank(raw, delta):
+            at=datetime.fromtimestamp(t+delta,timezone.utc).isoformat()
+            return dict(response=dict(raw,at=at,body=''),status=200,at=at,kind='advisor')
+        h=[blank(self.single('prod'),d) for d in (0,33,66)]
+        h.append(blank(self.full(),99))
+        item=dict(alpha='X',id='X',advisorStarted=t,checkHistory=h,
+                  admission=dict(status='pending',coexistenceChecked=True))
+        self.assertFalse(a.start_self_while_waiting(item,t+130,set()))
+        self.assertFalse(a.start_self_while_waiting(item,t+165,set()))
+        h.append(blank(self.single('prod'),175))
+        self.assertFalse(a.start_self_while_waiting(item,t+204,set()))
+        self.assertTrue(a.start_self_while_waiting(item,t+205,set()))
+        self.assertFalse(a.start_self_while_waiting(item,t+379,set()))
+        self.assertFalse(a.start_self_while_waiting(item,t+250,{'check'}))
+        self.assertIs(a.due_choice([item],t+205),item)
+        self.assertEqual(item['advisorPath'],a.path('X',a.SC))
+        other=dict(alpha='Y',id='Y',admission=dict(status='pending',coexistenceChecked=True))
+        self.assertIs(a.due_choice([item,other],t+205),other)
+        h.append(blank(self.single('self'),205))
+        self.assertFalse(a.start_self_while_waiting(item,t+255,set()))
+        self.assertIsNone(a.due_choice([item],t+255))
+        self.assertIs(a.due_choice([item],t+409),item)
+        self.assertEqual(item['advisorPath'],a.path('X'))
+
+    def test_idle_look_never_displaces_regular_production(self):
+        import brain_v5_advisor as a
+        from brain_check_queue import seconds
+        from datetime import datetime,timezone
+        t=seconds(self.full()['at'])
+        def blank(raw, delta):
+            at=datetime.fromtimestamp(t+delta,timezone.utc).isoformat()
+            return dict(response=dict(raw,at=at,body=''),status=200,at=at,kind='advisor')
+        h=[blank(self.single('prod'),d) for d in (0,35,182)]
+        h.append(blank(self.full(),310))
+        row=dict(id='X',alpha='X',advisorStarted=t,checkHistory=h,
+                 admission=dict(status='pending',coexistenceChecked=True))
+        self.assertTrue(a.start_self_while_waiting(row,t+425,set()))
+        self.assertFalse(a.start_self_while_waiting(row,t+435,set()))
+        self.assertIs(a.due_choice([row],t+465),row)
+        self.assertEqual(row['advisorPath'],a.path('X',a.PC))
+        h[-1]['retryAfter']=90
+        self.assertFalse(a.start_self_while_waiting(row,t+399,set()))
+
     def test_early_self_uses_only_an_idle_gap_with_low_direct_production(self):
         import brain_v5_advisor as a
         from brain_check_queue import seconds
@@ -1879,6 +2003,45 @@ class Advisor(unittest.TestCase):
         self.assertIs(due_choice([slow,busy,late],now),slow)
         slow['checkHistory'][0]['response']['body']=self.full(PROD_CORRELATION='PENDING')['body']
         self.assertIs(due_choice([slow,busy,fresh,ready],now),slow)
+
+    def test_new_admission_invalidates_cross_trial_conflicts_without_clearing_receipts(self):
+        from brain_v5_late import LateReviews
+        from unittest.mock import Mock
+        def pending(alpha):
+            return dict(parent(alpha),alpha=alpha,advisorStarted=100,checkHistory=[dict(at='kept')],
+                        admission=dict(status='pending',coexistenceChecked=True))
+        late=LateReviews([],Mock())
+        old,other,current=map(pending,'ABC')
+        late.rows=[old,other]
+        late.owners={'A':Path('first'),'B':Path('second')}
+        late.save=Mock()
+        conflict=({'allowed':False,'r':.89},False)
+        reverse=({'allowed':False,'r':.89},True)
+        with patch('brain_parallel_reserve.coexistence_pair',side_effect=[conflict,reverse,conflict]):
+            late.revisit_after({'alpha':'Z'},[current])
+        for r in (old,current):
+            self.assertEqual(research.outcome(r),'waiting_local')
+            self.assertEqual(r['advisorStarted'],100)
+            self.assertEqual(r['checkHistory'],[dict(at='kept')])
+        self.assertEqual(research.outcome(other),'waiting_prod')
+        late.save.assert_called_once_with(Path('first'))
+        late.port.dispatch.save.assert_called_once_with([current])
+
+    def test_local_veto_frees_only_an_unspent_recovery(self):
+        import brain_v5_advisor as a
+        from brain_check_queue import seconds
+        raw=dict(self.single('prod'),path=a.path('Y',a.PC),at='2026-03-01T02:00:00Z')
+        t=seconds(raw['at'])
+        witness=dict(alpha='Y',checkHistory=[dict(at=raw['at'],response=raw,status=200)])
+        for queried in (False,True):
+            rejected=dict(alpha='Z',id='Z',admission=dict(status='rejected',issues=['conflict']),
+                          advisorTimeout=dict(service='prod',recoveredAt=t),checkHistory=[])
+            if queried:
+                blank=dict(self.single('prod'),body='',path=a.path('Z',a.PC),at='2026-03-01T02:00:45Z')
+                rejected['checkHistory']=[dict(at=blank['at'],response=blank,status=200)]
+            job=self.final_sample()
+            self.assertEqual(a.resume_after_recovery([job,rejected],[witness]),[] if queried else ['trial'])
+            self.assertFalse(a.resume_after_recovery([self.final_sample()],[job,rejected,witness]))
 
     def test_recovery_uses_one_priority_across_open_and_closed_trials(self):
         from brain_v5_late import LateReviews
