@@ -79,6 +79,29 @@ class Research(unittest.TestCase):
             write(day,at,429,'125.5')
             self.assertEqual(daily_resume_after(root,retry),seconds(at)+125.5)
 
+    def test_independent_check_handoff(self):
+        from brain_v5_checks import daily_resume_after, theme_resume_after
+        from brain_check_queue import seconds
+        import json
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertEqual(theme_resume_after(root), 0)
+            theme = root/'theme-improvement-runtime'
+            theme.mkdir()
+            note = theme/'pc-next.json'
+            note.write_text(json.dumps({'after':131.5}),encoding='utf8')
+            self.assertEqual(theme_resume_after(root),131.5)
+            note.write_text(json.dumps({'after':272}),encoding='utf8')
+            self.assertEqual(theme_resume_after(root),272)
+            day = root/'brain-daily-submission'/'2026-03-01'
+            day.mkdir(parents=True)
+            when = '2026-03-01T11:02:20Z'
+            job = dict(fullCheck=dict(at='2026-03-01T11:01:00Z',status=200),
+                       lastCheckResponse=dict(at=when,status=429))
+            (day/'results-state.json').write_text(json.dumps([job]),encoding='utf8')
+            self.assertEqual(daily_resume_after(root,lambda r:1),seconds(when)+60)
+            self.assertEqual(daily_resume_after(root,lambda r:145),seconds(when)+145)
+
     def test_controls(self):
         p = parent('P')
         a, b = [research.condition(p, CONTEXT, version=k, mode=k) for k in ('event', 'complement')]
@@ -1527,6 +1550,34 @@ class Advisor(unittest.TestCase):
         self.assertEqual(quick,{'self'})
         self.assertNotIn(raw['path'],[x[2] for x in a.route_options(row,t+50,quick)])
         self.assertIn(raw['path'],[x[2] for x in a.route_options(row,t+50,{'check'})])
+
+    def test_early_empty_preserves_original_service_deadline(self):
+        import brain_v5_advisor as a
+        from brain_check_queue import seconds
+        from datetime import datetime,timezone
+        def empty(r,t):
+            at=datetime.fromtimestamp(t,timezone.utc).isoformat()
+            return dict(at=at,status=200,response=dict(r,at=at,body=''))
+        raw=self.full(SELF_CORRELATION='ERROR')
+        for kind,receipt,normal,extra in [('check',raw,310,168),('self',self.single(),165,40)]:
+            origin=seconds(receipt['at'])
+            history=[] if kind=='check' else [dict(at=raw['at'],status=200,response=raw)]
+            history.extend([empty(receipt,origin),empty(receipt,origin+extra)])
+            row=dict(alpha='X',checkHistory=history)
+            def due(dt):
+                return receipt['path'] in [x[2] for x in a.route_options(row,origin+dt)]
+            with self.subTest(service=kind):
+                self.assertFalse(due(normal-1))
+                self.assertTrue(due(normal))
+                history[-1]['retryAfter']=normal
+                self.assertFalse(due(normal))
+                self.assertTrue(due(extra+normal))
+                history[-1]=empty(receipt,origin+normal-10)
+                self.assertFalse(due(normal+19))
+                self.assertTrue(due(normal+20))
+                history[-1]=empty(receipt,origin+normal)
+                self.assertFalse(due(normal+120))
+                self.assertTrue(due(normal+(310 if kind=='check' else 300)))
 
     def test_try_full_again_only_if_both_direct_results_are_missing(self):
         import brain_v5_advisor as a

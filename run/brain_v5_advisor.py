@@ -455,7 +455,13 @@ def route_options(row, now, responsive=(), lead=False):
                 elif screening and not checks_sent and len(prior) == 1:
                     delay = 90
                 else:
-                    delay = FULL_RETRY if url.endswith('/check') else (165 if len(prior) == 1 else 300)
+                    delay = FULL_RETRY if url == primary else (165 if len(prior) == 1 else 300)
+                    if not followup and len(prior) == 2 and checks.blank(prior[0]):
+                        # An early empty service probe must not restart the original waiting period.
+                        normal = FULL_RETRY if url == primary else 165
+                        elapsed = checks.seconds(last['at']) - checks.seconds(prior[0]['at'])
+                        if elapsed < normal:
+                            delay = max(prod.GAP, normal - elapsed)
             elif last.get('status') == 200:
                 delay = 360
             else:

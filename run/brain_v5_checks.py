@@ -29,16 +29,23 @@ def production_retry(polls, now):
 
 
 def daily_resume_after(root, retry):
-    """Inherit the daily check interval at startup and immediately after its lock clears."""
+    """Inherit published account deadlines at startup and after the daily lock clears."""
     from brain_v5_research import read
-    due = 0
+    due = theme_resume_after(root)
     for report in sorted((root/'brain-daily-submission').glob('????-??-??/results-state.json'))[-2:]:
         for job in read(report, []):
-            receipt = job.get('fullCheck') or {}
-            if receipt.get('at'):
-                gap = 60 if receipt.get('status') == 429 else 30
-                due = max(due, datetime.fromisoformat(receipt['at']).timestamp() + max(gap,retry(receipt)))
+            for field in ('fullCheck','lastCheckResponse'):
+                receipt = job.get(field) or {}
+                if receipt.get('at'):
+                    gap = 60 if receipt.get('status') == 429 else GAP
+                    due = max(due, datetime.fromisoformat(receipt['at']).timestamp() + max(gap,retry(receipt)))
     return due
+
+
+def theme_resume_after(root):
+    """The theme executor records its account cooldown as an absolute epoch after each probe."""
+    from brain_v5_research import read
+    return read(root/'theme-improvement-runtime'/'pc-next.json', {}).get('after', 0)
 
 
 def followup(jobs, current):

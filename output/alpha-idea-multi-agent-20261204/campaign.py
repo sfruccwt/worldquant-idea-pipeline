@@ -734,6 +734,9 @@ def run(batch=None):
             from brain_v5_checks import daily_resume_after
             next_check = max(next_check, daily_resume_after(OUT, dispatch.retry))
             inherit_daily_gap = False
+        if checking and managed and time.time() >= next_check:
+            from brain_v5_checks import theme_resume_after
+            next_check = max(next_check, theme_resume_after(OUT))
         if not revoked and view['pipeline'] == 'V5' and any(
                 row.get('thesis') and not row.get('economicReview')
                 and (row.get('admission') or {}).get('status') in ('pending','advisor_deferred')
