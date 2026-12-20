@@ -129,6 +129,8 @@ class Worker:
         self.pc_after = read(rt.HOME / "pc-next.json", {}).get("after", 0)
         self.submitted = None
         self.controls = {}
+        self.curve_events = read(folder/"curve-reads.json", {})
+        self.pair_wait = {}
 
     def save(self, phase="running"):
         write(self.folder/"results-state.json", self.jobs)
@@ -178,8 +180,17 @@ class Worker:
         path = rt.HOME/"daily-pnl"/f"{alpha}.json"
         if path.is_file():
             return pnl(read(path),alpha)
+        events = self.curve_events.setdefault(alpha, [])
+        if time.time() < self.pause or (events and time.time() < events[-1]["after"]):
+            return {}
         receipt = self.get(f"/alphas/{alpha}/recordsets/daily-pnl")
         curve = pnl(receipt,alpha)
+        code = receipt["status"]
+        interval = 60 if code == 429 else 15
+        after = time.time() + max(interval, retry(receipt)) if not curve else 0
+        events.append(dict(at=receipt["at"], status=code, rows=len(curve),
+                           empty=not receipt.get("body"), retryAfter=retry(receipt), after=after))
+        write(self.folder/"curve-reads.json", self.curve_events)
         if curve:
             path.parent.mkdir(exist_ok=True)
             write(path,receipt)
@@ -267,6 +278,9 @@ class Worker:
             answer=self.folder/path.name.replace("input-","answer-")
             if answer.exists():
                 continue
+            waiting=self.pair_wait.get(path)
+            if waiting and not draining and time.time()<waiting[0]:
+                continue
             data=read(path)
             try:
                 if (data["origin"]!=self.marker or data["researcher"] not in
@@ -274,6 +288,8 @@ class Worker:
                     raise PermissionError("Wrong release")
                 if data["kind"]=="review":
                     result=self.reviews(data)
+                elif draining and waiting:
+                    result=waiting[1]
                 elif draining:
                     raise ValueError("Dispatch closed for this release")
                 elif data["kind"]=="batch":
@@ -283,9 +299,17 @@ class Worker:
                 elif data["kind"]=="pair":
                     records=self.measurements()
                     result=[pair_study(i,records,self.series) for i in data["items"]]
+                    missing={r[k] for r in result if r["status"]=="missing_curve"
+                             for k in ("left","right")}
+                    if missing and time.time() < seconds(data["created"])+120:
+                        due=max([self.pause,time.time()+1]+[
+                            self.curve_events[a][-1]["after"] for a in missing if self.curve_events.get(a)])
+                        self.pair_wait[path]=(min(due,seconds(data["created"])+120),result)
+                        continue
                 else:
                     raise ValueError(data["kind"])
                 self.save()
+                self.pair_wait.pop(path,None)
                 write(answer,dict(ok=True,result=result,at=now()))
             except (KeyError,ValueError,TypeError) as exc:
                 write(answer,dict(ok=False,error=str(exc),at=now()))

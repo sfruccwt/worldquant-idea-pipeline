@@ -102,6 +102,61 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(calls,[target,target])
         self.assertEqual(rt.read(target),dict(id="one"))
 
+    def test_pair_retry_yields_to_other_requests(self):
+        self.release()
+        self.who="analyst"
+        rows=[dict(left="a",right="b",question="Common source?"),
+              dict(left="a",right="c",question="Increment?")]
+        first=worker.queue(self.folder,"pair",rows)
+        next_req=worker.queue(self.folder,"lookup",["/operators"])
+        self.who="producer"
+        calls=[]
+        def api(path):
+            calls.append(path)
+            body={"schema":{"name":"daily-pnl"},"records":[["2016-01-05",1]]}
+            if path.startswith("/alphas/a/") and calls.count(path)==1:
+                body=""
+            return dict(status=200,at=rt.now(),path=path,headers={},body=body)
+
+        w=worker.Worker(self.folder,api,rt.require_executor(self.folder,"run"))
+        w.account="fixture"
+        w.bank_curve=lambda _: {}
+        config=dict(region="AAA",universe="POOL",delay=1,startDate="2014-01-01",
+                    endDate="2023-12-31",simulationMode="FULL",testPeriod="P1Y")
+        w.measurements=lambda:{k:dict(settings=config,bookSize=1000) for k in "abc"}
+        answer=self.folder/first.replace("input-","answer-")
+        base=time.time()
+        with patch.object(worker.time,"time",return_value=base):
+            w.inbox(False)
+            w.inbox(False)
+        self.assertFalse(answer.exists())
+        self.assertTrue((self.folder/next_req.replace("input-","answer-")).exists())
+        with patch.object(worker.time,"time",return_value=base+14):
+            w.inbox(False)
+        self.assertEqual(len(calls),4)
+        with patch.object(worker.time,"time",return_value=base+15.1):
+            w.inbox(False)
+        self.assertEqual(len(calls),5)
+        self.assertEqual([r["status"] for r in rt.read(answer)["result"]],["measured"]*2)
+        events=rt.read(self.folder/"curve-reads.json")
+        self.assertEqual([r["rows"] for r in events["a"]],[0,1])
+        self.assertTrue(events["a"][0]["empty"])
+
+    def test_curve_respects_server_deadline_across_restart(self):
+        self.release()
+        self.who="producer"
+        def limited(path):
+            return dict(status=429,at=rt.now(),path=path,headers={"retry-after":95},body="busy")
+        with patch.object(worker.time,"time",return_value=2000):
+            w=worker.Worker(self.folder,limited,"fixture")
+            w.bank_curve=lambda _: {}
+            self.assertFalse(w.series("test"))
+            self.assertEqual(w.curve_events["test"][-1]["after"],2095)
+        with patch.object(worker.time,"time",return_value=2094):
+            w=worker.Worker(self.folder,self.fail,"fixture")
+            w.bank_curve=lambda _: {}
+            self.assertFalse(w.series("test"))
+
     def test_full_cycle(self):
         example=runpy.run_path(str(Path(__file__).with_name("test-brain-theme.py")))["ThemeTest"]()
         example.setUp()

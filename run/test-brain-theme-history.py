@@ -110,6 +110,7 @@ class HistoryTest(TestCase):
         stats = history.paired_windows(left, right, "2014-01-01", "2023-12-31")
         self.assertEqual(stats["early"], {"days": 450})
         self.assertEqual(stats["late"]["days"], 540)
+        self.assertEqual(stats["lastTwoYears"], {"days": 0})
         self.assertEqual(stats["full"]["days"], 990)
         self.assertAlmostEqual(stats["full"]["r"], -1)
         self.assertEqual(stats["yearsObserved"], 4)

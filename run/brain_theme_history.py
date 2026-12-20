@@ -126,6 +126,7 @@ def paired_windows(x, y, start, end):
     split = (int(start[:4]) + int(end[:4])) // 2
     return dict(full=segment(dates), early=segment([d for d in dates if int(d[:4]) <= split]),
                 late=segment([d for d in dates if int(d[:4]) > split]),
+                lastTwoYears=segment([d for d in dates if int(d[:4]) >= int(end[:4])-1]),
                 yearsAhead=sum(v > 0 for v in annual.values()), yearsObserved=len(annual))
 
 
