@@ -514,6 +514,44 @@ class Selection(unittest.TestCase):
 
 
 class Panel(unittest.TestCase):
+    def test_paired_windows_align_before_counting_and_exclude_other_periods(self):
+        import pandas as pd
+        from brain_v5_panel import paired_windows
+        days = pd.bdate_range('2013-01-01','2024-12-31')
+        x = pd.Series(range(len(days)),index=days,dtype=float)
+        y = x.copy()
+        y.loc['2014-01-01'] = float('nan')
+        y.loc['2019':] -= 1
+        w = paired_windows(x.drop(index=days[300]),y)
+        self.assertEqual(w['early']['days'],len(x.loc['2014':'2018'])-2)
+        self.assertEqual(w['early']['equalDays'],w['early']['days'])
+        self.assertEqual(w['late']['days'],len(x.loc['2019':'2023']))
+        self.assertEqual(w['late']['equalDays'],0)
+        self.assertAlmostEqual(w['late']['meanPnl'][0]-w['late']['meanPnl'][1],1)
+        self.assertEqual((w['yearsAhead'],w['yearsObserved']),(5,10))
+        s = paired_windows(x.loc['2019':].head(499),y)
+        self.assertNotIn('annualized',s['late'])
+        self.assertEqual(s['early']['days'],0)
+
+    def test_curve_rejects_wrong_id_and_duplicate_observations(self):
+        import tempfile
+        from pathlib import Path
+        import json
+        from brain_v5_panel import curve
+        with tempfile.TemporaryDirectory() as tmp:
+            file=Path(tmp)/'curve.json'
+            self.assertIsNone(curve(file,'X'))
+            raw=dict(status=200,path='/alphas/X/recordsets/daily-pnl',
+                     body=dict(schema=dict(name='daily-pnl'),records=[['2022-01-03',2]]))
+            file.write_text(json.dumps(raw),encoding='utf-8')
+            self.assertEqual(curve(file,'X').sum(),2)
+            with self.assertRaises(ValueError):
+                curve(file,'Y')
+            raw['body']['records']*=2
+            file.write_text(json.dumps(raw),encoding='utf-8')
+            with self.assertRaises(ValueError):
+                curve(file,'X')
+
     def test_different_windows(self):
         import pandas as pd
         from brain_v5_panel import compare

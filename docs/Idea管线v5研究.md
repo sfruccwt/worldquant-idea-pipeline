@@ -71,6 +71,12 @@ python -B -X utf8 run/brain_v5_research.py "$workdir" 001 "$proposals"
 
 运行目录的 `economic-reviews.json` 以原提案 id 为键。每条填写 alpha、retain（布尔值）、reviewedAt（带时区）、rejectIf（原判断条件）和 finding（比较结果及解释）。先写临时文件再覆盖该文件，保留已复核记录。执行器只对同一 Alpha、完成回测后给出的有效结论继续核验。控制组不入库。未复核的成品留在本地队列，不占顾问检查请求。验收台账再次核对结论与写入时间。
 
+事前登记了 higherSharpeThan 的同题比较可在回测后直接读取两边的全池、子池和日盈亏。文件只供经济复核使用。原预测与对照分别从候选日盈亏和该轮 late 目录读取。两段都只用双方有记录的同一天，少于 500 个共同交易日的分段只列天数。列表中第一项为原预测，第二项为对照。metrics 或 windows 为空时相应比较尚无证据，不能据此确认胜出。逐年领先数指共同日期上各年累计模拟盈亏较高的年份数。
+
+```powershell
+python -B -X utf8 run/brain_v5_panel.py "$workdir" --paired --out "$workdir/声明对照.json"
+```
+
 ## 顾问待提交资格
 
 1. 实际受理并完成新模拟，核对同账号、同 ID、完整表达式、交易设置和时间。当前使用 USA D1、REGULAR、2014–2023 FULL，按[顾问模拟规则](Idea管线v4顾问验收.md)检查 Sharpe、Fitness、换手、权重集中、子池和时间稳定性。保留原始警告，未识别的警告进入复核。

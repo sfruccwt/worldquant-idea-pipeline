@@ -68,6 +68,64 @@ def order_constraints(records):
     return dict(comparisons=len(records), conflicts=conflicts, precedence=priorities)
 
 
+def curve(file, alpha):
+    result = read(file)
+    if result is None:
+        return None
+    data = result.get('body') or {}
+    if (result.get('status') != 200 or result.get('path') != f'/alphas/{alpha}/recordsets/daily-pnl'
+            or data.get('schema', {}).get('name') != 'daily-pnl' or not data.get('records')):
+        raise ValueError('Wrong daily PnL for ' + alpha)
+    records = pd.DataFrame(data['records'], columns=['date','pnl'])
+    records['date'] = pd.to_datetime(records['date'])
+    if not records['date'].is_unique:
+        raise ValueError('Duplicate daily PnL for ' + alpha)
+    return records.set_index('date')['pnl'].dropna().sort_index()
+
+
+def paired_windows(x, y):
+    """Use the same realized dates for both arms. Last year is part of the second half."""
+    p = pd.concat([x.rename('candidate'),y.rename('control')], axis=1, join='inner').dropna()
+    p = p.sort_index().loc['2014':'2023']
+    def segment(frame):
+        a, b = frame['candidate'], frame['control']
+        row = dict(days=len(frame), equalDays=int(a.eq(b).sum()))
+        if len(frame) < 500:
+            return row
+        r = a.corr(b) if a.std() and b.std() else None
+        return dict(row, r=r, meanPnl=[float(a.mean()),float(b.mean())],
+                    annualized=[sharpe(a),sharpe(b)])
+    annual = p.groupby(p.index.year).sum()
+    return dict(early=segment(p.loc['2014':'2018']), late=segment(p.loc['2019':'2023']),
+                yearsAhead=int(annual.candidate.gt(annual.control).sum()), yearsObserved=len(annual))
+
+
+def paired(folder):
+    """Collect measured comparisons for human review without changing the queue."""
+    from brain_v5_selection import contrast, validate
+    from brain_parallel_reserve import BANK
+    jobs = read(folder/'results-state.json')
+    controls = {j['id']:j for j in jobs if j.get('role') == 'control'}
+    pairs = []
+    for job in jobs:
+        plan = job.get('thesis') or {}
+        if not plan.get('higherSharpeThan'):
+            continue
+        validate(job)
+        result = contrast(job,controls)
+        item = dict(id=job['id'], alpha=job.get('alpha'), other=plan['higherSharpeThan'],
+                    rejectIf=plan['rejectIf'], status=(job.get('admission') or {}).get('status'),
+                    metrics=result, windows=None)
+        if result:
+            c = result['control']
+            x = curve(BANK/'daily-pnl'/(job['alpha']+'.json'),job['alpha'])
+            y = curve(folder/'late'/('curve-'+c+'.json'),c)
+            if x is not None and y is not None:
+                item['windows'] = paired_windows(x,y)
+        pairs.append(item)
+    return dict(pairs=pairs)
+
+
 def audit(folder, ledger):
     evidence = policy().tools.evidence
     verified, total = [], 0
@@ -104,10 +162,16 @@ def audit(folder, ledger):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('folder', type=Path)
-    parser.add_argument('ledger', type=Path)
+    parser.add_argument('ledger', type=Path, nargs='?')
+    parser.add_argument('--paired', action='store_true')
     parser.add_argument('--out', type=Path)
     args = parser.parse_args()
-    result = audit(args.folder, read(args.ledger))
+    if args.paired == bool(args.ledger):
+        parser.error('Supply either a ledger or --paired')
+    result = paired(args.folder) if args.paired else audit(args.folder, read(args.ledger))
     if args.out:
         args.out.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
-    print({k:v for k,v in result.items() if k != 'sample'})
+    if args.paired:
+        print(len(result['pairs']) if args.out else json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print({k:v for k,v in result.items() if k != 'sample'})
