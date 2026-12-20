@@ -625,6 +625,70 @@ class Panel(unittest.TestCase):
                                            dict(first='new',second='b',r=.86)])
 
 
+class HistoricalComparisons(unittest.TestCase):
+    def test_sources_keep_the_actual_settings_and_counterevidence(self):
+        import brain_consultant as rules
+        from brain_v5_catalog import observations
+        config = dict(instrumentType='EQUITY',region='USA',delay=1,universe='TOP3000',
+                      simulationMode='FULL',decay=2,**rules.WINDOW)
+        checks = [dict(name=n,result='PASS') for n in rules.BASIC|{'LOW_2Y_SHARPE'}]
+        sample = dict(type='REGULAR',author='one',id='A',settings=config,
+                      regular={'code':'close'},**{'is':dict(checks=checks)})
+        rows = [sample, sample, dict(sample,id='B',settings=dict(config,decay=3)),
+                dict(sample,id='C',author='another'),
+                dict(sample,id='D',settings=dict(config,universe='TOP1000')),
+                dict(sample,id='F',**{'is':dict(checks=[dict(name='LOW_SHARPE',result='FAIL')])})]
+        past = dict(id='past',economicReview=dict(finding='unchanged'))
+        result = list(observations(rows,'one',config,{'F':('prior',past)},{'A':'old'},{},
+                                   {'old'},{'old'},{'old','B'}))
+        self.assertEqual([x['alpha'] for x in result],['A','B','F'])
+        self.assertTrue(result[0]['active'] and result[0]['submitted'])
+        self.assertTrue(result[1]['existing'] and not result[1]['active'])
+        self.assertEqual(result[1]['settings'],{'decay':3})
+        self.assertFalse(result[2]['simPass'])
+        self.assertEqual(result[2]['review'],'unchanged')
+
+    def test_measured_overlap_is_bound_to_the_original_alpha(self):
+        from brain_v5_catalog import note_production
+        notes = {}
+        direct = dict(at='2026-02-01T00:03:00Z',status=200,path='/alphas/X/correlations/prod',
+                      body={'schema':{'name':'prodCorrelation'},'max':.72})
+        note_production(notes,'Y',direct)
+        note_production(notes,'X',direct)
+        note_production(notes,'X',dict(direct,at='2026-02-01T00:04:00Z',body=''))
+        self.assertEqual(set(notes),{'X'})
+        self.assertEqual(notes['X']['value'],.72)
+        check = dict(at='2026-02-01T00:05:00Z',status=200,path='/alphas/X/check',
+                     body={'is':{'checks':[dict(name='PROD_CORRELATION',value=.69,result='PASS')]}})
+        note_production(notes,'X',check)
+        note_production(notes,'X',direct)
+        self.assertEqual(notes['X']['verdict'],'PASS')
+        self.assertEqual(notes['X']['value'],.69)
+
+    def test_live_reference_window_and_unknown_coverage(self):
+        import pandas as pd
+        import numpy as np
+        import brain_v5_catalog as cat
+        dates = pd.bdate_range('2018-01-01','2023-12-31')
+        x=np.arange(len(dates))%7
+        curves = pd.DataFrame(dict(X=x,Y=x,Z=x.astype(float)),index=dates)
+        curves.loc[:'2019-12-31','Y'] *= -1
+        curves.loc[:'2023-11-30','Z'] = np.nan
+        def compare(job,other,group):
+            tmp = curves.loc['2020-01-01':] if group=='submitted' else curves
+            return dict(r=tmp.X.corr(tmp.Y),allowed=False,days=len(tmp)),group=='reserve'
+        def measure(group):
+            return cat.compare_curves(curves,{'X':{}},{'Y':{},'Z':{}},group,'2023-12-31')['X']
+        with patch.object(cat.reserve,'coexistence_pair',side_effect=compare):
+            submitted=measure('submitted')
+            pending=measure('reserve')
+        self.assertEqual(submitted['conflicts'],['Y'])
+        self.assertEqual(pending['conflicts'],[])
+        self.assertGreater(pending['days'],submitted['days'])
+        self.assertEqual((pending['comparable'],pending['scope']),(1,2))
+        self.assertLess(pending['r'],submitted['r'])
+
+
 class Advisor(unittest.TestCase):
     def full(self, **changes):
         import brain_consultant as rules
@@ -694,7 +758,9 @@ class Advisor(unittest.TestCase):
             row['checkHistory'].append(dict(status=x['status'],at=x['at'],response=x,kind='advisor'))
         first = self.full(SELF_CORRELATION='ERROR',PROD_CORRELATION='PENDING')
         t = datetime.fromisoformat(first['at']).timestamp()
-        self.assertIs(a.due_choice([row],t),row)
+        recent = dict(self.full(),path=a.path('Y'))
+        prior = dict(alpha='Y',checkHistory=[dict(at=recent['at'],status=200,response=recent)])
+        self.assertIs(a.due_choice([row],t,[prior]),row)
         self.assertEqual(row['advisorPath'],first['path'])
         append(dict(first,body=''))
         a.due_choice([row],t+60)
@@ -1803,6 +1869,66 @@ class Advisor(unittest.TestCase):
         self.assertIs(a.due_choice([row],now,[x,y,fresh]),row)
         self.assertEqual(row['advisorPath'],a.path('X'))
 
+    def test_quiet_screen_reserves_first_retry_and_still_gets_full_check(self):
+        from datetime import datetime,timezone
+        from brain_check_queue import seconds
+        import brain_v5_advisor as a
+        start=self.single('prod')['at']
+        now=seconds(start)
+        def job(alpha):
+            return dict(id=alpha,alpha=alpha,admission=dict(status='pending',coexistenceChecked=True),
+                        checkHistory=[],economicReview=dict(reviewedAt=start))
+        first=job('X')
+        self.assertIs(a.due_choice([first],now),first)
+        self.assertEqual(first['advisorPath'],a.path('X',a.PC))
+        def empty(offset):
+            at=datetime.fromtimestamp(now+offset,timezone.utc).isoformat()
+            raw=dict(self.single('prod'),body='',at=at)
+            first['checkHistory'].append(dict(response=raw,at=at,kind='advisor',status=200))
+        empty(0)
+        other=job('A')
+        self.assertIsNone(a.due_choice([first],now+29))
+        self.assertIs(a.due_choice([other,first],now+30),first)
+        self.assertEqual(first['advisorPath'],a.path('X',a.PC))
+        empty(30)
+        self.assertIs(a.due_choice([other,first],now+60),other)
+        self.assertEqual(other['advisorPath'],a.path('A'))
+        self.assertIs(a.due_choice([first],now+60),first)
+        self.assertEqual(first['advisorPath'],a.path('X',a.PC))
+        empty(60)
+        self.assertIs(a.due_choice([first],now+90),first)
+        self.assertEqual(first['advisorPath'],a.path('X'))
+        first['checkHistory'][-1]['response']['body']=self.single('prod')['body']
+        self.assertIs(a.due_choice([first],now+90),first)
+        self.assertEqual(first['advisorPath'],a.path('X'))
+        self.assertEqual(a.assess('X',[h['response'] for h in first['checkHistory']])['state'],'pending')
+
+    def test_closed_queue_allows_a_cold_start_after_five_quiet_minutes(self):
+        import brain_v5_advisor as a
+        from brain_check_queue import seconds
+        raw = dict(self.single('prod'),path=a.path('Y',a.PC),body='')
+        clock = seconds(raw['at'])
+        old = dict(id='Y',alpha='Y',admission=dict(status='advisor_deferred'),
+                   checkHistory=[dict(response=raw,at=raw['at'],status=200,kind='advisor')])
+        fresh = dict(id='X',alpha='X',admission=dict(status='pending',coexistenceChecked=True))
+        self.assertIs(a.due_choice([fresh],clock+299,[old]),fresh)
+        self.assertEqual(fresh['advisorPath'],a.path('X'))
+        self.assertIs(a.due_choice([fresh],clock+300,[old]),fresh)
+        self.assertEqual(fresh['advisorPath'],a.path('X',a.PC))
+
+    def test_recovering_service_uses_first_slot_for_full_evidence(self):
+        from brain_check_queue import seconds
+        import brain_v5_advisor as a
+        def empty(at):
+            return dict(at=at,status=200,kind='advisor',response=dict(
+                self.full(),at=at,body='',path=a.path('Y')))
+        expired=dict(id='old',alpha='Y',checkHistory=[empty(t) for t in (
+            '2026-03-01T00:00:00Z','2026-03-01T00:01:00Z','2026-03-01T00:02:00Z')])
+        fresh=dict(id='X',alpha='X',admission=dict(status='pending',coexistenceChecked=True))
+        now=seconds('2026-03-01T00:16:00Z')
+        self.assertIs(a.due_choice([fresh],now,[expired]),fresh)
+        self.assertEqual(fresh['advisorPath'],a.path('X'))
+
     def test_prod_retries_use_elapsed_time_including_after_restart(self):
         from datetime import datetime, timezone
         from brain_check_queue import seconds
@@ -1935,7 +2061,8 @@ class Advisor(unittest.TestCase):
         row['checkHistory'] = [event(dict(raw,body=''))]
         self.assertEqual(a.route_options(row,now+29),[])
         self.assertEqual(a.route_options(row,now+30)[0][2],raw['path'])
-        self.assertEqual(a.route_options(row,now+105)[0][2],raw['path'])
+        self.assertEqual(a.route_options(row,now+89)[0][2],raw['path'])
+        self.assertEqual(a.route_options(row,now+90)[0][2],a.path('X'))
         self.assertEqual(a.route_options(row,now+300)[0][2],a.path('X'))
         row['checkHistory'] = [event(raw)]
         self.assertEqual(a.route_options(row,now+40)[0][2],a.path('X'))
@@ -1947,6 +2074,11 @@ class Advisor(unittest.TestCase):
         row['checkDue'] = now+420
         self.assertIsNone(a.due_choice([row],now+390))
         self.assertIs(a.due_choice([row],now+421),row)
+        self.assertEqual(row['advisorPath'],a.path('X'))
+        del row['checkDue']
+        row['checkHistory'][0]['retryAfter'] = 700
+        self.assertIsNone(a.due_choice([row],now+699))
+        self.assertIs(a.due_choice([row],now+700),row)
         self.assertEqual(row['advisorPath'],a.path('X'))
 
     def test_handoff_retains_rate_limits_without_importing_prior_candidates(self):
@@ -1973,6 +2105,29 @@ class Advisor(unittest.TestCase):
             with patch.object(api.time, 'time', return_value=now + 2):
                 self.assertEqual(api.check_health([])['recentStarts'],1)
                 self.assertEqual(api.check_health([])['newLimit'],2)
+
+    def test_deferred_reads_retain_their_cooldown_without_reopening_candidates(self):
+        from brain_v5_session import worker
+        from brain_check_queue import seconds,queued
+        import json
+        with TemporaryDirectory() as folder:
+            root=Path(folder)
+            home=root/'previous'
+            home.mkdir()
+            api=worker(home)
+            api.save('checkpoint.json',dict(phase='paused',inflight=[]))
+            api.save('results-state.json',[])
+            api.save('slot-allocation.json',dict(recoverTrials=['old']))
+            late=root/'old'/'late'
+            late.mkdir(parents=True)
+            at='2026-03-01T00:14:00Z'
+            row=dict(id='past',alpha='X',admission=dict(status='pending',coexistenceChecked=True),
+                     checkHistory=[dict(at=at,kind='advisor',status=429,retryAfter=120)])
+            (late/'reviews.json').write_text(json.dumps({'X':row}),encoding='utf8')
+            inherited=api.previous_checks(home)
+            self.assertEqual(api.resume_check_time(inherited),seconds(at)+120)
+            self.assertFalse(queued(inherited[0]))
+            self.assertEqual(api.previous_checks(home,['old']),[])
 
     def test_prior_audit_outage_blocks_refill_and_checkpoint_together(self):
         from brain_v5_session import worker

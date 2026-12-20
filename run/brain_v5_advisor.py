@@ -14,6 +14,8 @@ PC = 'PROD_CORRELATION'
 DD = 'DATA_DIVERSITY'
 ENDPOINT = {SC:'self', PC:'prod'}
 FULL_RETRY = 310
+# Allow the first prod retry and its spare look before starting the full check.
+SCREEN_WINDOW = 3 * prod.GAP
 SPARE_PRIORITY = 4  # Lower than every regular check.
 
 
@@ -413,8 +415,18 @@ def route_options(row, now, responsive=(), lead=False):
     screening = (history[0]['response']['path'] == pc if history else lead)
     checks_sent = any(x['path'] == primary for x in responses)
     measured = any(correlation(alpha, PC, x) is not None for x in responses)
-    if screening and not checks_sent and not measured:
-        if not history or now < checks.seconds(history[0]['at']) + 300:
+    screen_due = 0
+    if screening and not checks_sent:
+        window = SCREEN_WINDOW
+        if history:
+            last = history[-1]
+            wait = max(120 if last.get('status') == 429 else prod.GAP,
+                       last.get('retryAfter') or 0)
+            screen_due = checks.seconds(last['at']) + wait
+            # A server-delayed prod request keeps its original retry slot.
+            if wait > prod.GAP:
+                window = 300
+        if not measured and (not history or now < checks.seconds(history[0]['at']) + window):
             routes = [pc]
     checked = next((rows_of(alpha, x) for x in reversed(responses) if rows_of(alpha, x)), [])
     verdict = next((r.get('result') for r in checked if r['name'] == PC), None)
@@ -441,7 +453,7 @@ def route_options(row, now, responsive=(), lead=False):
     for url in routes:
         polls = [h for h in history if h['response'].get('path') == url]
         prior = [h for h in polls if h.get('status') == 200]
-        due = row.get('checkDue', 0)
+        due = max(row.get('checkDue', 0), screen_due)
         spare = False
         if polls:
             last = polls[-1]
@@ -525,7 +537,12 @@ def due_choice(jobs, now, previous=()):
         return None
     active = active_routes(rows, now)
     responsive = recent_turnaround(rows, now)
-    lead = production_leads(rows, now)
+    quiet = (not any(r.get('checkHistory') for r in ready) and all(
+        not r.get('checkHistory') or checks.seconds(r['checkHistory'][-1]['at']) <= now - 300
+        for r in rows))
+    # During an outage the full check must keep the next five-minute probe.
+    lead = (not state['nextProbeAt'] and active['prod'] < 3
+            and (quiet or production_leads(rows, now)))
     choices = []
     imminent = False
     for r in ready:
@@ -557,11 +574,14 @@ def due_choice(jobs, now, previous=()):
                     priority, due = 0, checks.seconds(first['at'])
                 if target == last_needed and priority != SPARE_PRIORITY:
                     priority = -2
+                elif (key == 'prod' and started and len(history) == 1
+                      and checks.blank(history[0]) and not state['nextProbeAt']):
+                    priority = -1
                 elif key == 'check' and started and not any(
                         rows_of(r['alpha'], h['response']) for h in history):
                     priority = -1
-                elif key == 'check' and not history and not state['nextProbeAt']:
-                    # Order a first full check against due retries by actual time waiting.
+                elif key in ('check','prod') and not history and not state['nextProbeAt']:
+                    # Order a first request against due retries by actual time waiting.
                     approval = (r.get('economicReview') or {}).get('reviewedAt')
                     if approval:
                         priority, due = 0, max(due, checks.seconds(approval))

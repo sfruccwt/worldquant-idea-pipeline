@@ -1,0 +1,175 @@
+"""Read-only comparison library for V5 researchers. No signal generation or BRAIN requests."""
+import argparse
+from datetime import datetime, timezone
+from pathlib import Path
+
+import brain_parallel_reserve as reserve
+from brain_consultant import decision, scope
+from brain_data import OUTPUT
+from brain_formula_preflight import input_names
+from brain_v5_research import read
+from brain_v5_runtime import persist
+
+TRADING = {'neutralization', 'truncation', 'decay'}
+
+
+def fixed(settings):
+    return {k:v for k,v in settings.items() if k not in TRADING}
+
+
+def observations(history, account, settings, study, aliases, sources, submitted, active, bank):
+    """Keep both positive and negative measurements under the same fixed settings."""
+    defaults = fixed(settings)
+    seen = set()
+    for row in history:
+        alpha, config = row['id'], row['settings']
+        metrics = row.get('is') or {}
+        checks = metrics.get('checks') or []
+        code = (row.get('regular') or {}).get('code')
+        if (alpha in seen or row.get('author') != account or row.get('type') != 'REGULAR'
+                or not code or not checks or not scope(config) or fixed(config) != defaults):
+            continue
+        seen.add(alpha)
+        folder, job = study.get(alpha, ('',{}))
+        original = aliases.get(alpha,alpha)
+        ids = {alpha,original}
+        old = sources.get(original,{})
+        report = job.get('admission') or {}
+        sub = next((r.get('value') for r in checks if r['name']=='LOW_SUB_UNIVERSE_SHARPE'),None)
+        yield dict(alpha=alpha,original=original,existing=bool(ids & bank),
+                   active=bool(ids & active),submitted=bool(ids & submitted),
+                   sourceFolder=folder,sourceId=job.get('id'),role=job.get('role'),
+                   title=job.get('title') or old.get('description') or row.get('name'),
+                   prediction=job.get('prediction'),test=job.get('test'),
+                   comparison=(job.get('thesis') or {}).get('comparison'),
+                   review=(job.get('economicReview') or {}).get('finding'),outcome=report.get('status'),
+                   conflicts=[p['against'] for p in report.get('pairs',[]) if not p['allowed']],
+                   simPass=decision(checks,simulation=True)=='passed',
+                   failed=[r['name'] for r in checks if r.get('result')=='FAIL'],
+                   sharpe=metrics.get('sharpe'),sub=sub,fitness=metrics.get('fitness'),
+                   turnover=metrics.get('turnover'),margin=metrics.get('margin'),
+                   coverage=[metrics.get('longCount'),metrics.get('shortCount')],
+                   fields=sorted(set(input_names(code))),formula=code,
+                   settings={k:v for k,v in config.items() if k in TRADING})
+
+
+def compare_curves(curves, details, references, group, end):
+    """Find possible conflicts in one pass, then use admission rules on individual pairs."""
+    import pandas as pd
+    end = pd.Timestamp(end)
+    subset = curves[list(details)+sorted(references)]
+    if group=='submitted':
+        start = end - pd.DateOffset(years=4) + pd.Timedelta(days=1)
+        subset = subset.loc[start:end]
+    correlations = subset.corr(min_periods=500).loc[list(details),sorted(references)]
+    summary = {}
+    for alpha,detail in details.items():
+        usable = correlations.loc[alpha].dropna()
+        row = dict(scope=len(references),comparable=len(usable),conflicts=[])
+        summary[alpha] = row
+        if usable.empty:
+            continue
+        nearest = usable.idxmax()
+        sample = dict(alpha=alpha,detail=detail)
+        for other in sorted({nearest,*usable[usable>=.70-1e-9].index}):
+            pair, reverse = reserve.coexistence_pair(sample,references[other],group)
+            if pair['r'] is None or abs(pair['r']-float(usable[other])) > 1e-7:
+                raise ValueError('Inconsistent daily PnL comparison: '+alpha+' '+other)
+            if not (pair['allowed'] or reverse):
+                row['conflicts'].append(other)
+            if other == nearest:
+                row.update(nearest=nearest,r=pair['r'],days=pair['days'])
+    return summary
+
+
+def overlap(details, submitted, pending, end):
+    """Report coverage separately from the count of blocked reference IDs."""
+    tools = reserve.policy().tools
+    for path in OUTPUT.glob('alpha-idea-v5-*/late/curve-*.json'):
+        alpha = path.stem[6:]
+        if alpha not in details or tools.curve(alpha):
+            continue
+        receipt = read(path)
+        if (receipt.get('status')==200 and receipt.get('path')==f'/alphas/{alpha}/recordsets/daily-pnl'
+                and ((receipt.get('body') or {}).get('schema') or {}).get('name')=='daily-pnl'):
+            tools.evidence._curves[alpha] = path
+    ids = set(submitted) | set(pending)
+    details = {k:v for k,v in details.items() if k not in ids and tools.curve(k)}
+    missing = sorted(k for k in ids if not tools.curve(k))
+    if missing:
+        raise ValueError('Missing reference PnL: '+', '.join(missing))
+    curves = tools.evidence.pd.DataFrame({k:tools.evidence.series(k) for k in sorted(ids|set(details))})
+    out = {k:{} for k in details}
+    for group,refs in [('submitted',submitted),('reserve',pending)]:
+        for alpha,row in compare_curves(curves,details,refs,group,end).items():
+            out[alpha][group] = row
+    return dict(asOf=datetime.now(timezone.utc).isoformat(),
+                submitted=sorted(submitted),reserve=sorted(pending),comparisons=out)
+
+
+def note_production(notes, alpha, receipt):
+    """A dated observation belongs only to its original control."""
+    from brain_v5_advisor import PC, correlation, rows_of
+    value = correlation(alpha, PC, receipt)
+    label = 'direct'
+    if value is None:
+        row = next((r for r in rows_of(alpha,receipt)
+                    if r['name']==PC and r.get('result') in ('PASS','FAIL')), {})
+        value, label = row.get('value'), row.get('result')
+    at = receipt.get('at')
+    if not at or type(value) not in (float,int) or not -1 <= value <= 1:
+        return
+    if alpha not in notes or datetime.fromisoformat(at) > datetime.fromisoformat(notes[alpha]['at']):
+        notes[alpha] = dict(at=at,value=value,verdict=label)
+
+
+def build(folder, directory, archive):
+    if not read(folder/'trial-end.json',{}).get('endedAt'):
+        raise ValueError('Provide a closed trial')
+    history = read(folder/'consultant-history.json')
+    current = [j['detail'] for j in read(folder/'results-state.json') if j['state']=='complete']
+    config = current[0]['settings']
+    measured = history['rows'] + current
+    sent,ideas = reserve.reference(current_idea=True)
+    submitted = {s['id']:dict(alpha=s['id'],detail=s) for s in sent}
+    active = {r['alpha']:r for r in ideas}
+    live = set(submitted) | set(active)
+    bank = set(submitted) | {r['alpha'] for r in read(reserve.BANK/'representatives.json')}
+    aliases = {r['newID']:r['alpha'] for r in read(archive/'historical-projections.json',[])}
+    origins = read(archive/'historical-sources.json',{})
+    study, notes = {}, {}
+    for path in OUTPUT.glob('v5-improvement-*/*/events.json'):
+        for event in read(path,[]):
+            if event.get('alpha') and event.get('response'):
+                note_production(notes,event['alpha'],event['response'])
+    for root in sorted(OUTPUT.glob('alpha-idea-v[45]-*')):
+        if root!=archive and not (root/'trial-end.json').is_file():
+            if read(root/'checkpoint.json',{}).get('phase') not in ('completed','paused'):
+                continue
+        for job in read(root/'results-state.json',[]):
+            if job.get('state')=='complete' and job.get('alpha'):
+                study[job['alpha']] = (root.name,job)
+                for event in job.get('checkHistory',[]):
+                    note_production(notes,job['alpha'],event.get('response') or {})
+        for alpha,updated in read(root/'late/reviews.json',{}).items():
+            for event in updated.get('checkHistory',[]):
+                note_production(notes,alpha,event['response'])
+    controls = list(observations(measured,history['account'],config,study,aliases,origins,
+                                 set(submitted),live,bank))
+    basis = {r['alpha'] for r in controls if r['simPass'] and not r['active']}
+    data = overlap({r['id']:r for r in measured if r['id'] in basis},submitted,active,config['endDate'])
+    for row in controls:
+        row['historicalProduction'] = notes.get(row['alpha'])
+        row['overlap'] = data['comparisons'].get(row['alpha'])
+    persist(directory/'overlap.json',data)
+    persist(directory/'controls.json',controls)
+    return len(controls),len(data['comparisons'])
+
+
+if __name__=='__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('trial',type=Path)
+    parser.add_argument('directory',type=Path)
+    parser.add_argument('--archive',type=Path,required=True)
+    args = parser.parse_args()
+    print('Matched observations and comparable controls:',*build(args.trial,args.directory,args.archive))

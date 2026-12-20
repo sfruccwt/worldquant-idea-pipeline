@@ -478,13 +478,20 @@ def dispatch_queue(jobs, scoped, active_idea, now):
             and now >= job.get('dispatchDue', 0)]
 
 
-def previous_checks(folder):
-    """Carry over the account cooldown without importing prior candidates or decisions."""
+def previous_checks(folder, recovering=()):
+    """Carry the last account clocks, including late readings owned by an earlier trial."""
     cp = research.read(folder / 'checkpoint.json')
     if cp['phase'] not in ('paused', 'completed') or cp['inflight']:
         raise ValueError('Previous trial is still active')
-    return [dict(id=row['id'], alpha=row['alpha'], checkHistory=row['checkHistory'])
-            for row in research.read(folder / 'results-state.json') if row.get('checkHistory')]
+    rows = research.read(folder / 'results-state.json') if folder.name not in recovering else []
+    policy = folder / 'slot-allocation.json'
+    if policy.is_file():
+        for owner in research.read(policy).get('recoverTrials', []):
+            path = folder.parent / owner / 'late' / 'reviews.json'
+            if owner not in recovering and path.is_file():
+                rows.extend(research.read(path).values())
+    return [dict(id=r['id'], alpha=r['alpha'], checkHistory=r['checkHistory'])
+            for r in rows if r.get('checkHistory')]
 
 
 def check_health(jobs):
@@ -614,7 +621,7 @@ def run(batch=None):
     previous = policy.get('reviewFolder')
     earlier = policy.get('previousTrial') if OPENING_STATE is None else None
     recover = policy.get('recoverTrials', []) if OPENING_STATE is None else []
-    carried = previous_checks(OUT / earlier) if earlier and earlier not in recover else []
+    carried = previous_checks(OUT / earlier, recover) if earlier else []
     late = None
     if recover:
         from brain_v5_late import LateReviews
@@ -800,6 +807,9 @@ def run(batch=None):
             save('reserve-readback.json', snapshot(*reserve.reference()))
             view = progress(jobs, baseline, slots, active_idea)
             view['waitingParents'] = waiting_parents
+            if late:
+                view['lateDeferred'] = [r['id'] for r in late.pending()]
+                view['lateAdmitted'] = [r['alpha'] for r in late.rows if r['admission']['status'] == 'admitted']
             complete = view['targetReached'] and settled
             if draining or dispatch.stopped() or complete:
                 view['phase'] = 'completed' if complete else 'paused'
