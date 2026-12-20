@@ -7,13 +7,14 @@ import brain_consultant as consultant
 import brain_consultant_daily as daily
 import brain_prod_check as prod
 from brain_v5_selection import reviewed, validate
-from brain_v5_checks import production_delay
+from brain_v5_checks import production_retry
 
 SC = 'SELF_CORRELATION'
 PC = 'PROD_CORRELATION'
 DD = 'DATA_DIVERSITY'
 ENDPOINT = {SC:'self', PC:'prod'}
 FULL_RETRY = 310
+SPARE_PRIORITY = 4  # Lower than every regular check.
 
 
 def path(alpha, test=None):
@@ -420,13 +421,14 @@ def route_options(row, now, responsive=(), lead=False):
         polls = [h for h in history if h['response'].get('path') == url]
         prior = [h for h in polls if h.get('status') == 200]
         due = row.get('checkDue', 0)
+        spare = False
         if polls:
             last = polls[-1]
             if last.get('status') == 429:
                 delay = 120
             elif checks.blank(last):
                 if url == pc and not followup:
-                    delay = production_delay(polls)
+                    delay, spare = production_retry(polls, now)
                 elif url.rsplit('/',1)[-1] in responsive and len(prior) == 1:
                     delay = 40
                 elif screening and not checks_sent and len(prior) == 1:
@@ -440,7 +442,7 @@ def route_options(row, now, responsive=(), lead=False):
             due = max(due, checks.seconds(last['at']) + max(delay, last.get('retryAfter') or 0))
         if due <= now:
             priority = 0 if prior or (screening and not checks_sent and url == primary) else 1 if checked else 2 if not history else 3
-            options.append((priority, due, url))
+            options.append((SPARE_PRIORITY if spare else priority, due, url))
     return options
 
 
@@ -526,7 +528,7 @@ def due_choice(jobs, now, previous=()):
                             or now - checks.seconds(first['at']) < 600):
                         continue
                     priority, due = 0, checks.seconds(first['at'])
-                if target == last_needed:
+                if target == last_needed and priority != SPARE_PRIORITY:
                     priority = -2
                 elif key == 'check' and started and not any(
                         rows_of(r['alpha'], h['response']) for h in history):

@@ -6,11 +6,12 @@ from brain_prod_check import GAP
 
 
 # Seconds from the first empty production response for this ID.
-PROD_LOOKS = (0, 32, 165, 465)
+PROD_LOOKS = (0, 30, 60, 90, 165, 465)
+SPARE_LOOKS = (60, 90)
 
 
-def production_delay(polls):
-    """Keep the time origin across restarts. Skip elapsed looks instead of replaying them."""
+def production_retry(polls, now):
+    """Return the gap after the last reply and whether to yield to normal queue work."""
     from brain_check_queue import blank, seconds
     origin = last = seconds(polls[-1]['at'])
     count = 1
@@ -22,9 +23,11 @@ def production_delay(polls):
         count += 1
     elapsed = last - origin
     for offset in PROD_LOOKS[count:]:
-        if offset > elapsed:
-            return max(GAP, offset - elapsed)
-    return 300
+        spare = offset in SPARE_LOOKS
+        if offset <= elapsed or (spare and now >= origin + offset + GAP):
+            continue
+        return max(GAP, offset - elapsed), spare
+    return 300, False
 
 
 def daily_resume_after(root, retry):

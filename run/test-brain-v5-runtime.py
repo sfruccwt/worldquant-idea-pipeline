@@ -380,11 +380,11 @@ class Timings(unittest.TestCase):
         with self.assertRaises(ValueError):
             probes.summarize(plan,records)
 
-    def test_ordinary_queue_adds_one_early_look_and_preserves_study_arms(self):
+    def test_ordinary_queue_uses_fast_windows_and_preserves_study_arms(self):
         from brain_v5_checks import PROD_LOOKS
         self.assertEqual(probes.LOOKS['early'],(0,32,66,165,465))
         self.assertEqual(probes.LOOKS['usual'],(0,165,465))
-        self.assertEqual(PROD_LOOKS,(0,32,165,465))
+        self.assertEqual(PROD_LOOKS,(0,30,60,90,165,465))
 
     def test_report_rejects_truncated_or_mistimed_measurements(self):
         plan,records=self.example_study()
