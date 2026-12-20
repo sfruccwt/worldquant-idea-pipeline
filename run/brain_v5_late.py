@@ -6,6 +6,17 @@ from brain_v5_research import read
 from brain_v5_selection import reviewed
 
 
+def still_open(row, now):
+    """An experimental cutoff can precede the original advisor deadline."""
+    end = row.get('admission') or {}
+    start = row.get('advisorStarted')
+    closed = end.get('expiredAt')
+    return (end.get('status') == 'advisor_deferred' and start is not None and closed is not None
+            and start <= closed <= now < start + advisor.prod.BUDGET
+            and not any(row.get(k) for k in ('continuedAt','advisorTimeout','delayedRead','finalRecovery'))
+            and not advisor.blocked_measurement(row['alpha'], row['checkHistory'], require_report=True))
+
+
 def recovered(folder, source):
     """Keep the original simulation and interpretation immutable during the extra review."""
     updated = read(folder / 'late' / 'reviews.json', {})
@@ -13,15 +24,25 @@ def recovered(folder, source):
     for alpha, row in updated.items():
         old = originals[alpha]
         before = old['checkHistory']
+        carried = row.get('continuedAt')
+        if carried:
+            start = (row.get('advisorTimeout') or {}).get('start', row.get('advisorStarted'))
+            if not still_open(old, carried) or start != old['advisorStarted']:
+                raise ValueError('Changed advisor window: ' + alpha)
         obs = row.get('delayedRead')
         if obs:
             i = obs['index']
-            if (i != len(before) or len(row['checkHistory']) <= i
+            prior = old
+            if carried and i >= len(before):
+                prior = dict(old, checkHistory=row['checkHistory'][:i],selfAfter=row.get('selfAfter'))
+                if advisor.blocked_measurement(alpha, prior['checkHistory']):
+                    prior['admission'] = dict(status='correlation_review')
+            if (i != len(prior['checkHistory']) or len(row['checkHistory']) <= i
                     or row['checkHistory'][i]['response']['path'] != obs['path']
                     or row['checkHistory'][i]['at'] != obs['at']
-                    or obs['path'] != delayed_path(old)):
+                    or obs['path'] != delayed_path(prior)):
                 raise ValueError('Inconsistent delayed measurement: ' + alpha)
-        if (not eligible(old) or not (row.get('advisorTimeout') or obs)
+        if (not eligible(old) or not (row.get('advisorTimeout') or obs or carried)
                 or row['checkHistory'][:len(before)] != before
                 or any(row.get(k) != old.get(k) for k in (
                     'id','alpha','request','dispatch','simulation','detail','role','thesis','economicReview'))):
@@ -47,6 +68,7 @@ def delayed_path(row):
 def eligible(row):
     return (row.get('role') == 'candidate' and row.get('thesis') and reviewed(row)
             and ((row.get('admission') or {}).get('status') == 'advisor_deferred'
+                 or advisor.screened_only(row)
                  or ((row.get('admission') or {}).get('status') == 'correlation_review' and delayed_path(row) is not None))
             and (not row.get('advisorTimeout') or (not row.get('finalRecovery')
                  and (advisor.remaining_correlation(row) is not None or advisor.waiting_for_both(row))))
@@ -190,7 +212,7 @@ class LateReviews:
         target = directory / 'reviews.json'
         records = read(target,{})
         records.update({j['alpha']: j for j in self.rows
-                        if (j.get('advisorTimeout') or j.get('delayedRead'))
+                        if (j.get('advisorTimeout') or j.get('delayedRead') or j.get('continuedAt'))
                         and self.owners[j['alpha']] == directory})
         self.port.research.write(target,records)
 
@@ -240,6 +262,12 @@ class LateReviews:
         print('Delayed observation', job['id'], h['status'], h['values'], flush=True)
 
     def step(self, get, extra, now, current=()):
+        # Continue a short trial's outstanding calculations on the original 25-minute clock.
+        for row in self.rows:
+            if still_open(row, now):
+                row['continuedAt'] = now
+                row['admission'] = dict(status='pending', alpha=row['alpha'], reason='复核当前名单')
+                self.save(self.owners[row['alpha']])
         # Allocate each independent result once, regardless of which trial owns the candidate.
         reopened = advisor.resume_after_recovery([*current, *self.rows], extra)
         if reopened:

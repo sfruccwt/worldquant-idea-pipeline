@@ -245,10 +245,60 @@ def build(folder, directory, archive):
     return len(controls),len(data['comparisons'])
 
 
+def topics(trial, directory, cycle, desk=None, reference=None, question=None):
+    """Show parallel questions and unscreened drafts without publishing any proposal."""
+    prefix = f'{cycle:02}'
+    if any(x is not None for x in (desk,reference,question)):
+        if not (desk and reference and question and question.strip()):
+            raise ValueError('Provide the desk, the measured reference and the economic question')
+        if not desk.isalpha() or len(desk) != 1:
+            raise ValueError('Use one desk letter')
+        home = directory / f'desk-{desk}'
+        persist(home/f'topic-{prefix}.json', dict(desk=desk,reference=reference,question=question,
+                at=datetime.now(timezone.utc).isoformat()))
+    notes = [read(p) for p in directory.glob(f'desk-*/topic-{prefix}.json')]
+    submitted = {r['id'] for path in trial.glob('batch-*.json') for r in read(path)}
+    drafts = []
+    for path in sorted(directory.glob(f'desk-*/draft-{prefix}-*.json')):
+        batch = read(path)
+        candidates = [r for r in batch if r.get('role') == 'candidate']
+        for row in candidates:
+            drafts.append(dict(file=str(path.relative_to(directory)), id=row['id'],
+                               reference=row.get('referenceId'), question=row['title'],
+                               controls=[r['id'] for r in batch if r.get('role')=='control'
+                                         and r['family']==row['family']],
+                               registered=row['id'] in submitted))
+    need = []
+    decisions = read(trial/'economic-reviews.json',{})
+    for r in read(trial/'results-state.json',[]):
+        if (r.get('role')=='candidate' and r['state']=='complete'
+                and (r.get('admission') or {}).get('status')=='pending'
+                and not r.get('economicReview') and r['id'] not in decisions):
+            need.append(r['id'])
+    return dict(questions=sorted(notes,key=lambda r:r['at']),drafts=drafts,unreviewed=need)
+
+
+def show_topics(board):
+    for row in board['questions']:
+        print(row['desk'], row['reference'], row['question'])
+    for r in board['drafts']:
+        status = '已登记' if r['registered'] else r['file']
+        print(status, r['id'], *r['controls'], r['reference'], r['question'])
+    print('待复核',*board['unreviewed'])
+
+
 if __name__=='__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('trial',type=Path)
     parser.add_argument('directory',type=Path)
-    parser.add_argument('--archive',type=Path,required=True)
+    action=parser.add_mutually_exclusive_group(required=True)
+    action.add_argument('--archive',type=Path)
+    action.add_argument('--topics',type=int)
+    parser.add_argument('--desk')
+    parser.add_argument('--reference')
+    parser.add_argument('--question')
     args = parser.parse_args()
-    print('Matched observations and comparable controls:',*build(args.trial,args.directory,args.archive))
+    if args.topics is not None:
+        show_topics(topics(args.trial,args.directory,args.topics,args.desk,args.reference,args.question))
+    else:
+        print('Matched observations and comparable controls:',*build(args.trial,args.directory,args.archive))

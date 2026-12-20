@@ -665,6 +665,49 @@ class Panel(unittest.TestCase):
 
 
 class HistoricalComparisons(unittest.TestCase):
+    def test_parallel_research_topics_keep_both_forecasts_without_registering(self):
+        from brain_v5_catalog import topics
+        with TemporaryDirectory() as tmp:
+            d=Path(tmp)
+            for name in ('desk-A','desk-B','trial'):
+                (d/name).mkdir()
+            t=d/'trial'
+            topics(t,d,9,'A','X','Earnings timing')
+            board=topics(t,d,9,'B','X','Liquidity shock')
+            self.assertEqual([x['reference'] for x in board['questions']],['X','X'])
+            self.assertEqual({x['question'] for x in board['questions']},{'Earnings timing','Liquidity shock'})
+            self.assertFalse(topics(t,d,10)['questions'])
+            self.assertFalse(list(t.iterdir()))
+            with self.assertRaises(ValueError):
+                topics(t,d,9,'B','X')
+            self.assertEqual(topics(t,d,9),board)
+
+    def test_topics_distinguish_drafts_and_unreviewed_measurements(self):
+        from brain_v5_catalog import topics
+        import json
+        with TemporaryDirectory() as tmp:
+            d=Path(tmp)
+            t=d/'trial'
+            t.mkdir()
+            home=d/'desk-D'
+            home.mkdir()
+            def write(p,r):
+                p.write_text(json.dumps(r),encoding='utf8')
+            a=dict(role='candidate',title='Price reaction',id='A',family='a',referenceId='R')
+            control=dict(id='K',role='control',family='a')
+            b=dict(a,id='B',family='b')
+            write(home/'draft-09-01.json',[a,control,b])
+            write(t/'batch-01.json',[a,control])
+            measured=dict(a,state='complete',admission=dict(status='pending'))
+            write(t/'results-state.json',[measured,dict(measured,id='B',economicReview={'retain':True}),
+                    dict(measured,id='C',admission={'status':'rejected'}),dict(measured,id='D')])
+            write(t/'economic-reviews.json',dict(D={'retain':False}))
+            board=topics(t,d,9)
+            self.assertEqual(board['unreviewed'],['A'])
+            self.assertEqual([(r['id'],r['controls'],r['registered']) for r in board['drafts']],
+                             [('A',['K'],True),('B',[],False)])
+
+
     def test_earlier_production_reads_are_scoped_to_the_measured_id(self):
         from tempfile import TemporaryDirectory
         from pathlib import Path
@@ -1018,6 +1061,207 @@ class Advisor(unittest.TestCase):
         self.assertFalse(row['admission'].get('coexistenceChecked'))
         row['admission']=timeout
         self.assertFalse(a.resume_after_recovery([row],[evidence]))
+
+    def test_short_window_continuation_preserves_the_earlier_deadline(self):
+        from brain_check_queue import seconds
+        from brain_v5_late import still_open
+        row=self.final_sample()
+        start=row['advisorStarted']=seconds(self.full()['at'])
+        row['admission']['expiredAt']=start+315
+        self.assertFalse(still_open(row,start+314))
+        self.assertTrue(still_open(row,start+1499))
+        self.assertFalse(still_open(row,start+1500))
+        for key in ('advisorTimeout','finalRecovery','delayedRead','continuedAt'):
+            self.assertFalse(still_open(dict(row,**{key:start+320}),start+340))
+        row['checkHistory'][-1]['response']=self.single('prod',.74)
+        self.assertFalse(still_open(row,start+350))
+
+    def test_continuation_rechecks_the_live_portfolio_before_any_network_poll(self):
+        import json
+        from types import SimpleNamespace
+        from brain_check_queue import seconds
+        from brain_v5_late import LateReviews, recovered
+        import brain_v5_advisor as a
+        row=self.final_sample()
+        start=row['advisorStarted']=seconds(self.full()['at'])
+        row['admission'].update(expiredAt=start+310,coexistenceChecked=True)
+        row['checkDue']=start+340
+        row['checkHistory'][-1]['retryAfter']=160
+        def write(p,r):
+            p.write_text(json.dumps(r),encoding='utf8')
+        port=SimpleNamespace(research=SimpleNamespace(write=write))
+        with TemporaryDirectory() as temp,patch('brain_v5_advisor.validate_new',return_value=True):
+            d=Path(temp)
+            write(d/'results-state.json',[row])
+            write(d/'checkpoint.json',dict(phase='paused',inflight=[],pendingAdmissions=[]))
+            write(d/'trial-end.json',dict(endedAt='2026-03-01T00:05:10Z'))
+            q=LateReviews([d],port)
+            with patch('brain_v5_advisor.evaluate',return_value=True) as evaluate:
+                q.step(None,[],start+320)
+                self.assertFalse(evaluate.called)
+                q.step(None,[],start+340)
+                evaluate.assert_called_once()
+                self.assertNotIn('coexistenceChecked',evaluate.call_args.args[0]['admission'])
+            q=LateReviews([d],port)
+            item,=q.pending()
+            self.assertEqual(item['advisorStarted'],start)
+            self.assertEqual(item['continuedAt'],start+320)
+            self.assertFalse(item.get('advisorTimeout'))
+            item['admission']['coexistenceChecked']=True
+            self.assertIsNone(a.due_choice(q.rows,start+459))
+            self.assertIs(a.due_choice(q.rows,start+460),item)
+            self.assertEqual(item.pop('advisorPath'),self.single('prod')['path'])
+            q.expire(start+1500)
+            self.assertFalse(q.pending())
+            renewed=recovered(d,[row])['X']
+            self.assertEqual(renewed['admission']['expiredAt'],start+1500)
+            self.assertEqual(renewed['checkHistory'],row['checkHistory'])
+            self.assertEqual(research.read(d/'results-state.json'),[row])
+            renewed['advisorStarted']+=1
+            write(d/'late/reviews.json',{'X':renewed})
+            with self.assertRaisesRegex(ValueError,'Changed advisor window'):
+                recovered(d,[row])
+
+    def test_carried_read_preserves_evidence_for_a_later_final_observation(self):
+        from brain_check_queue import seconds
+        from brain_v5_late import recovered
+        from copy import deepcopy
+        row=self.final_sample()
+        start=row['advisorStarted']=seconds(self.full()['at'])
+        row['admission']['expiredAt']=start+312
+        trial=dict(deepcopy(row),continuedAt=start+328)
+        trial['checkHistory'].append(dict(trial['checkHistory'][-1],at='2026-03-01T00:07:45Z'))
+        receipt=dict(self.single('prod'),at='2026-03-01T01:40:00Z')
+        trial['delayedRead']=dict(index=3,at=receipt['at'],path=receipt['path'])
+        trial['checkHistory'].append(dict(at=receipt['at'],response=receipt,status=200))
+        with patch('brain_v5_late.read',return_value={'X':trial}),patch('brain_v5_advisor.validate_new',return_value=True):
+            self.assertEqual(recovered(Path('work'),[row]),{'X':trial})
+            trial['delayedRead']['path']=self.single()['path']
+            with self.assertRaisesRegex(ValueError,'Inconsistent delayed'):
+                recovered(Path('work'),[row])
+
+    def test_early_self_uses_only_an_idle_gap_with_low_direct_production(self):
+        import brain_v5_advisor as a
+        from brain_check_queue import seconds
+        def event(raw):
+            return dict(at=raw['at'],status=200,response=raw,kind='advisor')
+        pc=event(dict(self.single('prod'),at='2026-02-28T23:59:00Z'))
+        full=event(dict(self.full(),body=''))
+        start=seconds(full['at'])
+        active=dict(id='X',alpha='X',admission=dict(status='pending',coexistenceChecked=True),
+                    checkHistory=[pc,full])
+        other=dict(id='Y',alpha='Y',admission=dict(active['admission']))
+        self.assertIs(a.due_choice([active,other],start+60),other)
+        self.assertIsNone(a.due_choice([active],start+29))
+        self.assertIs(a.due_choice([active],start+30),active)
+        self.assertEqual(active.pop('advisorPath'),a.path('X',a.SC))
+        self.assertIsNone(a.due_choice([active],start+280))
+        self.assertIs(a.due_choice([active],start+310),active)
+        self.assertEqual(active.pop('advisorPath'),a.path('X'))
+        self.assertEqual(a.due_choice([dict(active,checkHistory=[full])],start+60)['advisorPath'],a.path('X',a.PC))
+        self.assertFalse(a.start_self_while_waiting(active,start+60,{'check'}))
+        self.assertFalse(a.start_self_while_waiting(dict(active,advisorTimeout={'service':'check'}),start+60,set()))
+        full['retryAfter']=120
+        self.assertIsNone(a.due_choice([active],start+110))
+        self.assertIs(a.due_choice([active],start+120),active)
+        self.assertEqual(active.pop('advisorPath'),a.path('X',a.SC))
+        pc['response']=self.single('prod',.76)
+        self.assertFalse(a.start_self_while_waiting(active,start+122,set()))
+
+    def test_early_self_waits_for_diversity_and_rechecks_after_error(self):
+        from brain_check_queue import seconds
+        import brain_v5_advisor as a
+        def event(raw):
+            return dict(at=raw['at'],status=200,response=raw,kind='advisor')
+        pc=dict(self.single('prod'),at='2026-02-28T23:59:00Z')
+        full=dict(self.full(),body='')
+        start=seconds(full['at'])
+        row=dict(id='X',alpha='X',admission=dict(status='pending',coexistenceChecked=True),
+                 checkHistory=[event(pc),event(full)])
+        self.assertIs(a.due_choice([row],start+40),row)
+        raw=dict(self.single(),at='2026-03-01T00:00:42Z',body='')
+        proof,receipt=a.next_review(row,lambda _:raw)
+        self.assertEqual(proof['state'],'pending')
+        row['checkHistory'].append(event(receipt))
+        self.assertIsNone(a.due_choice([row],start+220))
+        self.assertIs(a.due_choice([row],start+311),row)
+        self.assertEqual(row['advisorPath'],a.path('X'))
+        report=dict(self.full(SELF_CORRELATION='ERROR',PROD_CORRELATION='PENDING'),
+                    at='2026-03-01T00:05:14Z')
+        proof,receipt=a.next_review(row,lambda _:report)
+        self.assertEqual(proof['next'],a.path('X',a.SC))
+        row['checkHistory'].append(event(receipt))
+        self.assertIs(a.due_choice([row],start+345),row)
+        self.assertEqual(row['advisorPath'],a.path('X',a.SC))
+        self.assertFalse(a.verified('X',a.assess('X',[pc,self.single(),report])))
+        recent=dict(self.single(),at='2026-03-01T00:05:50Z')
+        self.assertFalse(a.verified('X',a.assess('X',[pc,recent])))
+        self.assertTrue(a.verified('X',a.assess('X',[pc,report,recent])))
+
+    def test_direct_high_still_requests_a_platform_decision(self):
+        import brain_v5_advisor as a
+        from brain_check_queue import seconds
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        start=seconds(self.single()['at'])
+        when='2026-03-01T00:05:33Z'
+        for state,expected in [('blank','pending'),('PENDING','correlation_review'),('FAIL','rejected')]:
+            row=self.final_sample()
+            row.update(advisorStarted=start,state='complete',simulation='s',dispatch={'status':201},
+                       admission=dict(status='pending',coexistenceChecked=True))
+            row['checkHistory']=row['checkHistory'][1:]
+            row['checkHistory'][0]['response']=self.single('prod',.7063)
+            self.assertIs(a.due_choice([row],start+31),row)
+            self.assertEqual(row['advisorPath'],a.path('X'))
+            response=dict(self.full(PROD_CORRELATION=state),at=when)
+            if state=='blank':response['body']=''
+            get=Mock(return_value=response)
+            port=SimpleNamespace(research=SimpleNamespace(now=lambda:when),save=Mock(),
+                    dispatch=SimpleNamespace(retry=lambda _:1),
+                    check_attempt=lambda r,t:dict(at=t,status=r['status'],response=r,verdicts={},values={}))
+            with patch('time.time',return_value=start+33):
+                a.evaluate(row,get,port,True)
+            get.assert_called_once_with(a.path('X'))
+            self.assertEqual(row['admission']['status'],expected)
+            self.assertFalse(row.get('advisorEvidence'))
+
+    def test_direct_high_needs_explicit_pass_even_on_exception(self):
+        import brain_v5_advisor as a
+        high=self.single('prod',.7063)
+        report=self.full()
+        raw=next(t for t in report['body']['is']['checks'] if t['name']==a.PC)
+        raw.update(limit=.70,value=.7063)
+        self.assertTrue(a.verified('X',a.assess('X',[high,report])))
+        for state in ('FAIL','ERROR','PENDING'):
+            raw['result']=state
+            self.assertFalse(a.verified('X',a.assess('X',[high,report])))
+        self.assertFalse(a.verified('X',a.assess('X',[high])))
+
+    def test_screen_without_report_uses_one_independent_recovery(self):
+        import brain_v5_advisor as a
+        from brain_check_queue import seconds
+        from brain_v5_late import eligible
+        row=self.final_sample()
+        row['checkHistory']=row['checkHistory'][1:]
+        row['checkHistory'][0]['response']=self.single('prod',.72)
+        row['admission']=dict(status='correlation_review')
+        with patch('brain_v5_advisor.validate_new',return_value=True):
+            self.assertTrue(eligible(row))
+        self.assertFalse(a.resume_after_recovery([row]))
+        def external(raw):
+            return dict(alpha='Y',id='other',checkHistory=[dict(
+                response=raw,at='2026-03-01T00:25:00Z',status=200)])
+        observed=external(dict(self.single(),path=a.path('Y',a.SC)))
+        self.assertFalse(a.resume_after_recovery([row],[observed]))
+        report=external(dict(self.full(),path=a.path('Y')))
+        self.assertEqual(a.resume_after_recovery([row],[report]),['trial'])
+        self.assertFalse(row['admission'].get('coexistenceChecked'))
+        self.assertEqual(row['advisorTimeout']['service'],'check')
+        row['admission']['coexistenceChecked']=True
+        self.assertIs(a.due_choice([row],seconds(report['checkHistory'][0]['at'])+40),row)
+        self.assertEqual(row['advisorPath'],a.path('X'))
+        row['admission']['status']='correlation_review'
+        self.assertFalse(a.resume_after_recovery([row],[report]))
 
     def test_advisor_expiry_keeps_the_full_history_without_a_final_poll(self):
         import brain_v5_advisor as a

@@ -203,11 +203,13 @@ def recovery_endpoints(job):
     return missing
 
 
-def blocked_measurement(alpha, history):
+def blocked_measurement(alpha, history, *, require_report=False):
     """A high independent correlation still requires a platform decision on any exception."""
     responses = [h['response'] for h in history]
     latest = next((x for x in reversed(responses) if rows_of(alpha,x)), None)
     if not latest:
+        if require_report:
+            return None
         # A high direct value warrants review even before the first complete check.
         sample = next((x for x in reversed(responses) if correlation(alpha, PC, x) is not None), None)
         if sample and correlation(alpha, PC, sample) >= .70:
@@ -228,6 +230,15 @@ def blocked_measurement(alpha, history):
         if measured >= threshold:
             return dict(test=name, value=measured, limit=threshold, response=direct, fullCheck=latest)
     return None
+
+
+def screened_only(row):
+    """Older screens that never received any formal production verdict or report."""
+    if ((row.get('admission') or {}).get('status') != 'correlation_review'
+            or row.get('advisorTimeout') or row.get('delayedRead') or row.get('finalRecovery')):
+        return False
+    conflict = blocked_measurement(row['alpha'],row.get('checkHistory',[]))
+    return bool(conflict and conflict['test'] == PC and not conflict['fullCheck'])
 
 
 def close_window(jobs, at, save):
@@ -264,7 +275,7 @@ def expire_checks(jobs, now):
             continue
         alpha = row['alpha']
         proof = for_portfolio(assess(alpha, [h['response'] for h in history]), row.get('selfAfter'))
-        if proof['state'] != 'pending' or blocked_measurement(alpha, history):
+        if proof['state'] != 'pending' or blocked_measurement(alpha, history, require_report=True):
             continue
         row['admission'] = dict(status='advisor_deferred', alpha=alpha, next=proof['next'],
                                 reason='单轮 25 分钟尚缺终判', expiredAt=started + prod.BUDGET)
@@ -305,7 +316,8 @@ def resume_after_recovery(jobs, previous=()):
     choices = []
     for row in jobs:
         admission = row.get('admission') or {}
-        if admission.get('status') != 'advisor_deferred' or row.get('finalRecovery'):
+        screen = screened_only(row)
+        if (admission.get('status') != 'advisor_deferred' and not screen) or row.get('finalRecovery'):
             continue
         history = row['checkHistory']
         last = max(checks.seconds(history[-1]['at']), admission.get('expiredAt', 0))
@@ -320,7 +332,7 @@ def resume_after_recovery(jobs, previous=()):
             else:
                 continue
         else:
-            services = recovery_endpoints(row)
+            services = ['check'] if screen else recovery_endpoints(row)
         for service in services:
             at = recovery_time(rows, row['alpha'], service)
             if (at <= last or (exhausted and at - last < 3600)
@@ -330,7 +342,7 @@ def resume_after_recovery(jobs, previous=()):
     reopened = []
     for _, exhausted, last, _, neg, service, row in sorted(choices, key=lambda item:item[:-1]):
         at = -neg
-        if (row['admission']['status'] != 'advisor_deferred' or (service,at) in used
+        if (row['admission']['status'] not in ('advisor_deferred','correlation_review') or (service,at) in used
                 or ('full',at) in used or (service == 'full' and any(t == at for _, t in used))):
             continue
         used.add((service,at))
@@ -407,7 +419,7 @@ def route_options(row, now, responsive=(), lead=False):
     history = row.get('checkHistory', [])
     responses = [h['response'] for h in history]
     proof = for_portfolio(assess(alpha, responses), row.get('selfAfter'))
-    if proof['state'] != 'pending' or blocked_measurement(alpha, history):
+    if proof['state'] != 'pending' or blocked_measurement(alpha, history, require_report=True):
         return [(0, 0, None)]
     routes = [proof['next']]
     pc = path(alpha, PC)
@@ -538,6 +550,26 @@ def production_available(rows, active, now):
     return not active and correlation(last.get('alpha'), PC, event['response']) is not None
 
 
+def start_self_while_waiting(row, now, responsive):
+    """Use a spare slot while the first full report with a low measured PC is computing."""
+    import brain_check_queue as checks
+    alpha = row['alpha']
+    if row.get('finalRecovery') or row.get('advisorTimeout'):
+        return False
+    history = row.get('checkHistory', [])
+    full = [h for h in history if h['response'].get('path') == path(alpha)]
+    if (len(full) != 1 or not checks.blank(full[0]) or 'check' in responsive
+            or any(h['response'].get('path') == path(alpha,SC) for h in history)):
+        return False
+    last = history[-1]
+    due = checks.seconds(last['at']) + max(prod.GAP, last.get('retryAfter') or 0)
+    if now < due or now + prod.GAP >= checks.seconds(full[0]['at']) + FULL_RETRY:
+        return False
+    value = next((v for h in reversed(history)
+                  if (v := correlation(alpha, PC, h['response'])) is not None), None)
+    return value is not None and value < .70
+
+
 def due_choice(jobs, now, previous=()):
     """One request at a time, shared start limits for current and earlier cohorts."""
     import brain_check_queue as checks
@@ -573,7 +605,11 @@ def due_choice(jobs, now, previous=()):
             if (event['response']['path'] == path(r['alpha']) and 300 <= elapsed < FULL_RETRY
                     and (event.get('retryAfter') or 0) <= FULL_RETRY):
                 imminent = True
-        for priority, due, target in route_options(r, now, responsive, lead):
+        options = route_options(r, now, responsive, lead)
+        if (not options and not state['nextProbeAt'] and not active['self']
+                and start_self_while_waiting(r, now, responsive)):
+            options = [(SPARE_PRIORITY + 1, checks.seconds(history[0]['at']), path(r['alpha'], SC))]
+        for priority, due, target in options:
             if target:
                 key = target.split('/')[-1]
                 started = any(h.get('status') == 200 and h['response']['path'] == target for h in history)
@@ -648,7 +684,7 @@ def evaluate(job, get, port, allow):
         return True
     if not allow or not reviewed(job):
         return False
-    conflict = blocked_measurement(alpha, job.get('checkHistory', []))
+    conflict = blocked_measurement(alpha, job.get('checkHistory', []), require_report=True)
     if conflict:
         return finish('correlation_review','单项相关性达到限值，未确认平台例外',conflict=conflict)
     start=time.time()
@@ -662,7 +698,7 @@ def evaluate(job, get, port, allow):
                 if c['result']=='FAIL' and c['name']!='REGULAR_SUBMISSION']
         return finish('rejected','顾问检查未通过',failedChecks=failed,fullCheck=proof['fullCheck'])
     if proof['state']=='pending':
-        conflict = blocked_measurement(alpha, job.get('checkHistory', []))
+        conflict = blocked_measurement(alpha, job.get('checkHistory', []), require_report=True)
         if conflict:
             return finish('correlation_review','单项相关性达到限值，未确认平台例外',conflict=conflict)
         recovery = job.get('finalRecovery')
