@@ -498,19 +498,25 @@ def route_options(row, now, responsive=(), lead=False):
 
 
 def active_routes(rows, now):
-    """Outstanding calculations by endpoint, including independent supplementary reviews."""
+    """Outstanding calculations per endpoint and distinct IDs with recent empty replies."""
     from collections import Counter
     import brain_check_queue as checks
     active = Counter()
+    pending = set()
     for row in rows:
         last = {}
         for event in row.get('checkHistory', []):
             if event.get('status') == 200:
                 last[event['response']['path']] = event
         for url, event in last.items():
-            if checks.blank(event) and now - checks.seconds(event['at']) < 600:
+            if not checks.blank(event):
+                continue
+            age = now - checks.seconds(event['at'])
+            if age < 165:
+                pending.add(row['alpha'])
+            if age < 600:
                 active[url.split('/')[-1]] += 1
-    return active
+    return active, pending
 
 
 def remaining_correlation(row):
@@ -570,6 +576,19 @@ def start_self_while_waiting(row, now, responsive):
     return value is not None and value < .70
 
 
+def wait_to_start(row, now, pending):
+    """Leave a bounded gap before another ID joins two recent unfinished checks."""
+    import brain_check_queue as checks
+    if len(pending) < 2 or row['alpha'] in pending:
+        return False
+    history = row.get('checkHistory', [])
+    if history:
+        since = next((h for h in history if rows_of(row['alpha'], h['response'])), history[0])
+        return now - checks.seconds(since['at']) < 600
+    approval = (row.get('economicReview') or {}).get('reviewedAt')
+    return not approval or now - checks.seconds(approval) < 600
+
+
 def due_choice(jobs, now, previous=()):
     """One request at a time, shared start limits for current and earlier cohorts."""
     import brain_check_queue as checks
@@ -580,7 +599,7 @@ def due_choice(jobs, now, previous=()):
     state = checks.health(rows, now)
     if now < state['nextProbeAt']:
         return None
-    active = active_routes(rows, now)
+    active, pending = active_routes(rows, now)
     responsive = recent_turnaround(rows, now)
     available = (not any(r.get('checkHistory') for r in ready)
                  and production_available(rows, active, now))
@@ -613,6 +632,9 @@ def due_choice(jobs, now, previous=()):
             if target:
                 key = target.split('/')[-1]
                 started = any(h.get('status') == 200 and h['response']['path'] == target for h in history)
+                if (not started and target != last_needed and not state['nextProbeAt']
+                        and wait_to_start(r, now, pending)):
+                    continue
                 if not started and active[key] >= 3:
                     # Keep a scarce first observation from waiting behind repeated empty polls.
                     first = next((h for h in history if rows_of(r['alpha'], h['response'])), None)
@@ -643,7 +665,8 @@ def due_choice(jobs, now, previous=()):
         if imminent and priority >= 0:
             return None
         row['advisorPath'] = url
-        row['advisorSchedule'] = dict(route=url, due=due or None, priority=priority, selected=now)
+        row['advisorSchedule'] = dict(route=url, due=due or None, priority=priority, selected=now,
+                                      waitingIds=len(pending))
         return row
     return None
 

@@ -1023,7 +1023,9 @@ class Advisor(unittest.TestCase):
         one = dict(self.full(),body='')
         other = dict(self.single('prod'),body='')
         row['checkHistory'] = [dict(response=e,status=e['status'],at=e['at']) for e in (one,other)]
-        self.assertEqual(dict(a.active_routes([row],t+305)),{'check':1,'prod':1})
+        routes,waiting = a.active_routes([row],t+305)
+        self.assertEqual(dict(routes),{'check':1,'prod':1})
+        self.assertEqual(waiting,{'X'})
 
     def test_previous_diversity_only_has_no_further_correlation_calls(self):
         from brain_v5_backlog import Backlog
@@ -1206,6 +1208,73 @@ class Advisor(unittest.TestCase):
         row['admission']['status']='rejected'
         q.refresh_portfolio(None,t+330)
         q.evaluate.assert_called_once()
+
+    def test_distinct_pending_ids_follow_latest_response_per_service(self):
+        import brain_v5_advisor as a
+        from brain_check_queue import seconds
+        def event(raw):
+            return dict(at=raw['at'],status=raw['status'],response=raw,kind='advisor')
+        empty=dict(self.single(),body='')
+        other=dict(self.single('prod'),body='')
+        t=seconds(empty['at'])
+        row=dict(alpha='X',checkHistory=[event(empty),event(empty),event(other)])
+        self.assertEqual(a.active_routes([row],t+164)[1],{'X'})
+        self.assertFalse(a.active_routes([row],t+165)[1])
+        row['checkHistory'].append(event(self.single()))
+        self.assertEqual(a.active_routes([row],t+30)[1],{'X'})
+        row['checkHistory'].append(event(self.single('prod')))
+        self.assertFalse(a.active_routes([row],t+60)[1])
+
+    def test_new_id_waits_for_two_other_pending_checks_including_earlier_trials(self):
+        import brain_v5_advisor as a
+        from brain_check_queue import seconds
+        def blank(alpha):
+            raw=dict(self.single('prod'),path=a.path(alpha,a.PC),body='')
+            return dict(alpha=alpha,checkHistory=[dict(at=raw['at'],status=200,response=raw)])
+        x=dict(id='X',alpha='X',admission=dict(status='pending',coexistenceChecked=True),
+               economicReview=dict(reviewedAt='2026-03-01T00:04:00Z'))
+        first,second=blank('A'),blank('B')
+        clock=seconds(first['checkHistory'][0]['at'])
+        self.assertIsNone(a.due_choice([x],clock+90,[first,second]))
+        self.assertIs(a.due_choice([x],clock+165,[first,second]),x)
+        self.assertEqual(x['advisorSchedule']['waitingIds'],0)
+        self.assertIs(a.due_choice([x],clock+60,[first]),x)
+        self.assertEqual(x['advisorSchedule']['waitingIds'],1)
+        x['economicReview']['reviewedAt']='2026-02-28T23:56:00Z'
+        self.assertIs(a.due_choice([x],clock+60,[first,second]),x)
+        self.assertEqual(x['advisorSchedule']['waitingIds'],2)
+
+    def test_outstanding_ids_keep_scheduled_retries_and_last_measurements(self):
+        import brain_v5_advisor as a
+        from brain_check_queue import seconds
+        def event(raw):
+            return dict(at=raw['at'],status=200,response=raw,kind='advisor')
+        t=seconds(self.single()['at'])
+        occupied=[dict(alpha=k,checkHistory=[event(dict(self.single(),body='',path=a.path(k,a.SC)))])
+                  for k in 'AB']
+        row=dict(id='X',alpha='X',admission=dict(status='pending',coexistenceChecked=True),
+                 checkHistory=[event(self.full(PROD_CORRELATION='ERROR'))])
+        self.assertIs(a.due_choice([row],t+40,occupied),row)
+        self.assertEqual(row['advisorPath'],a.path('X',a.PC))
+        row['checkHistory']=[event(dict(self.full(),body=''))]
+        self.assertIs(a.due_choice([row],t+40,occupied),row)
+        self.assertEqual(row['advisorPath'],a.path('X'))
+        row['checkHistory']=[event(dict(self.single('prod'),body=''))]
+        self.assertIs(a.due_choice([row],t+30,occupied),row)
+        self.assertEqual(row['advisorPath'],a.path('X',a.PC))
+        self.assertIs(a.due_choice([row],t+90,occupied),row)
+        self.assertEqual(row['advisorPath'],a.path('X'))
+
+    def test_opening_a_missing_route_has_a_ten_minute_wait_bound(self):
+        import brain_v5_advisor as a
+        from brain_check_queue import seconds
+        receipt=self.full(SELF_CORRELATION='ERROR',PROD_CORRELATION='PENDING')
+        t=seconds(receipt['at'])
+        row=dict(id='X',alpha='X',admission=dict(status='pending',coexistenceChecked=True),
+                 checkHistory=[dict(response=receipt,at=receipt['at'],status=200)])
+        self.assertTrue(a.wait_to_start(row,t+599,{'A','B'}))
+        self.assertFalse(a.wait_to_start(row,t+600,{'A','B'}))
+        self.assertFalse(a.wait_to_start(row,t+330,{'A','B','X'}))
 
     def test_due_first_self_precedes_only_early_full_retries(self):
         import brain_v5_advisor as a
