@@ -42,19 +42,79 @@ def reviewed(job):
             and datetime.fromisoformat(review['reviewedAt']) >= datetime.fromisoformat(job['completedAt']))
 
 
+def contrast(job, controls):
+    """Read the two predeclared, same-settings arms without interpreting other evidence."""
+    from math import isfinite
+    from brain_consultant_daily import matches
+    plan = job['thesis']
+    control = controls.get(plan['higherSharpeThan'])
+    if not control or any(row.get('state') != 'complete' or not row.get('simulation')
+                          or (row.get('dispatch') or {}).get('status') != 201
+                          or row['detail']['id'] != row['alpha'] for row in (job, control)):
+        return None
+    if (control['role'] != 'control' or control['family'] != job['family']
+            or control['alpha'] == job['alpha']
+            or control['thesis']['plannedAt'] != plan['plannedAt']
+            or control['request']['settings'] != job['request']['settings']
+            or control['detail']['settings'] != job['detail']['settings']
+            or control['detail']['author'] != job['detail']['author']
+            or any(row['formula'] != row['request']['regular'] or not matches(row,row['detail'])
+                   for row in (control,job))):
+        raise ValueError('Mismatched measured control: ' + job['id'])
+    validate(control)
+
+    def scores(row):
+        m = row['detail']['is']
+        sub = next((c.get('value') for c in m['checks'] if c['name']=='LOW_SUB_UNIVERSE_SHARPE'), None)
+        return m.get('sharpe'), sub
+    x, y = scores(job), scores(control)
+    if any(type(v) not in (int, float) or not isfinite(v) for v in (*x,*y)):
+        return None
+    return dict(control=control['alpha'], completedAt=control['completedAt'],
+                candidateScores=x, controlScores=y, higher=x[0]>y[0] and x[1]>y[1])
+
+
+def require_contrast(job, controls, decision):
+    if not job['thesis'].get('higherSharpeThan') or not decision.get('retain'):
+        return
+    result = contrast(job, controls)
+    if (not result or not result['higher'] or
+            datetime.fromisoformat(decision['reviewedAt']) < datetime.fromisoformat(result['completedAt'])):
+        raise ValueError('Unconfirmed comparison: ' + job['id'])
+
+
+def rejection(job, controls):
+    if not job['thesis'].get('higherSharpeThan'):
+        return
+    result = contrast(job, controls)
+    if not result or result['higher']:
+        return
+    a, b = result['candidateScores']
+    c, d = result['controlScores']
+    return dict(alpha=job['alpha'], retain=False, reviewedAt=datetime.now(timezone.utc).isoformat(),
+                rejectIf=job['thesis']['rejectIf'], finding=(
+                    f"全池和子池夏普为 {a}、{b}，对照 {result['control']} 为 {c}、{d}，未同时严格胜出。"))
+
+
 def apply_reviews(jobs, decisions, save):
     changed = []
+    controls = {j['id']:j for j in jobs if j.get('role')=='control'}
     for job in jobs:
         status = job.get('admission') or {}
         decision = decisions.get(job['id'])
-        if not (decision and job.get('thesis') and job['state'] == 'complete'
+        if not (job.get('thesis') and job['state'] == 'complete'
                 and job.get('role') == 'candidate' and status.get('status') in ('pending','advisor_deferred')
                 and (status.get('coexistenceChecked') or status['status'] == 'advisor_deferred')):
             continue
         if job.get('economicReview'):
-            if job['economicReview'] != decision:
+            if decision and job['economicReview'] != decision:
                 raise ValueError('Existing economic assessment differs: '+job['id'])
             continue
+        if not decision:
+            decision = rejection(job, controls)
+            if not decision:
+                continue
+        require_contrast(job, controls, decision)
         if (type(decision.get('retain')) is not bool
                 or not reviewed(dict(job,economicReview=dict(decision,retain=True)))):
             raise ValueError('Review the correct measured forecast: '+job['id'])
@@ -72,7 +132,14 @@ def apply_reviews(jobs, decisions, save):
 def register(ideas):
     """Freeze the hypotheses and roles in the same file as the submitted expressions."""
     at = datetime.now(timezone.utc).isoformat()
+    by_id = {j['id']:j for j in ideas}
     for item in ideas:
         validate(item)
+        other = item['thesis'].get('higherSharpeThan')
+        if other is not None:
+            control = by_id.get(other)
+            if (item['role'] != 'candidate' or not control or control['role'] != 'control'
+                    or control['family'] != item['family'] or control['settings'] != item['settings']):
+                raise ValueError('Specify a same-wave control with identical settings: ' + item['id'])
         item['thesis'] = {**item['thesis'], 'plannedAt': at}
     return ideas

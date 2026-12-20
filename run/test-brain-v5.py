@@ -428,6 +428,91 @@ class Selection(unittest.TestCase):
             validate(item)
 
 
+    def measured(self):
+        import brain_v5_selection as selection
+        a = self.idea()
+        a['thesis']['higherSharpeThan'] = 'C'
+        c = dict(self.idea(), id='C', role='control', formula='-rank(close)')
+        selection.register([a,c])
+        for j in (a,c):
+            at = '2026-01-01T00:00:00Z'
+            j['thesis']['plannedAt'] = at
+            from brain_consultant import WINDOW
+            settings = dict(j['settings'], **WINDOW, instrumentType='EQUITY',region='USA',
+                            delay=1,simulationMode='FULL')
+            j.update(alpha=j['id']+'1', simulation='run',
+                     request=dict(settings=settings, type='REGULAR', regular=j['formula']),
+                     registeredAt=at, requestStartedAt=at, dispatch={'status':201},
+                     completedAt='2026-01-01T00:0'+('2' if j is a else '3')+':00Z',
+                     admission={'status':'pending' if j is a else 'control','coexistenceChecked':True})
+            j['detail'].update(id=j['alpha'], type='REGULAR', author='same',
+                               settings=settings, regular={'code':j['formula']})
+            j['detail']['is'].update(sharpe=2 if j is a else 1.8,
+                checks=[dict(name='LOW_SUB_UNIVERSE_SHARPE',value=1.3 if j is a else 1.1)])
+        review = dict(alpha=a['alpha'], retain=True, reviewedAt=c['completedAt'],
+                      rejectIf=a['thesis']['rejectIf'], finding='Both higher and timing supported')
+        return a,c,review
+
+    def test_pair_must_be_registered_together(self):
+        from brain_v5_selection import register
+        a,c,_ = self.measured()
+        for batch in ([a], [a,dict(c,role='candidate')], [a,dict(c,settings={'decay':1})],
+                      [a,dict(c,family='other')]):
+            with self.assertRaisesRegex(ValueError,'same-wave'):
+                register(batch)
+
+    def test_pair_does_not_promote_a_winner(self):
+        from brain_v5_selection import apply_reviews, reviewed
+        a,c,review = self.measured()
+        self.assertEqual(apply_reviews([a,c],{},None),[])
+        self.assertFalse(reviewed(a))
+        self.assertEqual(apply_reviews([a,c],{'A':review},None),['A'])
+        self.assertTrue(reviewed(a))
+        self.assertNotIn('economicReview',c)
+
+    def test_pair_excludes_a_tie_or_defeat(self):
+        from brain_v5_selection import apply_reviews
+        for full,sub in [(2,1.1),(1.9,1.3),(2.2,1.1),(1.2,1.4)]:
+            a,c,_ = self.measured()
+            c['detail']['is']['sharpe'] = full
+            c['detail']['is']['checks'][0]['value'] = sub
+            written = {}
+            self.assertEqual(apply_reviews([a,c],{},written.__setitem__),['A'])
+            self.assertEqual(written['admission-A1.json']['status'],'economic_rejected')
+            self.assertIn('C1',a['economicReview']['finding'])
+            self.assertFalse(a['economicReview']['retain'])
+            self.assertEqual(apply_reviews([a,c],{},None),[])
+
+    def test_pair_incomplete_measurements(self):
+        from brain_v5_selection import apply_reviews, require_contrast
+        a,c,review = self.measured()
+        for waiting in (dict(c,state='active'),dict(c,simulation=None),dict(c,dispatch={'status':429}),
+                        dict(c,detail=dict(c['detail'],**{'is':{'sharpe':3,'checks':[]}}))):
+            self.assertEqual(apply_reviews([a,waiting],{},None),[])
+            with self.assertRaisesRegex(ValueError,'Unconfirmed'):
+                require_contrast(a,{'C':waiting},review)
+        self.assertNotIn('economicReview',a)
+
+    def test_pair_rejects_early_or_contradictory_keep(self):
+        from brain_v5_selection import apply_reviews
+        a,c,review = self.measured()
+        with self.assertRaisesRegex(ValueError,'Unconfirmed'):
+            apply_reviews([a,c],{'A':dict(review,reviewedAt=a['completedAt'])},None)
+        c['detail']['is']['sharpe'] = 2.1
+        with self.assertRaisesRegex(ValueError,'Unconfirmed'):
+            apply_reviews([a,c],{'A':review},None)
+
+    def test_pair_rechecks_recorded_control(self):
+        from brain_v5_selection import require_contrast
+        a,c,review = self.measured()
+        for other in (dict(c,role='candidate'),dict(c,request={'settings':{'decay':3}}),
+                      dict(c,detail=dict(c['detail'],author='other')),
+                      dict(c,detail=dict(c['detail'],regular={'code':'another formula'})),
+                      dict(c,thesis=dict(c['thesis'],plannedAt='2025-01-01T00:00:00Z'))):
+            with self.assertRaisesRegex(ValueError,'Mismatched'):
+                require_contrast(a,{'C':other},review)
+
+
 class Panel(unittest.TestCase):
     def test_different_windows(self):
         import pandas as pd
@@ -1136,6 +1221,12 @@ class Advisor(unittest.TestCase):
 
 
     def test_economic_plan_through_consultant_shortlist_and_time_ledger(self):
+        self.measured_shortlist(False)
+
+    def test_declared_control_rechecked_in_ledger(self):
+        self.measured_shortlist(True)
+
+    def measured_shortlist(self, paired):
         """Exercise real admission, category writer, daily reader and ledger on an isolated bank."""
         from datetime import datetime, timedelta
         from types import SimpleNamespace
@@ -1161,7 +1252,12 @@ class Advisor(unittest.TestCase):
                 source.pop(k)
             plan = '2026-03-01T00:00:00Z'
             source['thesis']['plannedAt'] = plan
-            save(folder/'batch-a.json',[source])
+            proposals = [source]
+            if paired:
+                base = dict(deepcopy(source),id='C',role='control',formula='-rank(close)')
+                source['thesis']['higherSharpeThan'] = 'C'
+                proposals.append(base)
+            save(folder/'batch-a.json',proposals)
             settings = api.research.BASE_SETTINGS | source['settings']
             sim = self.full(SELF_CORRELATION='PENDING',PROD_CORRELATION='PENDING',DATA_DIVERSITY='PENDING')
             metrics = dict(sharpe=2.1,fitness=1.5,turnover=.15,checks=sim['body']['is']['checks'])
@@ -1174,6 +1270,18 @@ class Advisor(unittest.TestCase):
                        registeredAt=plan,requestStartedAt=stamp,simulation='one',
                        dispatch={'status':201,'at':stamp},completedAt='2026-03-01T00:02:00Z',
                        reserveByAlpha=True)
+            jobs = [row]
+            if paired:
+                def set_sub(entry, score):
+                    checks = entry['detail']['is']['checks']
+                    next(c for c in checks if c['name']=='LOW_SUB_UNIVERSE_SHARPE')['value'] = score
+                control = dict(deepcopy(row), **base, alpha='Z',simulation='control')
+                control['request']['regular'] = base['formula']
+                control['detail'].update(id='Z', regular={'code':base['formula']})
+                control['detail']['is']['sharpe'] = 1.8
+                set_sub(control,1.0)
+                set_sub(row,1.1)
+                jobs.append(control)
             now = '2026-03-01T00:11:00Z'
             before = dict(id='Y',author='sample')
             save(folder/'baseline.json',dict(submitted=['Y'],reserve=[]))
@@ -1205,7 +1313,7 @@ class Advisor(unittest.TestCase):
                 self.assertFalse(advisor.evaluate(row,get,port,True))
                 decision = dict(alpha='X',retain=True,finding='The contrast retained the expected sign.',
                                 reviewedAt='2026-03-01T00:02:30Z',rejectIf=row['thesis']['rejectIf'])
-                apply_reviews([row],{'A':decision},port.save)
+                apply_reviews(jobs,{'A':decision},port.save)
                 for _ in range(2):
                     self.assertTrue(advisor.evaluate(row,get,port,True))
                     self.assertEqual(row['admission']['status'],'pending')
@@ -1214,7 +1322,7 @@ class Advisor(unittest.TestCase):
                 self.assertFalse(pack)
                 self.assertEqual(row['admission']['status'],'admitted')
                 self.assertEqual(advisor.readback(research.read,{'X'}),{'X'})
-                save(folder/'results-state.json',[row])
+                save(folder/'results-state.json',jobs)
                 end = datetime.fromisoformat(now)
                 self.assertEqual(consultant_receipts(folder,end)['additions'],0)
                 measured = consultant_receipts(folder,end+timedelta(minutes=9))
@@ -1223,6 +1331,14 @@ class Advisor(unittest.TestCase):
                 self.assertEqual(measured['products'][0]['mode'],'same_id')
                 self.assertEqual(measured['products'][0]['prod'],.61)
                 self.assertEqual(measured['products'][0]['submitted'],1)
+                if paired:
+                    save(folder/'results-state.json',[row])
+                    with self.assertRaisesRegex(ValueError,'Unverified matched control'):
+                        consultant_receipts(folder,end+timedelta(minutes=9))
+                    set_sub(control,1.1)
+                    save(folder/'results-state.json',jobs)
+                    with self.assertRaisesRegex(ValueError,'Unconfirmed comparison'):
+                        consultant_receipts(folder,end+timedelta(minutes=9))
 
 
     def test_refuted_forecast_cannot_reach_cloud_or_reserve(self):

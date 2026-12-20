@@ -254,7 +254,7 @@ def source_outcomes(jobs, baseline, aliases, products):
 def consultant_receipts(folder, cutoff=None, *, late_only=False):
     """Time the first proven daily shortlist readback. Keep previously submitted receipts."""
     from brain_v5_advisor import assess, identity, verified, readback, record
-    from brain_v5_selection import reviewed, validate
+    from brain_v5_selection import require_contrast, reviewed, validate
     from brain_consultant import pyramids
     now = cutoff or datetime.now(timezone.utc)
     jobs = read(folder/'results-state.json')
@@ -301,6 +301,12 @@ def consultant_receipts(folder, cutoff=None, *, late_only=False):
         history=j.get('checkHistory',[])
         if j.get('thesis'):
             validate(j)
+            other = j['thesis'].get('higherSharpeThan')
+            if other:
+                controls = {row['id']:row for row in accepted if row['id']==other}
+                if other not in controls or any(controls[other][k] != v for k,v in registered[other].items()):
+                    raise ValueError('Unverified matched control: '+a)
+                require_contrast(j, controls, j['economicReview'])
             if (not reviewed(j) or receipt.get('economicReview') != j['economicReview']
                     or time_of(j['economicReview']['reviewedAt']) > time_of(receipt['readbackAt'])):
                 raise ValueError('Invalid result interpretation: '+a)
