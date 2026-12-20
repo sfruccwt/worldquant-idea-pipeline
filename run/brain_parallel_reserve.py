@@ -347,6 +347,12 @@ def admit(job, get, workdir, *, current_idea=False, mechanism_replacements=None,
                 platform_evidence['prodCheck'] = receipt
             return record('rejected', reason=issues[0], issues=issues, pairs=pairs, **platform_evidence)
 
+        if job.get('thesis') and split:
+            from brain_v5_advisor import latest_submission, for_portfolio
+            job['selfAfter'] = latest_submission(submitted)
+            if advisor_proof is not None and for_portfolio(advisor_proof, job['selfAfter'])['state'] == 'pending':
+                return dict(status='pending', alpha=alpha, reason='已交名单变化，等待新版自相关',
+                            coexistenceChecked=True)
         evidence = {'fullCheck': check}
         if advisor_proof is not None:
             local = confirmed_record(alpha, advisor_proof, pairs)

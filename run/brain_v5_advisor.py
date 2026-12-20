@@ -120,15 +120,30 @@ def readback(read, wanted):
             if entry['alpha'] == row['alpha'] and row['alpha'] in wanted}
 
 
+def latest_submission(submitted):
+    stamps = [row.get('dateSubmitted') for row in submitted if row.get('dateSubmitted')]
+    return max(stamps, key=datetime.fromisoformat, default=None)
+
+
+def for_portfolio(proof, submitted_at):
+    """Refresh the self check after a new submission, retaining the original platform history."""
+    if not submitted_at or proof['state'] != 'passed':
+        return proof
+    receipt = proof['direct'].get(SC, proof['fullCheck'])
+    if datetime.fromisoformat(receipt['at']) <= datetime.fromisoformat(submitted_at):
+        return dict(state='pending', alpha=proof['alpha'], next=receipt['path'])
+    return proof
+
+
 def next_review(job, get):
     """Use one due request. A fresh complete check can resolve all required tests at once."""
     alpha = job['alpha']
     history = [x['response'] for x in job.get('checkHistory', [])]
-    proof = assess(alpha, history)
+    proof = for_portfolio(assess(alpha, history), job.get('selfAfter'))
     if proof['state'] != 'pending':
         return proof, None
     response = get(job.pop('advisorPath', None) or proof['next'])
-    return assess(alpha, [*history, response]), response
+    return for_portfolio(assess(alpha, [*history, response]), job.get('selfAfter')), response
 
 
 def validate_new(job):
@@ -269,7 +284,7 @@ def route_options(row, now, responsive=False, lead=False):
     alpha = row['alpha']
     history = row.get('checkHistory', [])
     responses = [h['response'] for h in history]
-    proof = assess(alpha, responses)
+    proof = for_portfolio(assess(alpha, responses), row.get('selfAfter'))
     if proof['state'] != 'pending' or blocked_measurement(alpha, history):
         return [(0, 0, None)]
     routes = [proof['next']]

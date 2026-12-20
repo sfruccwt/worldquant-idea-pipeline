@@ -560,6 +560,29 @@ class Advisor(unittest.TestCase):
         row['admission']=timeout
         self.assertFalse(a.resume_after_recovery([row],[evidence]))
 
+    def test_previous_self_check_requires_fresh_read_after_new_submission(self):
+        import brain_v5_advisor as a
+        from unittest.mock import Mock
+        cut = '2026-03-01T00:06:00Z'
+        self.assertEqual(a.latest_submission([{'dateSubmitted':cut},
+            {'dateSubmitted':'2026-03-01T01:00:00+01:00'}]),cut)
+        full = self.full(SELF_CORRELATION='ERROR',PROD_CORRELATION='PENDING')
+        raw = [full,self.single(),dict(self.single('prod'), at='2026-03-01T00:10:00Z')]
+        old = a.assess('X',raw)
+        self.assertEqual(old['state'],'passed')
+        self.assertEqual(a.for_portfolio(old,cut)['next'], self.single()['path'])
+        job = dict(alpha='X',selfAfter=cut,checkHistory=[dict(response=x) for x in raw])
+        get = Mock(return_value=dict(self.single(),body=''))
+        self.assertEqual(a.next_review(job,get)[0]['state'],'pending')
+        get.assert_called_once_with(self.single()['path'])
+        recent = dict(self.single(n=.55),at='2026-03-01T00:10:05Z')
+        proof,_ = a.next_review(job,lambda _:recent)
+        self.assertTrue(a.verified('X',proof))
+        self.assertEqual(proof['direct'][a.SC],recent)
+        self.assertEqual(proof['direct'][a.PC],raw[2])
+        self.assertEqual(a.for_portfolio(a.assess('X',[self.full()]),cut)['next'],full['path'])
+        self.assertIs(a.for_portfolio(proof,None),proof)
+
     def test_late_queue_binds_unchanged_receipts_and_reopens_once(self):
         import json
         from types import SimpleNamespace
