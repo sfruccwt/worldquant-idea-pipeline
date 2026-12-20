@@ -790,6 +790,10 @@ def run(batch=None):
         if (enough or draining or dispatch.stopped()) and (settled or time.time() >= pause_at):
             if not draining and not view['inflight'] and login_check_at is None:
                 reserve.refresh_submitted(research.get)
+            if managed and draining and not revoked and not view['inflight']:
+                from brain_v5_advisor import close_window
+                if close_window(jobs, time.time(), save):
+                    dispatch.save(jobs)
             save('reserve-readback.json', snapshot(*reserve.reference()))
             view = progress(jobs, baseline, slots, active_idea)
             view['waitingParents'] = waiting_parents

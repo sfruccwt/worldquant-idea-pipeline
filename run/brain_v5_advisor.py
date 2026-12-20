@@ -228,6 +228,27 @@ def blocked_measurement(alpha, history):
     return None
 
 
+def close_window(jobs, at, save):
+    """Freeze the measured window without converting incomplete checks into admissions."""
+    changed = []
+    for row in jobs:
+        if row['state'] in ('planned','throttled') and not row.get('simulation'):
+            row.update(state='superseded',disposition='观察期结束，未受理',unsentAt=at)
+        elif (row['state']=='complete' and row.get('role')=='candidate'
+              and (row.get('admission') or {}).get('status')=='pending'
+              and row['admission'].get('coexistenceChecked')):
+            result = row['admission']
+            if row.get('checkHistory') and row.get('advisorStarted') is not None and reviewed(row):
+                result.update(status='advisor_deferred',reason='短实验截止，平台检查未决',expiredAt=at)
+            else:
+                result.update(status='window_pending',reason='截止时经济复核或平台首查未完成',expiredAt=at)
+            save(f"admission-{row['alpha']}.json",result)
+        else:
+            continue
+        changed.append(row['id'])
+    return changed
+
+
 def expire_checks(jobs, now):
     """Close elapsed consultant windows locally, even during a shared service cooldown."""
     expired = []

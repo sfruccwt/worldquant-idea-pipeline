@@ -319,6 +319,33 @@ class Controller(unittest.TestCase):
         self.assertEqual(record['phase'],'review')
         self.assertFalse(rt.apply('decide',conclusion='further measurement')['production'])
 
+    def test_short_window_keeps_receipts_and_counts_no_incomplete_results(self):
+        from brain_v5_advisor import close_window
+        at='2026-04-01T00:00:00+00:00'
+        history=[dict(at=at,status=200,response=dict(body=''))]
+        def waiting(name):
+            return dict(id=name,alpha=name,state='complete',role='candidate',completedAt=at,
+                        thesis=dict(rejectIf='criterion'),admission=dict(status='pending',coexistenceChecked=True))
+        x=waiting('X')
+        x.update(checkHistory=history,advisorStarted=1,economicReview=dict(
+            alpha='X',reviewedAt=at,retain=True,rejectIf='criterion',finding='complete'))
+        y=waiting('Y')
+        queue=dict(id='Q',state='planned')
+        running=dict(id='R',state='running',simulation='active')
+        passed=dict(id='P',state='complete',role='candidate',admission=dict(status='admitted'))
+        other=dict(id='U',state='uncertain',requestStartedAt=at)
+        jobs=[x,y,queue,running,passed,other]
+        saved={}
+        self.assertEqual(close_window(jobs,42,saved.__setitem__),['X','Y','Q'])
+        self.assertEqual(saved['admission-X.json']['status'],'advisor_deferred')
+        self.assertIs(x['checkHistory'],history)
+        self.assertEqual(saved['admission-Y.json']['status'],'window_pending')
+        self.assertEqual(queue['state'],'superseded')
+        self.assertEqual(running['state'],'running')
+        self.assertEqual(other['state'],'uncertain')
+        self.assertEqual(passed['admission']['status'],'admitted')
+        self.assertFalse(close_window(jobs,43,saved.__setitem__))
+
     def test_missing_state_is_closed(self):
         with patch.object(rt,'HOME',self.out/'empty'):
             self.assertFalse(rt.apply('status').get('production',False))
