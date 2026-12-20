@@ -141,6 +141,8 @@ def precheck(ideas, completed, base):
 
 def stage(folder, tag, ideas):
     from brain_v5_session import worker
+    from brain_v5_runtime import require_executor
+    binding = require_executor(folder, 'stage')
     if not ideas:
         raise ValueError('Empty research wave')
     api = worker(folder)
@@ -157,6 +159,8 @@ def stage(folder, tag, ideas):
                 known[item['id']] = {**item, 'state': 'queued'}
     from brain_v5_selection import register
     register(ideas)
+    for row in ideas:
+        row['binding'] = binding
     precheck(ideas, list(known.values()), api.research.BASE_SETTINGS)
     tmp = target.with_suffix('.tmp')
     tmp.write_text(json.dumps(ideas, ensure_ascii=False, indent=2), encoding='utf-8')

@@ -1547,7 +1547,8 @@ class Advisor(unittest.TestCase):
     def test_declared_control_rechecked_in_ledger(self):
         self.measured_shortlist(True)
 
-    def measured_shortlist(self, paired):
+    @patch('brain_v5_runtime.require_executor')
+    def measured_shortlist(self, paired, permit):
         """Exercise real admission, category writer, daily reader and ledger on an isolated bank."""
         from datetime import datetime, timedelta
         from types import SimpleNamespace
@@ -1645,6 +1646,7 @@ class Advisor(unittest.TestCase):
                 self.assertEqual(advisor.readback(research.read,{'X'}),{'X'})
                 save(folder/'results-state.json',jobs)
                 end = datetime.fromisoformat(now)
+                permit.assert_any_call(folder, 'admit', late=True)
                 self.assertEqual(consultant_receipts(folder,end)['additions'],0)
                 measured = consultant_receipts(folder,end+timedelta(minutes=9))
                 self.assertEqual(measured['additions'],1)
@@ -1750,6 +1752,50 @@ class Advisor(unittest.TestCase):
         self.assertIs(a.due_choice([row],now,[x,y,fresh]),row)
         self.assertEqual(row['advisorPath'],a.path('X'))
 
+    def test_prod_retries_use_elapsed_time_including_after_restart(self):
+        from datetime import datetime, timezone
+        from brain_check_queue import seconds
+        import brain_v5_advisor as a
+        raw = dict(self.single('prod',.55), body='')
+        now = seconds(raw['at'])
+        row = dict(id='case',alpha='X',admission=dict(status='pending',coexistenceChecked=True),
+                   checkHistory=[dict(at=raw['at'],status=200,kind='advisor',response=self.full(PROD_CORRELATION='PENDING'))])
+        for offset, due in [(0,32),(33,66),(67,165),(166,465),(466,766)]:
+            at = datetime.fromtimestamp(now+offset,timezone.utc).isoformat()
+            row['checkHistory'].append(dict(at=at,status=200,kind='advisor',response=dict(raw,at=at)))
+            self.assertIsNone(a.due_choice([row],now+due-1))
+            self.assertIs(a.due_choice([row],now+due),row)
+            self.assertEqual(row['advisorPath'],raw['path'])
+
+    def test_prod_server_and_account_waits_dominate_early_looks(self):
+        from brain_check_queue import seconds
+        import brain_v5_advisor as a
+        raw = dict(self.single('prod',.55),body='')
+        now = seconds(raw['at'])
+        e = dict(at=raw['at'],status=200,kind='advisor',response=raw,retryAfter=105)
+        row = dict(id='case',alpha='X',admission=dict(status='pending',coexistenceChecked=True),
+                   checkHistory=[e])
+        self.assertIsNone(a.due_choice([row],now+104))
+        self.assertIs(a.due_choice([row],now+105),row)
+        row['checkDue']=now+174
+        self.assertIsNone(a.due_choice([row],now+173))
+        self.assertIs(a.due_choice([row],now+174),row)
+        del row['checkDue']
+        e.update(status=429,retryAfter=1,response=dict(raw,status=429))
+        self.assertIsNone(a.due_choice([row],now+119))
+        self.assertIs(a.due_choice([row],now+120),row)
+
+    def test_prod_retries_skip_missed_checks_and_reset_after_inactivity(self):
+        from datetime import datetime, timezone
+        from brain_v5_checks import production_delay
+        def evt(t, status=200):
+            return dict(at=datetime.fromtimestamp(t,timezone.utc).isoformat(),status=status,response={'body':''})
+        self.assertEqual(production_delay([evt(0),evt(130)]),35)
+        self.assertEqual(production_delay([evt(0),evt(151)]),30)
+        self.assertEqual(production_delay([evt(0),evt(173)]),292)
+        self.assertEqual(production_delay([evt(0),evt(1800)]),32)
+        self.assertEqual(production_delay([evt(0),evt(20,429),evt(170)]),32)
+
     def test_production_screen_cannot_replace_data_diversity_or_extend_wait(self):
         import brain_v5_advisor as a
         from brain_check_queue import seconds
@@ -1760,7 +1806,8 @@ class Advisor(unittest.TestCase):
             return dict(at=r['at'],status=r['status'],response=r,kind='advisor')
         self.assertEqual(a.assess('X',[raw])['state'],'pending')
         row['checkHistory'] = [event(dict(raw,body=''))]
-        self.assertEqual(a.route_options(row,now+89),[])
+        self.assertEqual(a.route_options(row,now+31),[])
+        self.assertEqual(a.route_options(row,now+32)[0][2],raw['path'])
         self.assertEqual(a.route_options(row,now+105)[0][2],raw['path'])
         self.assertEqual(a.route_options(row,now+300)[0][2],a.path('X'))
         row['checkHistory'] = [event(raw)]

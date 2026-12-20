@@ -61,6 +61,9 @@ def configure_workdir(workdir, opening_state):
         evidence.PNL.mkdir(exist_ok=True)
         evidence._curves.update({path.stem: path for path in evidence.PNL.glob('*.json')})
     dispatch, research, _ = idea.load_transport(HERE)
+    if allocation.get('pipeline') == 'V5' or HERE.name.startswith('alpha-idea-v5-'):
+        from brain_v5_runtime import bind_transport
+        bind_transport(research)
     dispatch.PEER_STOP = HERE / 'STOP'
     ACTIVE = dispatch.ACTIVE | {'unresolved'}
 
@@ -362,9 +365,11 @@ def register(jobs, history, batches, active_idea=None, *, account_details=None, 
                     continue
             if HERE.name.startswith('alpha-idea-v5-') or proposal['id'].startswith('V5-'):
                 from brain_v5_selection import validate
+                from brain_v5_runtime import check_origin
                 validate(proposal)
                 if not proposal['thesis'].get('plannedAt'):
                     raise ValueError('Stage the research plan before dispatch')
+                check_origin(HERE, proposal)
             opening_metadata = validate_proposal(opening, proposal, jobs) if opening else {}
             parent = proposal.get('parent')
             parent_versions = known
@@ -576,6 +581,10 @@ def simulation_history(account):
 
 
 def run(batch=None):
+    managed = HERE.name.startswith('alpha-idea-v5-') or load('slot-allocation.json',{}).get('pipeline')=='V5'
+    if managed:
+        from brain_v5_runtime import require_executor, execution_window
+        require_executor(HERE, 'campaign')
     account = research.get('/users/self')['body']['id']
     reserve.refresh_submitted(research.get)
     submitted, pending = reserve.reference()
@@ -646,7 +655,11 @@ def run(batch=None):
         shutdown = allocation.get('shutdown', {})
         drain_at = datetime.fromisoformat(shutdown['drainAt']).timestamp() if shutdown else float('inf')
         pause_at = datetime.fromisoformat(shutdown['pauseAt']).timestamp() if shutdown else float('inf')
-        draining = time.time() >= drain_at
+        bounds = execution_window(HERE, allocation) if managed else None
+        revoked = managed and bounds is None
+        if bounds:
+            drain_at, pause_at = bounds
+        draining = time.time() >= drain_at or revoked
         slots = 0 if draining else allocation['slots']
         if login_check_at is not None and login_check_at <= time.time() < pause_at:
             owner = research.api('/users/self')
@@ -676,7 +689,7 @@ def run(batch=None):
             waiting_parents = [w for w in waiting_parents if w['family'] not in closed]
         if opening and not scheduler.budget(opening, jobs)['remaining']:
             can_open = False
-        if can_open and not enough and not draining and not dispatch.stopped():
+        if can_open and not enough and not draining and not dispatch.stopped() and (not managed or slots):
             batches = [batch] if batch else sorted(HERE.glob('batch-*.json'))
             if opening:
                 with locked_state(OPENING_STATE) as state:
@@ -721,7 +734,7 @@ def run(batch=None):
             from brain_v5_checks import daily_resume_after
             next_check = max(next_check, daily_resume_after(OUT, dispatch.retry))
             inherit_daily_gap = False
-        if view['pipeline'] == 'V5' and any(
+        if not revoked and view['pipeline'] == 'V5' and any(
                 row.get('thesis') and not row.get('economicReview')
                 and (row.get('admission') or {}).get('status') in ('pending','advisor_deferred')
                 for row in jobs):
@@ -751,7 +764,7 @@ def run(batch=None):
             if review and backlog.step(review, get) in (401, 403):
                 raise RuntimeError('Review requires account verification')
         for job in admission_turns(jobs, lambda now: checking and now >= next_check, refill=refill):
-            if login_check_at is not None or time.time() >= pause_at:
+            if revoked or login_check_at is not None or time.time() >= pause_at:
                 break
             # Let a due correlation request detect 401 before dispatch. An unlimited run can
             # start the next simulations before the slow local review of a finished Alpha.
@@ -772,6 +785,8 @@ def run(batch=None):
         settled = not view['inflight'] and not any(
             admission_pending(row) and not (row.get('admission') or {}).get('coexistenceChecked')
             for row in jobs)
+        if revoked and not view['inflight']:
+            settled = True
         if (enough or draining or dispatch.stopped()) and (settled or time.time() >= pause_at):
             if not draining and not view['inflight'] and login_check_at is None:
                 reserve.refresh_submitted(research.get)

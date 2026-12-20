@@ -72,3 +72,7 @@
 !/run/brain_v5_backlog.py
 !/run/brain_v5_late.py
 !/run/brain_v5_promote.py
+!/run/brain_v5_runtime.py
+!/run/brain_v5_probe.py
+!/run/test-brain-v5-runtime.py
+!/docs/Idea管线v5改进运行环境.md

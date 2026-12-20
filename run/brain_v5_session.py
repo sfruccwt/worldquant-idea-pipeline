@@ -23,6 +23,8 @@ def worker(folder):
     mod.configure_workdir(folder, folder / 'openings.json')
     # One executor multiplexes independent predictions on the same BRAIN page.
     mod.OPENING_STATE = None
+    from brain_v5_runtime import bind_transport
+    bind_transport(mod.research)
     return mod
 
 
@@ -101,8 +103,10 @@ def recovered_queue(jobs):
 
 
 def run(folder, cache, review_timeouts=False):
+    from brain_v5_runtime import require_executor
     if folder.parent != OUTPUT or not folder.name.startswith('alpha-idea-v5-'):
         raise ValueError('Use a dedicated V5 output directory')
+    binding = require_executor(folder, 'run')
     mod = worker(folder)
     allocation = mod.load('slot-allocation.json', {})
     if (allocation.get('pipeline') != 'V5' or not 0 <= allocation['slots'] <= 8
@@ -124,9 +128,16 @@ def run(folder, cache, review_timeouts=False):
         history = folder / 'consultant-history.json'
         if cache and not history.exists():
             shutil.copyfile(cache, history)
-        start = {'pid': os.getpid(), 'startedAt': mod.research.now()}
-        if not (folder / 'trial-start.json').exists() and not (folder / 'results-state.json').exists():
-            mod.save('trial-start.json', start)
+        start = {'pid': os.getpid(), 'startedAt': mod.research.now(), 'binding': binding}
+        first = mod.load('trial-start.json', {})
+        if first and first.get('binding') != binding:
+            raise PermissionError('Existing study has a different executor or release')
+        if not first:
+            from brain_v5_runtime import state
+            registered = mod.load('results-state.json', [])
+            if any(j.get('binding') != binding or j.get('requestStartedAt') for j in registered):
+                raise ValueError('Reconcile previous simulations before a new experiment')
+            mod.save('trial-start.json', dict(start, startedAt=state()['release']['start']))
         mod.save('worker.json', start)
         supervise(folder, mod)
 

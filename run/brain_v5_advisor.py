@@ -7,6 +7,7 @@ import brain_consultant as consultant
 import brain_consultant_daily as daily
 import brain_prod_check as prod
 from brain_v5_selection import reviewed, validate
+from brain_v5_checks import production_delay
 
 SC = 'SELF_CORRELATION'
 PC = 'PROD_CORRELATION'
@@ -424,8 +425,9 @@ def route_options(row, now, responsive=(), lead=False):
             if last.get('status') == 429:
                 delay = 120
             elif checks.blank(last):
-                # The check continues computing across requests. Poll the same URL sparingly.
-                if url.rsplit('/',1)[-1] in responsive and len(prior) == 1:
+                if url == pc and not followup:
+                    delay = production_delay(polls)
+                elif url.rsplit('/',1)[-1] in responsive and len(prior) == 1:
                     delay = 40
                 elif screening and not checks_sent and len(prior) == 1:
                     delay = 90

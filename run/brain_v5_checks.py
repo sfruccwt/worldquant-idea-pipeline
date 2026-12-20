@@ -2,6 +2,30 @@
 from datetime import datetime
 from statistics import median
 
+from brain_prod_check import GAP
+
+
+# Seconds from the first empty production response for this ID.
+PROD_LOOKS = (0, 32, 66, 165, 465)
+
+
+def production_delay(polls):
+    """Keep the time origin across restarts. Skip elapsed looks instead of replaying them."""
+    from brain_check_queue import blank, seconds
+    origin = last = seconds(polls[-1]['at'])
+    count = 1
+    for p in reversed(polls[:-1]):
+        at = seconds(p['at'])
+        if not blank(p) or origin - at >= 1800:
+            break
+        origin = at
+        count += 1
+    elapsed = last - origin
+    for offset in PROD_LOOKS[count:]:
+        if offset > elapsed:
+            return max(GAP, offset - elapsed)
+    return 300
+
 
 def daily_resume_after(root, retry):
     """Inherit the daily check interval at startup and immediately after its lock clears."""

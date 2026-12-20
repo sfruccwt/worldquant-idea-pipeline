@@ -207,6 +207,9 @@ def improves(job, other):
 
 def admit(job, get, workdir, *, current_idea=False, mechanism_replacements=None, allow_platform_check=True, advisor_proof=None):
     """Publish a newly measured candidate, or record why it cannot enter."""
+    if advisor_proof is not None or job.get('id','').startswith('V5-') or Path(workdir).name.startswith('alpha-idea-v5-'):
+        from brain_v5_runtime import require_executor
+        require_executor(workdir, 'admit', late=True)
     rules = policy()
     alpha = job['alpha']
     current_idea = current_idea or Path(workdir).name in CURRENT_IDEA_RUNS

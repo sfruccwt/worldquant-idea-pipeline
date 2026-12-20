@@ -89,6 +89,9 @@ def retry(receipt):
 
 
 def send(job, jobs):
+    if HERE.name.startswith('alpha-idea-v5-') or job.get('id','').startswith('V5-'):
+        from brain_v5_runtime import check_origin
+        check_origin(HERE,job)
     if stopped():
         return
     job.update(state='sending', requestStartedAt=research.now(),

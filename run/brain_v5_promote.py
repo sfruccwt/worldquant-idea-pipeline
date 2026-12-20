@@ -16,6 +16,9 @@ def now():
 
 
 def review(folder, apply=False):
+    if apply:
+        from brain_v5_runtime import require_executor
+        require_executor(folder, 'promote')
     rules = reserve.policy()
     read = rules.read
     out = folder/'advisor-audit'
