@@ -160,6 +160,46 @@ def recovery_time(rows, alpha, endpoint):
     return latest
 
 
+def recovery_endpoints(job):
+    """The next unresolved check can mask a simultaneous timeout on the other service."""
+    missing = {job['admission']['next'].split('/')[-1]}
+    h = [e['response'] for e in job.get('checkHistory', [])]
+    alpha = job['alpha']
+    latest = next((x for x in reversed(h) if rows_of(alpha, x)), None)
+    if not latest or missing == {'check'}:
+        return missing
+    statuses = {c['name']: c['result'] for c in rows_of(alpha, latest)}
+    for name, endpoint in ENDPOINT.items():
+        if statuses.get(name) not in ('PENDING', 'ERROR'):
+            continue
+        reads = [x for x in h if x.get('path') == path(alpha, name)]
+        if reads and not any(correlation(alpha, name, x) is not None for x in reads):
+            missing.add(endpoint)
+    return missing
+
+
+def blocked_measurement(alpha, history):
+    """A high independent correlation still requires a platform decision on any exception."""
+    responses = [h['response'] for h in history]
+    latest = next((x for x in reversed(responses) if rows_of(alpha,x)), None)
+    if not latest:
+        return None
+    rows = {c['name']:c for c in rows_of(alpha,latest)}
+    for name in ENDPOINT:
+        check = rows.get(name, {})
+        if check.get('result') not in ('PENDING','ERROR'):
+            continue
+        direct = next((x for x in reversed(responses) if correlation(alpha,name,x) is not None),None)
+        if not direct or check['result']=='ERROR' and direct['at'] < latest['at']:
+            continue
+        limit = check.get('limit')
+        threshold = min(.70,limit) if type(limit) in (int,float) else .70
+        measured = correlation(alpha,name,direct)
+        if measured >= threshold:
+            return dict(test=name, value=measured, limit=threshold, response=direct, fullCheck=latest)
+    return None
+
+
 def resume_after_recovery(jobs, previous=()):
     """Recheck a timeout once, only after another ID confirms that endpoint works."""
     import brain_check_queue as checks
@@ -169,7 +209,8 @@ def resume_after_recovery(jobs, previous=()):
         if admission.get('status') != 'advisor_deferred' or row.get('advisorTimeout'):
             continue
         last = checks.seconds(row['checkHistory'][-1]['at'])
-        recovered = recovery_time([*jobs, *previous], row['alpha'], admission['next'].split('/')[-1])
+        recovered = max(recovery_time([*jobs, *previous], row['alpha'], service)
+                        for service in recovery_endpoints(row))
         if recovered <= last:
             continue
         row['advisorTimeout'] = dict(start=row.pop('advisorStarted'), end=last,
@@ -199,7 +240,7 @@ def route_options(row, now, responsive=False):
     history = row.get('checkHistory', [])
     responses = [h['response'] for h in history]
     proof = assess(alpha, responses)
-    if proof['state'] != 'pending':
+    if proof['state'] != 'pending' or blocked_measurement(alpha, history):
         return [(0, 0, None)]
     routes = [proof['next']]
     pc = path(alpha, PC)
@@ -317,6 +358,9 @@ def evaluate(job, get, port, allow):
         return True
     if not allow or not reviewed(job):
         return False
+    conflict = blocked_measurement(alpha, job.get('checkHistory', []))
+    if conflict:
+        return finish('correlation_review','单项相关性达到限值，未确认平台例外',conflict=conflict)
     start=time.time()
     proof,receipt=next_review(job,get)
     if receipt:
@@ -335,6 +379,9 @@ def evaluate(job, get, port, allow):
                 if c['result']=='FAIL' and c['name']!='REGULAR_SUBMISSION']
         return finish('rejected','顾问检查未通过',failedChecks=failed,fullCheck=proof['fullCheck'])
     if proof['state']=='pending':
+        conflict = blocked_measurement(alpha, job.get('checkHistory', []))
+        if conflict:
+            return finish('correlation_review','单项相关性达到限值，未确认平台例外',conflict=conflict)
         if time.time()-job['advisorStarted'] >= prod.BUDGET:
             return finish('advisor_deferred','单轮 25 分钟尚缺终判',next=proof['next'])
         job['checkDue'] = time.time() + max(60 if receipt.get('status') == 429 else 30,

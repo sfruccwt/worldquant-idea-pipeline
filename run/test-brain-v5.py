@@ -699,6 +699,32 @@ class Advisor(unittest.TestCase):
         self.assertIsNone(due_choice([row],100))
 
 
+    def test_recover_another_needed_endpoint_despite_self_going_first(self):
+        import brain_v5_advisor as a
+        def event(raw):
+            return dict(response=raw,at=raw['at'],status=raw['status'])
+        first = self.full(SELF_CORRELATION='ERROR',PROD_CORRELATION='PENDING')
+        job = dict(id='case',alpha='X',advisorStarted=100,admission=dict(
+            status='advisor_deferred',next=a.path('X',a.SC)),checkHistory=[
+            event(first),event(dict(self.single('prod'),body=''))])
+        self.assertEqual(a.recovery_endpoints(job),{'self','prod'})
+        evidence = dict(alpha='Y',checkHistory=[event(dict(self.single('prod'),
+                            path=a.path('Y',a.PC),at='2026-03-01T01:00:00Z'))])
+        self.assertEqual(a.resume_after_recovery([job],[evidence]),['case'])
+        self.assertIn('advisorTimeout',job)
+        self.assertEqual(job['admission']['status'],'pending')
+
+    def test_high_prod_not_hidden_by_a_pending_self_check(self):
+        import brain_v5_advisor as a
+        c = self.full(SELF_CORRELATION='ERROR',PROD_CORRELATION='PENDING')
+        h = [dict(response=x) for x in (c,self.single('prod',.70))]
+        r = a.blocked_measurement('X',h)
+        self.assertEqual((r['test'],r['value']),(a.PC,.70))
+        self.assertIsNone(a.blocked_measurement('Y',h))
+        self.assertIsNone(a.blocked_measurement('X',h+[dict(response=self.full())]))
+        self.assertIsNone(a.blocked_measurement('X',h+[dict(response=self.single('prod',.67))]))
+
+
 class Ledger(unittest.TestCase):
     def test_hourly_count(self):
         from datetime import datetime, timezone, timedelta
