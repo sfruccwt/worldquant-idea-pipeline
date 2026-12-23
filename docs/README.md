@@ -1,4 +1,6 @@
-# Idea-driven Alpha Research Pipeline for WorldQuant BRAIN
+# 历史参考 · V1 Idea 管线
+
+本分支当前任务与版本索引见 [B · 单条 Alpha 自主探索](../README.md)。
 
 基于经济想法的 Alpha 因子挖掘管线，使用 [WorldQuant BRAIN](https://platform.worldquantbrain.com/) 进行模拟回测和研究迭代。
 
