@@ -135,11 +135,12 @@ def run(folder, cache, review_timeouts=False):
         if first and first.get('binding') != binding:
             raise PermissionError('Existing study has a different executor or release')
         if not first:
-            from brain_v5_runtime import state
+            from brain_v5_runtime import current_trial, state
             registered = mod.load('results-state.json', [])
             if any(j.get('binding') != binding or j.get('requestStartedAt') for j in registered):
                 raise ValueError('Reconcile previous simulations before a new experiment')
-            mod.save('trial-start.json', dict(start, startedAt=state()['release']['start']))
+            release = current_trial(folder) or state()['release']
+            mod.save('trial-start.json', dict(start, startedAt=release['start']))
         mod.save('worker.json', start)
         supervise(folder, mod)
 

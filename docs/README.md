@@ -1,5 +1,7 @@
 # Idea-driven Alpha Research Pipeline for WorldQuant BRAIN
 
+本分支当前入口见 [A 的运行方式与版本导航](../README.md)。以下说明保留各版本当时的设计和实验口径。
+
 - [V5 美股 Idea 研究](Idea管线v5研究.md) · 经济预测登记、顾问检查、实际入库与多轮计时。
 - [V4.2 顾问版美股 Idea](Idea管线v4顾问验收.md) · 顾问验收、计塔与提交优先级。
 

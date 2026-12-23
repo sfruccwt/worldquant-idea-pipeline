@@ -142,8 +142,24 @@ def deny(action,reason,s=None):
     raise PermissionError(f'V5 拒绝 {action}。{reason} {following}')
 
 
+def current_trial(folder, action='settle'):
+    if not Path(folder).name.startswith('alpha-idea-v5-r2-'):
+        return None
+    import sys
+    path = str(OUTPUT.parent / 'research-runtime' / 'run')
+    if path not in sys.path:
+        sys.path.insert(0, path)
+    import wq_runtime
+    try:
+        return wq_runtime.gate('A', folder, action)
+    except (KeyError, ValueError) as exc:
+        raise PermissionError(str(exc)) from exc
+
+
 def require_executor(folder, action, *, late=False):
     """Fail closed even when called via a direct script or after a process restart."""
+    if trial := current_trial(folder, action):
+        return {key: trial[key] for key in ('cycle', 'version', 'executor')}
     s=state()
     if role(s)!='executor':
         deny(action,'只允许已分配的独立执行会话。',s)
@@ -224,6 +240,15 @@ def window(alloc,grant):
 
 def execution_window(folder,allocation):
     """Return the immutable time bounds; on revocation, only drain in-flight work."""
+    if Path(folder).name.startswith('alpha-idea-v5-r2-'):
+        try:
+            trial = current_trial(folder)
+        except PermissionError:
+            return None
+        if (Path(folder)/'STOP').exists() or quota_pause_reason():
+            return None
+        drain, end = window(allocation, trial)
+        return (drain, end) if datetime.now(timezone.utc).timestamp() < end else None
     s=state()
     if role(s)!='executor' or Path(folder).resolve()!=OUTPUT/s['release']['folder']:
         return None

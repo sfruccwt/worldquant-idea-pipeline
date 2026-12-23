@@ -852,6 +852,9 @@ def evaluate(job, get, port, allow):
         return True
     if job['state']!='complete' or not job.get('simulation') or (job.get('dispatch') or {}).get('status')!=201:
         return finish('historical','历史回执不计新增')
+    from brain_v5_runtime import current_trial
+    if (current_trial(getattr(port, 'HERE', '.')) or {}).get('kind') == 'study':
+        return finish('study', '专项实验只保留测量结果')
     if not previous.get('coexistenceChecked'):
         if consultant.decision(job['detail']['is']['checks'],simulation=True)=='passed' and not validate_new(job):
             return finish('identity_review','核对回测身份及设置')

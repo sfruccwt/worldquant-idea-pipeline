@@ -2,6 +2,7 @@
 
 from pathlib import PurePosixPath
 
+WINDOW = {'startDate': '2014-01-01', 'endDate': '2023-12-31'}
 
 CURRENT_IDEA_RUNS = {
     'alpha-idea-mechanisms-20261201',
@@ -16,12 +17,25 @@ HISTORICAL_FILE = '历史Idea及其他.json'
 CATEGORY_FILES = (COMBINATION_FILE, CURRENT_IDEA_FILE, HISTORICAL_FILE)
 
 
+def scope(settings):
+    return (settings.get('instrumentType') == 'EQUITY' and settings.get('region') == 'USA'
+            and settings.get('delay') == 1 and settings.get('simulationMode') == 'FULL'
+            and all(settings.get(k) == v for k, v in WINDOW.items()))
+
+
+def consultant_result(row):
+    detail = row.get('detail') or {}
+    return (bool(row.get('alpha')) and row['alpha'] == detail.get('id')
+            and detail.get('type') == 'REGULAR' and scope(detail.get('settings') or {}))
+
+
 def category(row):
     admission = row.get('reserveAdmission') or {}
+    if (admission.get('researchRoute') == 'currentIdea' and admission.get('active') is True
+            and consultant_result(row)):
+        return CURRENT_IDEA_FILE
     paths = [admission.get('report', ''), *(admission.get('sources') or [])]
     runs = {PurePosixPath(path.replace('\\', '/')).parent.name for path in paths if path}
-    if admission.get('researchRoute') == 'currentIdea' or runs & CURRENT_IDEA_RUNS:
-        return CURRENT_IDEA_FILE
     if row.get('members') or any(run.startswith(('alpha-combo-', 'combo-alpha-search-')) for run in runs):
         return COMBINATION_FILE
     return HISTORICAL_FILE

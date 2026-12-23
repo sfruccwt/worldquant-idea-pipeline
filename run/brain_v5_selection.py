@@ -1,4 +1,4 @@
-"""Require an economic forecast, its observables and a way to refute it before dispatch."""
+"""Register a testable prediction and a way to refute it before dispatch."""
 from datetime import datetime, timezone
 
 from brain_formula_preflight import input_names
@@ -6,7 +6,9 @@ from brain_formula_preflight import input_names
 
 def validate(item):
     plan = item.get('thesis') or {}
-    for name in ('actor', 'mechanism', 'horizon', 'comparison', 'rejectIf'):
+    predictive = plan.get('mode') == 'predictive'
+    for name in (('comparison', 'rejectIf') if predictive else
+                 ('actor', 'mechanism', 'horizon', 'comparison', 'rejectIf')):
         if not str(plan.get(name) or '').strip():
             raise ValueError(f"{item['id']} missing economic premise: {name}")
     for name in ('prediction', 'test', 'source', 'designReview', 'formulaReview'):
@@ -18,7 +20,7 @@ def validate(item):
         if not observation.get('fields') or not str(observation.get('meaning') or '').strip():
             raise ValueError(f"{item['id']} explain each economic observation")
         mapped.update(observation['fields'])
-    if not fields or fields != mapped:
+    if not fields or (not predictive and fields != mapped):
         raise ValueError(f"{item['id']} economic field mapping: {sorted(fields ^ mapped)}")
     if item.get('role') not in ('candidate', 'control'):
         raise ValueError(f"{item['id']} specify the role before simulation")
