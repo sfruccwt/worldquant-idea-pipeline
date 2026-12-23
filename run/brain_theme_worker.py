@@ -453,8 +453,8 @@ class Worker:
             valid=(rt.role(rt.state())=="executor" and rt.in_scope(config,self.grant)
                    and not (self.folder/"STOP").exists())
             drain,end=rt.window(config,self.grant)
-            draining=not valid or not config.get("slots") or time.time()>=drain
-            finished=not valid or time.time()>=end
+            finished=not valid or bool(rt.quota_pause_reason()) or time.time()>=end
+            draining=finished or not config.get("slots") or time.time()>=drain
             if time.time()>=self.pause:
                 self.poll()
                 if not finished:
@@ -469,7 +469,8 @@ class Worker:
                         if time.time()>=self.pause:
                             self.pc()
                     except PermissionError:
-                        if time.time()<drain and rt.role(rt.state())=="executor":
+                        if (time.time()<drain and rt.role(rt.state())=="executor"
+                                and not (self.folder/"STOP").exists() and not rt.quota_pause_reason()):
                             raise
             if draining:
                 if any(j["state"] in ("uncertain","sending") for j in self.jobs):

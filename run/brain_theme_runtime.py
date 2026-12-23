@@ -56,6 +56,22 @@ def state():
     return read(HOME/'state.json')
 
 
+def quota_pause_reason():
+    try:
+        guard = json.loads((OUTPUT/'codex-weekly-quota-guard.json').read_text(encoding='utf-8'))
+        timestamp = datetime.now(timezone.utc).timestamp()
+        if timestamp >= guard['weeklyReset']:
+            return None
+        if guard['paused']:
+            return 'Codex 周额度达到暂停线，请保存断点并等用户恢复。'
+        if timestamp >= guard['validUntil']:
+            return 'Codex 周额度监测失去新读数，请暂停派发并回收在途结果。'
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError):
+        return 'Codex 周额度监测状态无法读取，请暂停派发。'
+
+
 def role(s):
     if not s or not actor():
         return 'unbound'
@@ -104,6 +120,8 @@ def view(s):
         data.update(next='独立登记预测、对照和复核，仅执行者可请求模拟与入库。')
     if r not in ('controller','executor','researcher'):
         data['next']='只读查看任务，不能接管本轮。'
+    elif reason := quota_pause_reason():
+        data.update(next=reason, production=False)
     return data
 
 
@@ -177,6 +195,8 @@ def permission(folder,action,research=False):
             deny(action,'仅原执行者可在停派后收回本轮已有回执。',s)
     else:
         starting = action not in ('admit','review','resume')
+        if starting and (reason := quota_pause_reason()):
+            deny(action,reason,s)
         if (starting and not alloc['slots']) or current>=(drain if starting else end):
             deny(action,'超出派发或复核时段。',s)
     if clean_version()!=grant['version']:
@@ -277,6 +297,8 @@ def apply(action, **values):
             s.update(goal=values['goal'])
         elif action=='design':
             need(s,'design')
+            if reason := quota_pause_reason():
+                deny(action,reason,s)
             if values['kind'] not in ('diagnostic','experiment'):
                 raise ValueError('Unknown study type')
             s.update(cycle=s['cycle']+1,phase='develop',kind=values['kind'],
@@ -284,6 +306,8 @@ def apply(action, **values):
                      evidence=None,release=None,conclusion=None)
         elif action=='release':
             need(s,'develop')
+            if reason := quota_pause_reason():
+                deny(action,reason,s)
             release(s,values['folder'],values['executor'],values.get('researchers',[]))
         elif action=='collect':
             need(s,'observe')

@@ -42,6 +42,23 @@ class RuntimeTest(unittest.TestCase):
     def release(self,executor="producer"):
         rt.apply("release",folder=self.folder,executor=executor,researchers=["analyst"])
 
+    def test_quota_guard_blocks_new_trials_and_dispatch_but_allows_closing(self):
+        guard = self.folder.parent/'codex-weekly-quota-guard.json'
+        end = time.time()+600
+        rt.persist(guard, dict(weeklyReset=end, paused=False, validUntil=0))
+        with self.assertRaisesRegex(PermissionError, '失去新读数'):
+            self.release()
+        rt.persist(guard, dict(weeklyReset=end, paused=False, validUntil=end))
+        self.release()
+        self.who="producer"
+        self.assertTrue(rt.require_executor(self.folder,"dispatch"))
+        rt.persist(guard, dict(weeklyReset=end, paused=True, validUntil=end))
+        with self.assertRaisesRegex(PermissionError, '达到暂停线'):
+            rt.require_executor(self.folder,"dispatch")
+        self.assertTrue(rt.require_executor(self.folder,"admit"))
+        rt.persist(guard, dict(weeklyReset=0, paused=True, validUntil=0))
+        self.assertTrue(rt.require_executor(self.folder,"dispatch"))
+
     def test_permissions(self):
         with self.assertRaises(PermissionError):
             self.release("owner")
