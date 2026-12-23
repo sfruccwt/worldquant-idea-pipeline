@@ -53,6 +53,22 @@ def state():
     return read(HOME/'state.json')
 
 
+def quota_pause_reason():
+    try:
+        guard = json.loads((OUTPUT/'codex-weekly-quota-guard.json').read_text(encoding='utf-8'))
+        timestamp = datetime.now(timezone.utc).timestamp()
+        if timestamp >= guard['weeklyReset']:
+            return None
+        if guard['paused']:
+            return 'Codex 周额度达到暂停线，请保存断点并等用户恢复。'
+        if timestamp >= guard['validUntil']:
+            return 'Codex 周额度监测失去新读数，请暂停派发并回收在途结果。'
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError):
+        return 'Codex 周额度监测状态无法读取，请暂停派发。'
+
+
 def role(s):
     if not s or not actor():
         return 'unbound'
@@ -91,6 +107,8 @@ def view(s):
                     data.update(next='执行已登记的独立实验，只在授权目录和期限内工作。',production=True)
     if r not in ('controller','executor'):
         data['next']='只读查看任务，不能接管本轮。'
+    elif reason := quota_pause_reason():
+        data.update(next=reason, production=False)
     return data
 
 
@@ -139,6 +157,8 @@ def require_executor(folder, action, *, late=False):
         deny(action,'工作目录与授权不符。',s)
     alloc=read(approved/'slot-allocation.json',{})
     closing = action in ('admit','promote')
+    if not closing and (reason := quota_pause_reason()):
+        deny(action,reason,s)
     if (not in_scope(alloc,grant) or (approved/'STOP').exists()
             or (review and alloc.get('reviewFolder')!=target.name)
             or (recovery and target.parent.name not in alloc.get('recoverTrials',[]))):
@@ -208,7 +228,7 @@ def execution_window(folder,allocation):
     if role(s)!='executor' or Path(folder).resolve()!=OUTPUT/s['release']['folder']:
         return None
     grant=s['release']
-    if (Path(folder)/'STOP').exists() or not in_scope(allocation,grant):
+    if (Path(folder)/'STOP').exists() or quota_pause_reason() or not in_scope(allocation,grant):
         return None
     drain,end=window(allocation,grant)
     if datetime.now(timezone.utc).timestamp()>=end:
@@ -279,6 +299,8 @@ def apply(action, **values):
             s.update(goal=values['goal'])
         elif action=='design':
             need(s,'design')
+            if reason := quota_pause_reason():
+                deny(action,reason,s)
             if values['kind'] not in ('diagnostic','experiment'):
                 raise ValueError('Unknown study type')
             s.update(cycle=s['cycle']+1,phase='develop',kind=values['kind'],
@@ -286,6 +308,8 @@ def apply(action, **values):
                      evidence=None,release=None,conclusion=None)
         elif action=='release':
             need(s,'develop')
+            if reason := quota_pause_reason():
+                deny(action,reason,s)
             release(s,values['folder'],values['executor'])
         elif action=='collect':
             need(s,'observe')

@@ -57,6 +57,25 @@ class Controller(unittest.TestCase):
         os.environ['CODEX_THREAD_ID']='worker'
         return rt.require_executor(self.folder,'run')
 
+    def test_quota_guard_blocks_new_trials_and_dispatch_but_allows_closing(self):
+        self.design()
+        guard = self.out/'codex-weekly-quota-guard.json'
+        end = self.end.timestamp()
+        rt.persist(guard, dict(weeklyReset=end, paused=False, validUntil=0))
+        with self.assertRaisesRegex(PermissionError, '失去新读数'):
+            self.release()
+        rt.persist(guard, dict(weeklyReset=end, paused=False, validUntil=end))
+        self.release()
+        os.environ['CODEX_THREAD_ID']='worker'
+        self.assertTrue(rt.require_executor(self.folder,'dispatch'))
+        rt.persist(guard, dict(weeklyReset=end, paused=True, validUntil=end))
+        with self.assertRaisesRegex(PermissionError, '达到暂停线'):
+            rt.require_executor(self.folder,'dispatch')
+        self.assertIsNone(rt.execution_window(self.folder,self.allocation))
+        self.assertTrue(rt.require_executor(self.folder,'admit'))
+        rt.persist(guard, dict(weeklyReset=0, paused=True, validUntil=0))
+        self.assertTrue(rt.require_executor(self.folder,'dispatch'))
+
     def test_new_process_obtains_current_role_and_next_action(self):
         self.design()
         script=("import brain_v5_runtime as r,sys,json;from pathlib import Path;"
