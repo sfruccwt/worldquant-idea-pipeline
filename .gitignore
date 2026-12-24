@@ -77,6 +77,9 @@
 !/run/ml_forecast.py
 !/run/test_forecast.py
 !/docs/从预期修正的幅度学习股票方向.md
+!/run/ml_latency.py
+!/run/test_latency.py
+!/docs/同日和隔日的交易压力能否预测股票收益.md
 !/run/ml_increment.py
 !/run/test_increment.py
 !/docs/用现金流修正预测价格模型的误差.md

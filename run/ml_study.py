@@ -13,6 +13,7 @@ from discovery_search import detail_key
 from discovery_session import Session, client, connected, epoch, retry
 from ml_branch import arms as branch_arms, contrasts as branch_contrasts
 from ml_between import arms as between_arms, contrasts as between_contrasts
+from ml_latency import delay_arms, delay_contrasts, delay_scope, permitted, volume_catalog
 from ml_markets import read_scope, accounting_fields
 from ml_replication import arms as replicate_arms, by_market, contrasts as replicate_contrasts, inventory, markets
 from ml_models import arms as python_arms
@@ -59,7 +60,7 @@ def compare(curves):
                      ("conditional", "additive"), ("fixedConditional", "fixedAdditive"),
                      ("interaction", "linear"), ("interaction", "reversal"),
                      ("interaction", "dislocation"), ("linear", "reversal"), ("linear", "dislocation"),
-                     *timing_contrasts(section.columns), *observed_contrasts(section.columns), *issuer_contrasts(section.columns),
+                     *delay_contrasts(section.columns), *timing_contrasts(section.columns), *observed_contrasts(section.columns), *issuer_contrasts(section.columns),
                      *separate_contrasts(section.columns),
                      *replicate_contrasts(section.columns), *branch_contrasts(section.columns), *between_contrasts(section.columns),
                      *contrasts(section.columns), *direction_contrasts(section.columns)]:
@@ -80,7 +81,7 @@ class Study(Session):
         self.observe_cycle = observe_cycle
         self.followup = []
         self.next_observation = 0
-        if method not in ("python", "panel", "shape", "direction", "between", "branch", "replication", "separate", "issuer", "observed", "timing"):
+        if method not in ("python", "panel", "shape", "direction", "between", "branch", "replication", "separate", "issuer", "observed", "timing", "latency"):
             raise ValueError("Unknown study")
         prior = read(folder / "design.json")
         if prior and prior.get("method", "python") != method:
@@ -136,6 +137,12 @@ class Study(Session):
             if all(v['reply']['status']==200 for v in scope['fields'].values()):
                 accounting_fields(self.folder,self.binding,regions,self.allowed,client.api)
             self.record = dict(self.record,rows=self.record["rows"]+other["rows"])
+        if self.method == "latency":
+            survey = delay_scope(self.folder, self.binding, self.allowed, client.api)
+            available = permitted(survey)
+            if available:
+                other = inventory(self.folder, self.binding, owner, self.startup_get, same_day=True)
+                self.record = dict(self.record, rows=self.record["rows"] + other["rows"])
         known = {key(d) for d in self.record["rows"]}
         done = {detail_key(j["request"]) for j in self.jobs if j["state"] != "withdrawn"}
         prior = {}
@@ -144,6 +151,8 @@ class Study(Session):
                   "observed":observed_arms, "timing":timing_arms}
         if self.method == "replication":
             paired[self.method] = lambda: replicate_arms(regions)
+        if self.method == "latency":
+            paired[self.method] = lambda: delay_arms(available)
         if self.method in paired:
             batch = paired[self.method]()
             if self.method in ("between","replication") and self.observe_cycle:
@@ -253,6 +262,8 @@ class Study(Session):
             if curves and self.allowed("study"):
                 data = dict(regions=by_market(curves,compare)) if self.method=="replication" else compare(curves)
                 save(self.folder / "development.json", dict(binding=self.binding, **data))
+            if self.method == "latency" and self.allowed("study"):
+                volume_catalog(self.folder, self.binding, self.allowed, client.api)
 
 
 def main(folder, method="python", observe_cycle=None):

@@ -75,10 +75,11 @@ def by_market(curves, compare):
     return reports
 
 
-def inventory(folder, binding, owner, get):
-    """Read the non-US D1 history from the start of the consultant window using overlapping pages."""
-    path=folder / "regional-inventory.json"
-    previous=sorted((f for f in folder.parent.glob("research-r2-B-*/regional-inventory.json") if f!=path),
+def inventory(folder, binding, owner, get, same_day=False):
+    """Read either non-US D1 or US same-day history with date overlaps."""
+    name="same-day-inventory.json" if same_day else "regional-inventory.json"
+    path=folder / name
+    previous=sorted((f for f in folder.parent.glob("research-r2-B-*/"+name) if f!=path),
                     key=lambda f:f.stat().st_mtime,reverse=True)
     if previous:
         old=read(previous[0])
@@ -104,8 +105,9 @@ def inventory(folder, binding, owner, get):
             raise ValueError("Unexpected account or history order")
         for d in page:
             settings=d.get("settings") or {}
-            if (d["type"]=="REGULAR" and d.get("regular") and settings.get("region")!="USA"
-                    and settings.get("delay")==1):
+            matches=(settings.get("region")=="USA" and settings.get("delay")==0 if same_day
+                     else settings.get("region")!="USA" and settings.get("delay")==1)
+            if d["type"]=="REGULAR" and d.get("regular") and matches:
                 records[d["id"]]=d
         log.append(dict(at=reply["at"],count=len(page),first=page[0]["dateCreated"],last=page[-1]["dateCreated"]))
         if stamps[-1]<cutoff or not body.get("next"):
