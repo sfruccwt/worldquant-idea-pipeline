@@ -90,6 +90,18 @@ def learned_note(note, frame, meta):
         check, later = (note["stockStudySplit"][k] for k in ("confirmation","validation"))
         selected_period = (f"早期为拟合期。2017 至 2018 年差 {check['total']/10000:+.2f} 万美元，"
                            f"2019 至 2022 年差 {later['total']/10000:+.2f} 万美元。")
+    elif meta.get("algorithm") == "option_flow":
+        method = "按当日成交金额估计值的排名加 0.1 加权" if meta["mode"]=="liquid" else "对同日股票等权"
+        logic = (f"第一列为成交均价除以收盘价的三日均值排名，加 {meta['term']} 日期权看涨减看跌隐含波动率差排名的 0.75 倍。"
+                 f"第二列是{meta['features']}的看涨与看跌不平衡度{meta['clock']}的排名。各项排名都减去一半。"
+                 f"用最近 {meta['window']} 个已兑现截面，{method}，再对历史截面等权拟合两列岭回归。"
+                 "先验系数依次是 0.01 和 0，逐日偏向估计系数与当日特征乘积之和偏高的股票，")
+        fixed_rule = "固定同一输入的两列系数为一"
+        note["comparisonType"] = "option_flow_"+meta["mode"]
+        earlier = spread_stats(delta.loc[:"2018-12-31"])
+        later = spread_stats(delta.loc["2019-01-01":])
+        note["stockStudySplit"] = dict(selection=earlier,validation=later)
+        selected_period = f"按逐股研究的验证期，2019 至 2022 年差 {later['total']/10000:+.2f} 万美元。"
     elif meta.get("algorithm") == "liquid_condition":
         group = meta["historyGroup"]
         logic = ("起始分数反映同档内异常成交与收盘偏离、期权差与近期波动的交互。"

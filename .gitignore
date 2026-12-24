@@ -83,6 +83,9 @@
 !/run/ml_increment.py
 !/run/test_increment.py
 !/docs/用现金流修正预测价格模型的误差.md
+!/run/ml_direction.py
+!/run/test_direction.py
+!/docs/谁的期权交易能预测后续股票收益.md
 !/run/ml_liquid.py
 !/run/test_liquid.py
 !/docs/同时学习期权差和活跃股票的收盘偏离.md

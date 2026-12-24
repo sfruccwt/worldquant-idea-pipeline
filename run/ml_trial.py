@@ -8,8 +8,9 @@ from discovery_book import bank, ev, history, key, read, save
 from discovery_search import detail_key
 from discovery_session import Session, client, connected, epoch, retry, route_attempts
 from ml_forecast import without_events
-from ml_cohort import training_sample, proposals, reduced_score
+from ml_cohort import reduced_score
 from ml_increment import without_news
+from ml_direction import proposals, without_flow
 from ml_prior import contribution, restore_known
 from discovery_runtime import wq_runtime
 from ml_comparison import paired_report
@@ -20,6 +21,8 @@ def second_reference(spec):
         return reduced_score(spec)
     if spec["algorithm"]=="event_residual":
         return without_news(spec)
+    if spec["algorithm"]=="option_flow":
+        return without_flow(spec)
     if spec["algorithm"]=="cash_events":
         return without_events(spec)
     raise ValueError("Unknown omission comparison")
@@ -95,8 +98,7 @@ class PanelTrial(Session):
         if not self.allowed("study"):
             return
         runs = wq_runtime.load()["B"]["history"]
-        origin, table = training_sample(self.folder.parent, runs)
-        queued = proposals(self.trial, prior, origin, table)
+        queued = proposals(self.trial, prior)
         cached = {row["priorControl"]:dict(row["request"], regular=row["controlCode"])
                   for row in queued if row.get("priorControl")}
         for candidate in queued:
@@ -107,11 +109,11 @@ class PanelTrial(Session):
         restore_known(self.folder, cached, self.parents, runs, self.allowed)
         sent = {detail_key(j["request"]) for j in self.jobs if j["state"] != "withdrawn"}
         self.queue = [p for p in queued if detail_key(p["request"]) not in sent]
-        plan = dict(binding=self.binding, origin=origin, plans=queued)
+        plan = dict(binding=self.binding, plans=queued)
         if not (self.folder / "search.json").exists():
             save(self.folder / "search.json", plan)
         elif read(self.folder / "search.json") != plan:
-            raise ValueError("Stock training sample or opening changed")
+            raise ValueError("Option activity opening changed")
         for j in self.jobs:
             if j.get("alpha") and j.get("detail"):
                 self.parents[j["alpha"]] = j["detail"]
@@ -139,7 +141,7 @@ class PanelTrial(Session):
 
     def schedule_control(self, job):
         # A paired measurement alone cannot become a product.
-        if (not job.get("measureOnly") or job["ml"].get("fitSingle")) and job["ml"].get("algorithm") in ("cohort_ridge","event_residual","cash_events"):
+        if (not job.get("measureOnly") or job["ml"].get("fitSingle")) and job["ml"].get("algorithm") in ("option_flow","event_residual","cash_events"):
             self.schedule_omission(job)
         if not job.get("priorControl"):
             self.queue_reference(dict(job["request"], regular=job["controlCode"]), job["id"])
@@ -231,7 +233,7 @@ class PanelTrial(Session):
                 job.update(stage="unverified_learning", due=0)
                 return
             other = self.initial_id
-            if job.get("ml",{}).get("algorithm") in ("cohort_ridge","event_residual","cash_events"):
+            if job.get("ml",{}).get("algorithm") in ("option_flow","event_residual","cash_events"):
                 extra = second_reference(job["ml"])
                 token = detail_key(extra)
                 other = self.baselines.get(token) or job["ml"]["priorExtra"]
@@ -249,10 +251,8 @@ class PanelTrial(Session):
                     return
                 if job.get("ml",{}).get("algorithm")=="cash_events":
                     omission["description"] = ("直接跟随修正" if job["ml"]["basis"]=="plain" else "去掉全部现金流修正事件")
-                if job.get("ml",{}).get("algorithm")=="event_residual":
-                    omission["description"] = "去掉全部预期修正后仅用逐日拟合的价格信号"
-                if job.get("ml",{}).get("algorithm")=="cohort_ridge":
-                    omission["description"] = job["ml"]["secondName"]
+                if job.get("ml",{}).get("algorithm")=="option_flow":
+                    omission["description"] = "去掉期权成交方向后按相同窗口与权重重估第一列"
                 job["omission"] = omission
             job["sources"] = [src]
         step = job["stage"]
