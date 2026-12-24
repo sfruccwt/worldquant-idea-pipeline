@@ -1,4 +1,4 @@
-"""What does a third signal add? Compare an unchanged two-signal rule with its extension."""
+"""Paired marginal tests of adding a signal or changing decay for a fixed formula."""
 import argparse
 from collections import Counter
 from itertools import combinations
@@ -16,6 +16,11 @@ from brain_v5_catalog import scenarios
 from brain_v5_research import precheck
 from brain_v5_runtime import current_trial
 from brain_v5_selection import register
+
+ADDITION = ("base", "third")
+DECAY = ("standard", "longer")
+IS = ("maxR", "ordinary", "investable", "sharpe", "turnover", "constrainedTurnover")
+TEST = ("testOrdinary", "testInvestable", "testSharpe", "testTurnover", "testConstrainedTurnover")
 
 
 def extensions(pool, axis, threshold):
@@ -72,10 +77,26 @@ def prepare_pair(search, group, index):
     return rows
 
 
+def decay_pair(search, group, index):
+    """Keep the selected signal and all other trading settings identical."""
+    signal = prepare_pair(search, group, index)[1]
+    out = []
+    for arm, decay in zip(DECAY, (8, 12)):
+        role = "control" if arm == DECAY[0] else "candidate"
+        out.append(dict(signal, id=signal["id"][:-1] + f"D{decay}", arm=arm, role=role,
+                        family=f"decay-{search.cycle}-{index}",
+                        settings=dict(signal["settings"], decay=decay),
+                        designReview="两侧使用同一组三条来源和完全相同的表达式，仅改变衰减参数。",
+                        forecast=dict(signal["forecast"], contrast="decay", decay=decay)))
+    return out
+
+
 def draw(search, count):
     plan = search.plan
     pool = extensions(search.pool, plan["axis"], plan["threshold"])
     old = set(search.seen)
+    decay = plan.get("experiment") == "decay"
+    prior_formulas = {k[0] for k in old if k} if decay else set()
     used, chosen, skipped = set(), [], Counter()
     flip = int(plan["seed"][-1], 16) % 2
     for group in pool:
@@ -83,10 +104,14 @@ def draw(search, count):
         if used.intersection(ids):
             skipped["repeatedSource"] += 1
             continue
-        pair = prepare_pair(search, group, len(chosen)//2 + 1)
+        form = decay_pair if decay else prepare_pair
+        pair = form(search, group, len(chosen)//2 + 1)
         requests = [dict(type="REGULAR", regular=row["formula"],
                          settings=search.api.BASE_SETTINGS | row["settings"]) for row in pair]
         keys = {search.api.request_key(r) for r in requests}
+        if decay and any(k[0] in prior_formulas for k in keys):
+            skipped["priorFormula"] += 1
+            continue
         if len(keys) != 2 or old.intersection(keys):
             skipped["priorRequest"] += 1
             continue
@@ -98,6 +123,8 @@ def draw(search, count):
         chosen.extend(pair)
         used.update(ids)
         old.update(keys)
+        if decay:
+            prior_formulas.update(k[0] for k in keys)
         if len(chosen) == count*2:
             break
     register(chosen)
@@ -123,6 +150,14 @@ def observation(job, snapshot, opening):
                ordinary=number(data.get("returns")), investable=number(constrained.get("returns")),
                constrainedTurnover=number(constrained.get("turnover")),
                simulation=decision(data.get("checks") or [], simulation=True))
+    if job["arm"] in DECAY:
+        test = job["detail"].get("test") or {}
+        if (test.get("startDate") == "2022-12-31" and number(data.get("bookSize"))
+                and test.get("bookSize") == data["bookSize"]):
+            alternative = scenarios(test).get("investabilityConstrained", {})
+            out.update(testOrdinary=number(test.get("returns")), testInvestable=number(alternative.get("returns")),
+                       testSharpe=number(test.get("sharpe")), testTurnover=number(test.get("turnover")),
+                       testConstrainedTurnover=number(alternative.get("turnover")))
     if out["sharpe"] is not None and out["investable"] is not None:
         out["numeric"] = out["sharpe"] >= rule["minSharpe"] and out["investable"] > rule["minConstrainedReturn"]
     if snapshot:
@@ -147,7 +182,7 @@ def observation(job, snapshot, opening):
     return out
 
 
-def paired(rows):
+def paired(rows, arms=ADDITION):
     blocks = {}
     for row in rows:
         group = blocks.setdefault(row["block"], {})
@@ -156,35 +191,42 @@ def paired(rows):
         group[row["arm"]] = row
     results = []
     for idx, group in sorted(blocks.items()):
-        if set(group) != {"base", "third"}:
+        if set(group) != set(arms):
             raise ValueError("Both assignments must remain in the study")
-        left, right = group["base"], group["third"]
-        if (left["settings"] != right["settings"] or len(left["benchmarks"]) != 2
-                or len(right["benchmarks"]) != 3 or not set(left["benchmarks"]) < set(right["benchmarks"])):
+        left, right = (group[k] for k in arms)
+        if arms == DECAY:
+            if (left["formula"] != right["formula"] or left["benchmarks"] != right["benchmarks"]
+                    or len(left["benchmarks"]) != 3 or left["settings"]["decay"] != 8
+                    or dict(left["settings"], decay=12) != right["settings"]):
+                raise ValueError("Only the decay setting may differ")
+        elif (left["settings"] != right["settings"] or len(left["benchmarks"]) != 2
+              or len(right["benchmarks"]) != 3 or not set(left["benchmarks"]) < set(right["benchmarks"])):
             raise ValueError("Only the added source may differ")
         base, extra = left["outcome"], right["outcome"]
         diff = {}
-        for metric in ("maxR", "ordinary", "investable", "sharpe", "turnover", "constrainedTurnover"):
+        for metric in IS + (TEST if arms == DECAY else ()):
             if base.get(metric) is not None and extra.get(metric) is not None:
                 diff[metric] = extra[metric]-base[metric]
-        results.append(dict(block=idx, base=base, third=extra, change=diff))
+        results.append({"block":idx, arms[0]:base, arms[1]:extra, "change":diff})
     return results
 
 
-def contrast(results, metric):
+def contrast(results, metric, arms=ADDITION):
     """Bounds apply to all assigned pairs, including incomplete or unread observations."""
     low = high = 0
     states = Counter()
     for pair in results:
-        left, right = (pair[k].get(metric) for k in ("base","third"))
+        left, right = (pair[k].get(metric) for k in arms)
         low += int(right is True) - int(left is not False)
         high += int(right is not False) - int(left is True)
         states["unknown" if None in (left,right) else "both" if left and right
-               else "third" if right else "base" if left else "neither"] += 1
+               else arms[1] if right else arms[0] if left else "neither"] += 1
     return dict(counts=dict(states), bounds=[low/len(results), high/len(results)] if results else None)
 
 
 def report(folder, assignments, jobs):
+    config = read(folder / "extension-plan.json", {})
+    arms = DECAY if config.get("experiment") == "decay" else ADDITION
     frozen = read(folder / "development.json")["comparisonUniverse"]
     opening = {(g,k) for k,g in frozen.items()}
     actual = {j["id"]:j for j in jobs}
@@ -197,14 +239,14 @@ def report(folder, assignments, jobs):
             raise ValueError("Changed assignment")
         snap = read(folder / f"study-pairs-{row.get('alpha')}.json", {})
         entries.append(dict(assigned,outcome=observation(row,snap,opening)))
-    results = paired(entries)
+    results = paired(entries, arms)
     metrics = {}
-    for key in ("maxR","ordinary","investable","sharpe","turnover","constrainedTurnover"):
+    for key in IS + (TEST if arms == DECAY else ()):
         series = [r["change"][key] for r in results if key in r["change"]]
         metrics[key] = dict(measured=len(series), median=median(series) if series else None,
                             higher=sum(x>0 for x in series), lower=sum(x<0 for x in series))
     summary = dict(groups=len(results), metrics=metrics, comparisonUniverse=len(opening),
-                   **{k:contrast(results,k) for k in ("numeric","coexistence","initial")})
+                   **{k:contrast(results,k,arms) for k in ("numeric","coexistence","initial")})
     write(folder / "extension-results.json", dict(summary=summary,pairs=results))
     return summary
 
@@ -324,9 +366,13 @@ def main(args):
     if (t["slots"] != 2 or not 1 <= args.pairs <= 20 or not 0 < args.threshold < 1
             or not all(s.strip() for s in (args.question, args.prediction, args.reject))):
         raise ValueError("Declare a paired test, a positive development gap and a rejection condition")
+    experiment = getattr(args, "experiment", "addition")
+    comparison = ("固定三信号及交易设置，只将衰减从 8 改为 12，比较普通和可投资换手、收益、初筛及 Test 时段表现。"
+                  if experiment == "decay" else
+                  "每组在相同交易设置下增加一个信号，比较与开局名单的最高相关、可投资收益、夏普和换手。")
     plan = dict(binding={k:t[k] for k in ("cycle", "version", "executor")}, slots=2,
                 question=args.question, prediction=args.prediction, rejectIf=args.reject,
-                comparison="每组在相同交易设置下增加一个信号，比较与开局名单的最高相关、可投资收益、夏普和换手。",
+                comparison=comparison, experiment=experiment,
                 minSharpe=1.58, minConstrainedReturn=.02, dimensions=[2,3],
                 drain=t["drain"], axis=args.axis, threshold=args.threshold, seed=t["ticket"], pairs=args.pairs)
     open_study(folder, t, plan, "extension-plan.json", run)
@@ -338,6 +384,7 @@ if __name__ == "__main__":
     cli.add_argument("question")
     cli.add_argument("prediction")
     cli.add_argument("reject")
+    cli.add_argument("--experiment", choices=("addition", "decay"), default="addition")
     cli.add_argument("--pairs", type=int, default=12)
     cli.add_argument("--axis", choices=("overlap", "quality"), default="overlap")
     cli.add_argument("--threshold", type=float, default=.035)

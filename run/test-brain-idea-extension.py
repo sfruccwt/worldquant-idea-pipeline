@@ -295,5 +295,71 @@ class Integration(unittest.TestCase):
             study.measure(self.folder,port,row,"owner")
 
 
+class Decay(unittest.TestCase):
+    def setUp(self):
+        self.s=search()
+        self.s.plan["experiment"]="decay"
+        self.batch,self.flow=study.draw(self.s,2)
+
+    def test_identical_three_signal_formula(self):
+        self.assertEqual(len(self.batch),4)
+        self.assertEqual(self.flow["distinctSources"],6)
+        self.assertEqual([r["arm"] for r in self.batch],["standard","longer","longer","standard"])
+        for a,b in (self.batch[:2],self.batch[2:]):
+            self.assertEqual(a["formula"],b["formula"])
+            self.assertEqual(a["benchmarks"],b["benchmarks"])
+            self.assertEqual(len(a["benchmarks"]),3)
+            self.assertEqual({a["settings"]["decay"],b["settings"]["decay"]},{8,12})
+            self.assertEqual(a["settings"]|{"decay":0},b["settings"]|{"decay":0})
+            self.assertEqual({a["role"],b["role"]},{"candidate","control"})
+
+    def test_eliminate_previously_measured_formula_at_any_decay(self):
+        prior=self.s.api.request_key(dict(regular=self.batch[0]["formula"],settings={"decay":30}))
+        self.s.seen.add(prior)
+        batch,stats=study.draw(self.s,2)
+        self.assertGreaterEqual(stats["excluded"]["priorFormula"],1)
+        self.assertFalse(any(r["formula"]==self.batch[0]["formula"] for r in batch))
+
+    def test_extra_trading_or_signal_changes_rejected(self):
+        a,b=[dict(r,outcome={}) for r in self.batch[:2]]
+        for other in (dict(b,formula="different"),dict(b,benchmarks={"a":"a"}),
+                      dict(b,settings=dict(b["settings"],decay=11)),dict(b,settings=dict(b["settings"],truncation=.2))):
+            with self.assertRaisesRegex(ValueError,"decay"):
+                study.paired([a,other],study.DECAY)
+
+    def test_same_book_and_test_period(self):
+        j=observed(self.batch[0])
+        j["detail"]["test"]=dict(bookSize=200, startDate="2022-12-31", sharpe=.42, turnover=.15,
+                                  investabilityConstrained=dict(bookSize=200,returns=.03,turnover=.08))
+        row=study.observation(j,{},set())
+        self.assertEqual((row["testSharpe"],row["testInvestable"],row["testConstrainedTurnover"]),(.42,.03,.08))
+        j["detail"]["test"]["investabilityConstrained"]["bookSize"]=1
+        self.assertIsNone(study.observation(j,{},set())["testInvestable"])
+        j["detail"]["test"]["startDate"]="2020-01-01"
+        self.assertNotIn("testSharpe",study.observation(j,{},set()))
+
+    def test_missing_test_keeps_primary_effect_and_unseen_groups(self):
+        with TemporaryDirectory() as tmp:
+            folder=Path(tmp)
+            write(folder/"extension-plan.json", self.s.plan)
+            write(folder/"development.json",dict(comparisonUniverse={"fixed":"submitted"}))
+            jobs=[observed(self.batch[0],.01),observed(self.batch[1],.05)]
+            for j in jobs:
+                write(folder/("study-pairs-"+j["alpha"]+".json"),snap(j))
+            out=study.report(folder,self.batch,jobs)
+            self.assertEqual(out["metrics"]["testInvestable"]["measured"],0)
+            self.assertAlmostEqual(out["metrics"]["investable"]["median"],.04)
+            self.assertEqual(out["initial"],dict(counts=dict(longer=1,unknown=1),bounds=[0.,1.]))
+            self.assertEqual(read(folder/"extension-results.json")["pairs"][0]["standard"]["job"],jobs[0]["id"])
+
+    def test_true_duplicate_forced_alternate_formula(self):
+        self.s.sources[3]["code"]=self.s.sources[0]["code"]
+        self.s.sources[4]["code"]=self.s.sources[1]["code"]
+        self.s.sources[5]["code"]=self.s.sources[2]["code"]
+        batch,stats=study.draw(self.s,2)
+        self.assertEqual(len(batch),2)
+        self.assertEqual(stats["excluded"]["priorFormula"],1)
+
+
 if __name__=="__main__":
     unittest.main()
