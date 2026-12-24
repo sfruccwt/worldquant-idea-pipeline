@@ -208,6 +208,7 @@ class Search:
               references=len(refs), available=sum(k in paths for k in refs),
               catalog=[source_summary(r) for r in self.sources]))
         self.scanned = set()
+        self.exclusions = Counter()
         self.retry_after = 0
 
     def wave(self, jobs, count):
@@ -240,6 +241,7 @@ class Search:
             ranked.append((score - penalty + self.rng.normal(scale=.11), ids, expected, worst))
         ranked.sort(reverse=True)
         output = []
+        blocked = Counter()
         # Include an eligible first observation of each requested size before repeating one.
         represented = {len(t) for t in tried}
         for opening, tolerance in ((True, .64), (False, .64), (False, .72), (False, .84)):
@@ -248,9 +250,15 @@ class Search:
                     return output
                 if opening and len(ids) in represented:
                     continue
-                if ids in self.scanned or estimate_correlation(ids, tried, self.cov) >= tolerance:
+                if ids in self.scanned:
+                    continue
+                if estimate_correlation(ids, tried, self.cov) >= tolerance:
+                    if tolerance == .84:
+                        blocked["similarToTested"] += 1
                     continue
                 if cleared and estimate_correlation(ids, cleared, self.cov) >= .7:
+                    if tolerance == .84:
+                        blocked["similarToCleared"] += 1
                     continue
                 legs = [self.sources[i] for i in ids]
                 code = combine([r["code"] for r in legs])
@@ -258,7 +266,11 @@ class Search:
                 request = dict(regular=code, settings=self.api.BASE_SETTINGS | settings, type="REGULAR")
                 key = self.api.request_key(request)
                 self.scanned.add(ids)
-                if key in occupied or inspect_request(request)["errors"]:
+                if key in occupied:
+                    self.exclusions["duplicateRequest"] += 1
+                    continue
+                if inspect_request(request)["errors"]:
+                    self.exclusions["formulaError"] += 1
                     continue
                 occupied.add(key)
                 tried.append(ids)
@@ -283,6 +295,10 @@ class Search:
                                 measurement=measure, rejectIf=reject)))
             if len(output) >= count:
                 break
+        if not output:
+            self.shortfall = dict(pool=len(self.pool), registered=len(jobs),
+                                  outsideRanking=max(0, len(ranked) - 3000),
+                                  **self.exclusions, **blocked)
         return output
 
     def refill(self, jobs, free):
@@ -300,4 +316,5 @@ class Search:
                 raise ValueError("Register the prior batch before refilling")
             write(path, items)
             return path
+        write(self.folder / "shortfall.json", dict(at=self.api.now(), **self.shortfall))
         self.retry_after = time.time() + 30

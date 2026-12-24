@@ -179,7 +179,9 @@ PREVIOUS_REVIEWS = ()
 def next_correlation_check(jobs, now):
     if HERE.name.startswith('alpha-idea-v5-r2-'):
         from brain_idea_checks import choose
-        return choose(jobs, now)
+        shutdown = load('slot-allocation.json', {}).get('shutdown') or {}
+        deadline = checks.seconds(shutdown['pauseAt']) if shutdown.get('pauseAt') else float('inf')
+        return choose(jobs, now, deadline)
     if jobs and jobs[0].get('thesis'):
         from brain_v5_advisor import due_choice
         return due_choice(jobs, now, PREVIOUS_REVIEWS)

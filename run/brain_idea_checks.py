@@ -30,7 +30,12 @@ def assess(alpha, receipts):
         return pending
     verdict = evidence.correlation_state(alpha, facts, PC, None)
     if verdict == "rejected":
-        return dict(state="correlation_review", alpha=alpha, fullCheck=report, direct=facts.get(PC))
+        measured = facts.get(PC)
+        # A high measurement cannot grant an exception. Only the platform's report can.
+        if (measured and results.get(PC) == "PENDING"
+                and queue.seconds(measured["at"]) > queue.seconds(report["at"])):
+            return pending
+        return dict(state="correlation_review", alpha=alpha, fullCheck=report, direct=measured)
     if verdict != "passed":
         if verdict == PC:
             pending["next"] = evidence.path(alpha, PC)
@@ -63,8 +68,8 @@ def record(alpha, proof, pairs):
                 localSelfCheck=local, submissionVerified=True)
 
 
-def routes(row, now):
-    """Poll the report itself before requesting a missing production value."""
+def routes(row, now, last_report=None):
+    """One production request can run alongside an accepted, unfinished report."""
     alpha = row["alpha"]
     history = row.get("checkHistory", [])
     report = evidence.path(alpha, "check")
@@ -82,13 +87,20 @@ def routes(row, now):
             yield 1, queue.seconds(row["economicReview"]["reviewedAt"]), report
         return
     last = events[-1]
+    overlap = last_report not in ("PASS", "FAIL")
+    if (overlap and target == report and queue.blank(last)
+            and not any(h["response"].get("path") == prod for h in history)
+            and not any(evidence.rows_of(alpha, h["response"]) for h in events)):
+        available = queue.seconds(last["at"]) + max(GAP, last.get("retryAfter") or 0)
+        if now >= available:
+            yield -1, available, prod
     blanks = [h for h in events if queue.blank(h)]
     started = any(h.get("status") == 200 for h in events)
     if last.get("status") == 429:
         delay = 60
     elif target == report and queue.blank(last):
         if len(blanks) == 1:
-            delay = 120
+            delay = 310 if last_report in ("PENDING", "ERROR") else 120
         elif len(blanks) == 2:
             age = queue.seconds(last["at"]) - queue.seconds(blanks[0]["at"])
             delay = max(120, 310 - age)
@@ -124,10 +136,15 @@ def check_health(jobs, now):
     health["recentStarts"] = sum(fresh and event.get("status") == 200 and t > now - 300
                                  for t, _, event, fresh in events)
     health["consecutiveThrottles"] = limited
+    first_reports = {}
+    for _, key, event, _ in events:
+        if PC in (event.get("verdicts") or {}):
+            first_reports.setdefault(key, event["verdicts"][PC])
+    health["latestReport"] = next(reversed(first_reports.values()), None)
     return health
 
 
-def choose(jobs, now):
+def choose(jobs, now, deadline=float("inf")):
     health = check_health(jobs, now)
     if now < health["nextProbeAt"]:
         return
@@ -141,13 +158,16 @@ def choose(jobs, now):
             waiting.add(row["id"])
     limit = len(waiting) >= 3 or health["recentStarts"] >= health["newLimit"]
     limit = limit or (health["consecutiveThrottles"] > 0 and bool(waiting))
+    # Reserve the time to read a new report before the trial closes.
+    first_wait = 310 if health["latestReport"] in ("PENDING", "ERROR") else 120
+    limit = limit or now + first_wait + GAP >= deadline
     options = []
     for row in active:
         if now < row.get("checkDue", 0):
             continue
         if limit and row["id"] not in waiting and queue.fresh(row, now):
             continue
-        for order, due, url in routes(row, now):
+        for order, due, url in routes(row, now, health["latestReport"]):
             if due <= now:
                 quality = queue.score(row)[:2] if not row.get("checkHistory") else (0, 0)
                 options.append((order, quality, due, row["id"], url, row))

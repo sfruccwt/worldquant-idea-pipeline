@@ -1,4 +1,5 @@
 """Offline regression tests for the USA D1 Idea trial."""
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -69,25 +70,70 @@ class Checks(unittest.TestCase):
         self.assertEqual(checks.assess("example", [report(pc="FAIL"), report(t=650), direct(t=700)])["state"],
                          "rejected")
 
-    def test_report_timing_and_direct_measurement_only_when_needed(self):
-        row = dict(alpha="example", checkHistory=[blank()], economicReview=dict(reviewedAt=at(0)))
-
-        def paths(t):
+    def test_single_production_start_and_priority_for_due_reports(self):
+        row = dict(id="one", alpha="example", checkHistory=[blank()],
+                   admission=dict(status="pending", coexistenceChecked=True),
+                   detail={"is": dict(sharpe=2.5, fitness=1.75)},
+                   economicReview=dict(reviewedAt=at(0)))
+        def paths(t, status=None):
             now = checks.queue.seconds(at(t))
-            return [url for _, due, url in checks.routes(row, now) if due <= now]
-
+            return [url for _, due, url in checks.routes(row, now, status) if due <= now]
         full, pc = checks.evidence.path("example", "check"), checks.evidence.path("example", PC)
+        self.assertEqual(paths(29), [])
+        self.assertEqual(paths(30), [pc])
+        self.assertEqual(paths(30, "PASS"), [])
+        self.assertEqual(paths(30, "FAIL"), [])
+        self.assertEqual(paths(30, "PENDING"), [pc])
+        self.assertEqual(paths(120, "PASS"), [full])
+        self.assertIs(checks.choose([row], checks.queue.seconds(at(120))), row)
+        self.assertEqual(row["advisorPath"], full)
+        row["checkHistory"].append(blank(t=34, prod=True))
         self.assertEqual(paths(119), [])
         self.assertEqual(paths(120), [full])
+        self.assertEqual(paths(309, "PENDING"), [])
+        self.assertEqual(paths(310, "PENDING"), [full])
         row["checkHistory"].append(blank(150))
         self.assertEqual(paths(309), [])
         self.assertEqual(paths(310), [full])
         row["checkHistory"].append(dict(at=at(312), status=200, response=report(312)))
-        self.assertEqual(paths(341), [])
         self.assertEqual(paths(342), [pc])
-        row["checkHistory"].append(dict(blank(t=343, prod=True), retryAfter=97))
-        self.assertEqual(paths(439), [])
-        self.assertEqual(paths(440), [pc])
+        row["checkHistory"].append(dict(blank(t=343, prod=True), retryAfter=170))
+        self.assertEqual(paths(512), [])
+        self.assertEqual(paths(513), [pc])
+
+    def test_final_window_prioritizes_checks_that_can_be_collected(self):
+        row = dict(id="one", alpha="example", checkHistory=[],
+                   admission=dict(status="pending", coexistenceChecked=True),
+                   detail={"is": dict(sharpe=2.4, fitness=1.6)},
+                   economicReview=dict(reviewedAt=at(0)))
+        now = checks.queue.seconds(at(312))
+        self.assertIsNone(checks.choose([row], now, now + 110))
+        self.assertIs(checks.choose([row], now, now + 240), row)
+        row["checkHistory"] = [blank(), blank(123)]
+        self.assertIs(checks.choose([row], now, now + 110), row)
+        self.assertEqual(row["advisorPath"], checks.evidence.path("example", "check"))
+
+    def test_only_a_fresh_platform_pass_can_clear_a_high_direct_value(self):
+        observed = [report(), direct(370, .76)]
+        self.assertEqual(checks.assess("example", observed)["next"],
+                         checks.evidence.path("example", "check"))
+        self.assertEqual(checks.assess("example", observed + [report(530)])["state"],
+                         "correlation_review")
+        failed = observed + [report(530, pc="FAIL"), report(800, pc="PASS")]
+        self.assertEqual(checks.assess("example", failed)["state"], "rejected")
+        passed = checks.assess("example", observed + [report(530, pc="PASS")])
+        self.assertTrue(checks.verified("example", passed))
+        self.assertEqual(passed["direct"], {})
+
+    def test_recent_first_reports_drive_early_production(self):
+        row = dict(id="one", alpha="example", checkHistory=[])
+        def result(t):
+            return checks.check_health([row], checks.queue.seconds(at(t)))["latestReport"]
+        self.assertIsNone(result(0))
+        for t, status in [(320, "PENDING"), (640, "PASS")]:
+            row["checkHistory"].append(dict(kind="advisor",at=at(t), status=200,
+                                            response=report(t, pc=status), verdicts={PC: status}))
+        self.assertEqual(result(730), "PENDING")
 
     def test_throttles_back_off_without_consuming_successful_starts(self):
         row = dict(id="one", alpha="example", checkHistory=[], economicReview=dict(reviewedAt=at(0)),
@@ -120,8 +166,8 @@ class Checks(unittest.TestCase):
         self.assertEqual(due(149), [])
         self.assertEqual(due(150), [checks.evidence.path("example", "check")])
         row["checkHistory"].append(blank(160))
-        self.assertEqual(due(279), [])
-        self.assertEqual(due(280), [checks.evidence.path("example", "check")])
+        self.assertEqual(due(189), [])
+        self.assertEqual(due(190), [checks.evidence.path("example", PC)])
 
     def test_first_success_needs_time_for_recovery(self):
         now = checks.queue.seconds(at(0))
@@ -144,7 +190,7 @@ class Checks(unittest.TestCase):
                         detail={"is": dict(sharpe=sr, fitness=1.5)})
         first, second = item("one", 1.9, 0), item("two", 2.6, 60)
         primary = item("example", 2.2, 0)
-        primary["checkHistory"] = [blank(0), blank(120)]
+        primary["checkHistory"] = [blank(0), blank(40, prod=True), blank(120)]
         now = checks.queue.seconds(at(320))
         jobs = [first, second, primary]
         self.assertIs(checks.choose(jobs, now), primary)
@@ -391,6 +437,7 @@ class Selection(unittest.TestCase):
         selector.rng = np.random.default_rng(8)
         selector.pool = [(3.,(0,1),2.7,.2), (2.8,(2,3),2.3,.2), (2.1,(4,5),2.0,.2)]
         selector.scanned = set()
+        selector.exclusions = Counter()
         selector.seen = {combine([r["code"] for r in selector.sources[:2]])}
         first = selector.wave([],1)[0]
         self.assertEqual(set(first["benchmarks"]), {"2","3"})
@@ -398,7 +445,12 @@ class Selection(unittest.TestCase):
         second = selector.wave([previous],1)[0]
         self.assertEqual(set(second["benchmarks"]), {"4","5"})
         self.assertEqual(second["forecast"]["failures"], {first["id"]:"correlation_review"})
+        self.assertEqual(selector.wave([previous, dict(second, state="complete")], 1), [])
+        self.assertEqual(selector.shortfall["duplicateRequest"], 1)
+        self.assertEqual(selector.shortfall["registered"], 2)
+        self.assertEqual(selector.shortfall["pool"], 3)
         selector.scanned.clear()
+        selector.exclusions.clear()
         selector.seen.clear()
         selector.pool.append((1.5, (1, 3, 5), 1.85, .4))
         sizes = [len(r["benchmarks"]) for r in selector.wave([], 3)]
