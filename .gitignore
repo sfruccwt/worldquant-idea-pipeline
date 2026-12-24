@@ -64,6 +64,9 @@
 !/run/ml_lag.py
 !/run/test_lag.py
 !/docs/不同消息的预测持续多久.md
+!/run/ml_receipt.py
+!/run/test_receipt.py
+!/docs/生产相关性回执的延迟核对.md
 !/run/ml_matched.py
 !/run/test_matched.py
 !/docs/相似评分内的逐股学习.md
