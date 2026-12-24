@@ -83,5 +83,7 @@
 !/run/brain_idea_search.py
 !/run/brain_idea_coverage.py
 !/run/test-brain-idea-coverage.py
+!/run/brain_idea_availability.py
+!/run/test-brain-idea-availability.py
 !/run/test-brain-idea-trial.py
 !/docs/Idea管线v5改进运行环境.md
