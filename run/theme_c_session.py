@@ -16,12 +16,12 @@ sys.path.insert(0, str(ROOT / "run"))
 
 import theme_c as c
 from theme_continuous_runtime import authorize, wq_runtime
-import brain_consultant_evidence as ev
 import brain_parallel_reserve as bank
 from brain_reserve_categories import WINDOW
 from receipts import key, products
-from theme_c_book import Reserve, check_stage, request_key, usable_curve, verify_result
+from theme_c_book import Reserve, request_key, verify_result
 from theme_c_inventory import market_key, scan
+from theme_c_queued_review import QueuedReview
 from theme_c_transport import FileRunner, factor, instant, read, retry_after, single_worker, stamp, write
 
 
@@ -56,8 +56,6 @@ class Session:
         self.last_command = 0
         self.latest = read(folder / "theme-catalog-latest.json")
         self.fields = {}
-        self.curves = {}
-        self.curve_due = {}
         self.account = read(folder / "account.json", {}).get("account")
         self.account_verified = False
         self.history = read(folder / "consultant-history.json", dict(account=None, scopes={}, rows=[]))
@@ -71,6 +69,7 @@ class Session:
             self.latest = read(folder / "theme-catalog.json")
         self.errors = read(folder / "registration.json", {})
         self.input_modified = None
+        self.queued_review = QueuedReview(self, Defer)
 
     def now(self):
         return stamp(self.clock())
@@ -145,11 +144,11 @@ class Session:
 
     def pace(self, reply):
         self.last_command = self.clock()
-        if reply and reply.get("status") == 429:
+        if reply and reply.get("status") in (429, 503):
             self.cooldown = max(self.cooldown, self.clock() + max(60, retry_after(reply)))
             self.checkpoint()
 
-    def request(self, action, path, method="GET"):
+    def request(self, action, path, method="GET", *, return_throttle=False):
         self.wait_transport(action)
         receipt = self.transport.request(uuid4().hex, method, path)
         self.pace(receipt)
@@ -158,7 +157,7 @@ class Session:
         if receipt.get("status") == 401 and action != "settle":
             self.flag_stop()
             raise GuardStop("BRAIN login must be restored before new work")
-        if receipt.get("status") == 429 and action != "settle":
+        if receipt.get("status") in (429, 503) and action != "settle" and not return_throttle:
             raise Defer("Platform cooldown")
         return receipt
 
@@ -498,48 +497,14 @@ class Session:
             item[k] = dict(receipt, headers={"retry-after": retry_after(receipt)})
         return factor.simulation_poll_wait(item, now=self.clock()) <= 0
 
-    def roster(self):
+    def roster(self, action="admit"):
         if self.submitted is None or self.clock() - instant(self.submitted["at"]) > 30:
-            reply = bank.read_submitted(lambda path: self.request("admit", path))
+            reply = bank.read_submitted(lambda path: self.request(action, path))
             if {r["author"] for r in reply["body"]["results"]} != {self.account}:
                 raise ValueError("Submitted account does not match")
             self.submitted = reply
             write(self.folder / "submitted-roster.json", reply)
         return self.submitted["body"]["results"]
-
-    def curve(self, alpha):
-        if alpha not in self.curves:
-            candidates = [self.folder / "daily-pnl" / (alpha + ".json"),
-                          bank.BANK / "daily-pnl" / (alpha + ".json")]
-            for path in candidates:
-                curve = usable_curve(read(path), alpha)
-                if curve:
-                    self.curves[alpha] = curve
-                    break
-        if alpha not in self.curves:
-            raise LookupError(alpha)
-        return self.curves[alpha]
-
-    def warm_curve(self, alpha):
-        try:
-            self.curve(alpha)
-            return True
-        except LookupError:
-            pass
-        if not ID.fullmatch(alpha):
-            raise ValueError("Invalid Alpha ID")
-        if self.curve_due.get(alpha, 0) > self.clock():
-            raise Defer("Waiting for daily PnL")
-        reply = self.request("admit", f"/alphas/{alpha}/recordsets/daily-pnl")
-        curve = usable_curve(reply, alpha)
-        if not curve:
-            self.curve_due[alpha] = self.clock() + max(30, retry_after(reply))
-            raise Defer("Daily PnL is pending")
-        path = self.folder / "daily-pnl" / (alpha + ".json")
-        path.parent.mkdir(exist_ok=True)
-        write(path, reply)
-        self.curves[alpha] = curve
-        return False
 
     def baseline(self, job):
         if "baselineJob" in job:
@@ -555,48 +520,6 @@ class Session:
         if instant(source["dateCreated"]) >= instant(job["registeredAt"]):
             raise ValueError("Historical baseline did not exist at registration")
         return source
-
-    def review(self, job):
-        self.require("admit")
-        self.verify_account("admit")
-        self.refresh_catalog("admit")
-        self.current_target(job, self.now())
-        c.check_target(job, read(self.folder / "theme-catalog.json"), self.now())
-        stage = job["stage"]
-        alpha = job["alpha"]
-        if stage in ("check", "prod"):
-            route = "check" if stage == "check" else ev.PROD
-            if stage == "check":
-                last_check = max((instant(r["at"]) for j in self.jobs for r in j.get("checks", [])
-                                  if r.get("path", "").endswith("/check")), default=0)
-                if last_check + 60 > self.clock():
-                    job["reviewDue"] = last_check + 60
-                    return
-            reply = self.request("admit", ev.path(alpha, route))
-            job.setdefault("checks", []).append(reply)
-            changed = check_stage(job)
-            delay = (120 if stage == "check" else 60) if changed == stage else 0
-            job.update(stage=changed, reviewDue=self.clock() + max(delay, retry_after(reply)))
-            return
-
-        baseline = self.baseline(job)
-        if not factor.comparable_sharpe(job["detail"], baseline):
-            raise ValueError("Baseline market or IS basis differs")
-        submitted = self.roster()
-        with bank.reserve_transaction():
-            data = self.reserve.snapshot()
-        self.reserve.validate_submitted(data, submitted, self.account)
-        active = self.reserve.peers(data, submitted, job["detail"]["settings"])
-        for ident in [alpha, baseline["id"], *(d["id"] for d in submitted), *(r["alpha"] for r in active)]:
-            if not self.warm_curve(ident):
-                return
-        if stage == "prepare":
-            job.update(stage="check", reviewDue=0)
-            return
-        self.history_refresh("admit", job["detail"]["settings"], after=job["completedAt"])
-        self.refresh_catalog("admit")
-        self.reserve.admit(job, self.trial, self.history, submitted, baseline, self.curve,
-                           self.previous(), self.now, self.current_target)
 
     def work(self):
         self.recover_dispatches()
@@ -644,15 +567,7 @@ class Session:
                     return True
             if not self.pending():
                 self.research_request()
-        job = next((j for j in self.jobs if j.get("stage") in REVIEW and j["reviewDue"] <= self.clock()), None)
-        if job:
-            try:
-                self.review(job)
-            except (Defer, LookupError):
-                job["reviewDue"] = self.clock() + 5
-            except ValueError as error:
-                job.update(stage="rejected", reason=str(error))
-            self.checkpoint()
+        self.queued_review.work()
         return True
 
     def run(self):

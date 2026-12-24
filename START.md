@@ -5,6 +5,7 @@
 ```powershell
 python -B -X utf8 pipelines/theme/tests/test_theme_c.py
 python -B -X utf8 pipelines/theme/tests/test_theme_c_session.py
+python -B -X utf8 pipelines/theme/tests/test_queued_review.py
 ```
 
 主管线发布时开始计时。
@@ -21,13 +22,17 @@ python -B -X utf8 research-runtime/run/wq_runtime.py C claim $ticket
 python -B -X utf8 pipelines/theme/run/theme_c_session.py $round
 ```
 
-等待 `markets.json`，按本轮清单选 `themeId`、地区、延迟和股票池。worker 持有本任务工作页，可在另一个终端通过原子替换 JSON 补充输入。
+领取后、启动执行进程前，可在本轮目录写入 `reference-cache.json`，用 `{"manifest":"output/<参考目录>/reference-manifest.json"}` 指向已核实的本地对照索引。执行器按当期已交和现役名单核对每份原件，再补取缺失项。本轮候选的顾问检查、候选及同轮对照的日盈亏均须当轮读取。
+
+等待 `markets.json`，按本轮清单选 `themeId`、地区、延迟和股票池。执行进程持有本任务工作页，可在另一个终端通过原子替换 JSON 补充输入。
 
 - `research-requests.json` 是可选的数组。用 `{"id":"fields","path":"/data-fields?…"}` 读取字段。用 `{"id":"history","market":{"theme":"本轮主题ID","region":"地区","delay":1}}` 提前读取该地区和延迟的完整账号历史。结果见 `research-<id>.json` 和 `consultant-history.json`。
 - `proposals.json` 是数组。每条给唯一 `id`、`themeId`、`role`、`request` 和 `thesis.observations`。每项观察填写 `fields` 和 `meaning`，覆盖表达式使用的字段。候选给 `baselineAlpha` 或同轮 `baselineJob`，后者指向已登记的 `control`。候选与参照使用同市场、延迟、股票池和回测时段。历史参照来自账号历史。
 - `request` 按 `{"type":"REGULAR","regular":"实际表达式","settings":{…}}` 填写。复用历史合法请求的设置形状，并按本轮 `simulation-options.json` 核对选项。设置中包含 `instrumentType=EQUITY`、`region`、`delay`、`universe`、`simulationMode=FULL` 及所需研究参数。美国 D1 用顾问窗口，起止日期以平台详情核对。
 
 先测原始假设或对照，再依据已回读的覆盖、质量和稳定性结果改动候选。用新 `id` 登记每个变体。及时查看 `results-state.json`、`registration.json` 和 `checkpoint.json`。可从首份清单覆盖的有效主题中换题。仅出现在刷新清单中的主题由新派发建立首份清单。
+
+模拟质量和目标通过后，[顾问检查](run/theme_c_queued_review.py)和对照读取分别按[平台退避](run/theme_c_review_reads.py)推进。核查 `review-reads.json` 中的操作时点和 `review-blockers.json` 中的缺口。按同一候选的 `completedAt`、`firstAdvisorAt`、`platformReadyAt`、`allCurvesReadAt` 和 `admission.at` 记录实际耗时。
 
 到 drain 停发。已结清模拟和待入库时关闭工作页。end 后剩余的明确受理模拟继续按原路径对账。遇到 STOP 立即进入收尾，断点中的未知受理继续以原命令回执核对。确认 `checkpoint.json` 的在途为空、`browser-cleanup.json` 已关闭和 `products-preview.json` 已核账后交回。
 
