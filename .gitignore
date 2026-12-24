@@ -1,5 +1,6 @@
 /*
 !/.gitignore
+!/README.md
 !/docs/
 !/run/
 !/output/
@@ -17,6 +18,7 @@
 
 /run/*
 !/run/brain_idea_feedback.py
+!/run/theme_continuous_runtime.py
 !/run/brain_idea_opening.py
 !/run/brain-idea-themes.json
 !/run/test-brain-idea-opening.py
