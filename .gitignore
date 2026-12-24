@@ -61,6 +61,9 @@
 !/run/ml_news.py
 !/run/test_news.py
 !/docs/公司信息与未来十日强弱股.md
+!/run/ml_listed.py
+!/run/test_listed.py
+!/docs/在较小股票池学习公司与交易信息.md
 !/run/ml_path.py
 !/run/test_path.py
 !/docs/学习持有期内哪几天的收益.md
