@@ -28,7 +28,12 @@ def learned_note(note, frame, meta):
     note.update(model=meta, fixedComparison=dict(development=dev, validation=val, total=fit))
     name = note["sources"][0]["alpha"]
     target = "成交均价涨幅的行业内排名"
-    if meta.get("algorithm") == "supervised_component":
+    if meta.get("algorithm") == "residual_curve":
+        adjustment = ("低、高两端的历史误差直线插值" if meta["form"] == "line" else "低、中、高三组历史误差折线插值")
+        logic = (f"先按{meta['optionDays']} 日看涨减看跌隐含波动率差和{meta['pressure']}的排名相加，"
+                 f"再按{meta['features']}的排名，用过去 {meta['window']} 日的{adjustment}修正，")
+        fixed_rule = "在第三项可用的股票上只用前两项"
+    elif meta.get("algorithm") == "supervised_component":
         base = "复合收益" if meta["target"] == "close" else "成交均价涨幅"
         target = base + ("能否超过同行中位数" if meta["label"] == "class" else "的行业内排名")
         logic = (f"输入为{meta['features']}的当日排名。按过去 {meta['window']} 日的已兑现标签，"
@@ -43,12 +48,17 @@ def learned_note(note, frame, meta):
         logic = (f"按{meta['features']}，以两列等权同向为先验，"
                  f"用此前 {meta['window']} 日已兑现标签逐日拟合两列系数，")
         fixed_rule = "两列相加"
+    tracking = dict(correlation=float(actual.corr(fixed)), dailyDifferenceVol=float(delta.std()),
+                    oppositeDays=int((actual*fixed < 0).sum()),
+                    volRatio=float(delta.std()/actual.std()))
+    note["tracking"] = tracking
     summary = (
         logic +
         f"预测隔一日起 {meta['horizon']} 天{target}。行业内偏多高预测、偏空低预测。"
         f"相同设置下，{fixed_rule}的对照 {name} 累计 {p['original']/10000:.2f} 万美元，"
         f"学习版 {note['total']/10000:.2f} 万美元，差 {fit['total']/10000:+.2f} 万美元，"
         f"其中 2020 至 2022 年差 {val['total']/10000:+.2f} 万美元。"
+        f"两者日盈亏相关 {tracking['correlation']:.3f}，差额波动占学习版波动的 {tracking['volRatio']:.1%}。"
         f"按日盈亏回归，对照的 {note['beta'][0]:.3f} 倍可复现 {note['amounts'][0]/10000:.2f} 万美元，"
         f"余下 {note['unexplained']/10000:+.2f} 万美元未由该对照解释。"
     )

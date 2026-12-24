@@ -50,6 +50,13 @@ def audit(folder):
             assert attribution["model"] == j["ml"] and len(j["sources"]) == 1
             assert attribution["sources"][0]["expression"] == j["controlCode"]
             delta = panel.iloc[:,0] - panel.iloc[:,1]
+            if j["ml"].get("algorithm") == "residual_curve" or "tracking" in attribution:
+                actual, fixed = panel.iloc[:,0], panel.iloc[:,1]
+                tracking = attribution["tracking"]
+                np.testing.assert_allclose(actual.corr(fixed),tracking["correlation"],atol=1.e-8)
+                np.testing.assert_allclose(delta.std(),tracking["dailyDifferenceVol"],atol=.0001)
+                np.testing.assert_allclose(delta.std()/actual.std(),tracking["volRatio"],atol=1.e-8)
+                assert int((actual*fixed<0).sum()) == tracking["oppositeDays"]
             for part, data in [("total",delta), ("development",delta.loc[:"2019-12-31"]),
                                ("validation",delta.loc["2020-01-01":])]:
                 report_part = attribution["fixedComparison"][part]

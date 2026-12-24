@@ -15,6 +15,8 @@ def paired_report(folder, jobs, parents, binding):
             continue
         entry = dict(task=j["id"], family=j["ml"]["family"], beforeResults=j["ml"].get("pairedStart",False),
                      alpha=j.get("alpha"), stage=j.get("stage",j["state"]), available=False)
+        if j['ml'].get('algorithm') == 'residual_curve':
+            entry['form'] = j['ml']['form']
         out.append(entry)
         expected = detail_key(dict(j["request"], regular=j["controlCode"]))
         other = controls.get(expected) or j.get("priorControl")

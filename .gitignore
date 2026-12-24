@@ -22,6 +22,9 @@
 !/run/ml_panel.py
 !/run/test_panel.py
 !/run/ml_candidates.py
+!/run/ml_residual.py
+!/run/test_residual.py
+!/docs/逐股误差修正.md
 !/run/ml_shape.py
 !/run/test_shape.py
 !/docs/逐股特征的方向和形状.md
