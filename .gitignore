@@ -97,6 +97,11 @@
 !/run/ml_revisions.py
 !/run/test_revisions.py
 !/docs/怎样区分预期修正后的延续和反转.md
+!/run/ml_boost.py
+!/run/ml_boost_verify.py
+!/run/ml_boost_expression.py
+!/run/test_boost.py
+!/docs/让股票预测兼顾不同年份和成交活跃程度.md
 !/run/ml_path.py
 !/run/test_path.py
 !/docs/学习持有期内哪几天的收益.md
