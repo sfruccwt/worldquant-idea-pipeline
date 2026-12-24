@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from discovery_book import decompose, proof_state, key, overlaps
 from discovery_search import propose, detail_key
-from discovery_session import Session, next_review, epoch
+from discovery_session import Session, next_review, review_delay, epoch
 from brain_consultant import BASIC
 import numpy as np
 import pandas as pd
@@ -62,7 +62,7 @@ class Tests(unittest.TestCase):
         job["checks"].append(direct)
         self.assertEqual(proof_state(job),"ready")
         direct["body"]["max"] = .71
-        self.assertEqual(proof_state(job),"check")
+        self.assertEqual(proof_state(job),"prod_overlap")
         checks[-2]["result"] = "FAIL"
         self.assertEqual(proof_state(job),"failed")
 
@@ -86,10 +86,56 @@ class Tests(unittest.TestCase):
         first["checks"][0].update(status=429)
         self.assertIsNone(next_review(jobs,epoch(at)+59))
         self.assertIs(next_review(jobs,epoch(at)+60),other)
-        first["checks"][0].update(headers={"retry-after":"91"})
-        self.assertIsNone(next_review(jobs,epoch(at)+90))
-        self.assertIs(next_review(jobs,epoch(at)+91),other)
+        first["checks"][0].update(headers={"retry-after":"151"})
+        self.assertIsNone(next_review(jobs,epoch(at)+150))
+        self.assertIs(next_review(jobs,epoch(at)+151),other)
         self.assertEqual(next_review([*jobs,dict(stage="pnl")],epoch(at))["stage"],"pnl")
+
+    def test_slow_checks_keep_their_turn(self):
+        def stamp(t):
+            return datetime.fromtimestamp(t, timezone.utc).isoformat()
+
+        for lag in (25, 90, 140, 360, 900):
+            with self.subTest(lag=lag):
+                jobs = []
+                answered = []
+                for t in range(150, 1800):
+                    if (t-150) % 23 == 0 and t <= 1280:
+                        jobs.append(dict(stage="check", nearest=[dict(r=.35)], checks=[],
+                                         detail=dict(train=dict(sharpe=2, fitness=1.3)),
+                                         completedAt=stamp(t)))
+                    job = next_review(jobs, t)
+                    if not job:
+                        continue
+                    started = job.setdefault("start", t)
+                    job["checks"].append(dict(at=stamp(t), status=200, path="/alphas/item/check"))
+                    if t-started >= lag:
+                        job.update(stage="complete")
+                        answered.append(job)
+                    else:
+                        job.update(due=t+review_delay("check", "check", len(job["checks"])))
+                self.assertGreaterEqual(len(answered), 24 if lag <= 140 else 10 if lag <= 360 else 5)
+                self.assertIn(jobs[0], answered)
+
+    def test_throttle_prioritizes_existing_work(self):
+        at = "2026-01-01T00:00:00+00:00"
+        start = epoch(at)
+        base = dict(stage="check", nearest=[dict(r=.40)], completedAt=at,
+                    detail=dict(train=dict(sharpe=2.0, fitness=1.3)))
+        older = dict(base, checks=[dict(status=200, at=at, path="/alphas/old/check")]*2, due=start+75)
+        fresh = dict(base, checks=[dict(status=429, at=at, path="/alphas/new/check")])
+        direct = dict(base, stage="prod")
+        self.assertIsNone(next_review([older, fresh, direct], start+59))
+        self.assertIs(next_review([older, fresh, direct], start+60), direct)
+        self.assertIs(next_review([older, fresh], start+75), older)
+        self.assertIs(next_review([older, fresh], start+120), older)
+        older.update(stage="complete")
+        self.assertIsNone(next_review([older, fresh], start+119))
+        self.assertIs(next_review([older, fresh], start+120), fresh)
+        old = dict(base, stage="complete", checks=[dict(status=200, at=at, path="/alphas/done/check")])
+        new = dict(base, checks=[])
+        self.assertIsNone(next_review([old, new], start+59))
+        self.assertIs(next_review([old, new], start+60), new)
 
     def test_read_while_renaming(self):
         from discovery_book import read

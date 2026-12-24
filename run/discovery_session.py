@@ -59,37 +59,61 @@ def connected(folder, binding):
             print("cleanup", read(folder / "browser-cleanup.json"), flush=True)
 
 
+def route_attempts(job, route):
+    return [r for r in job.get("checks", []) if r["status"] == 200 and r["path"].endswith("/" + route)]
+
+
 def next_review(jobs, stamp):
-    """Apply cooldowns across candidates, including replies received before a restart."""
-    candidates = [j for j in jobs if j.get("stage") in PENDING and j.get("due",0) <= stamp]
-    ready = [j for j in candidates if j["stage"] == "ready"]
+    """Use mature requests first. A slow response keeps a place in the queue."""
+    candidates = [j for j in jobs if j.get("stage") in PENDING and j.get("due", 0) <= stamp]
+    ready = next((j for j in candidates if j["stage"] == "ready"), None)
     if ready:
-        return ready[0]
-    due = {"check":0, "prod":0}
+        return ready
+    due = {"check": 0, "prod": 0}
+    last_opened = None
+    last_limit = None
     for j in jobs:
-        for r in j.get("checks",[]):
-            path = r["path"].split("/")[-1]
-            delay = 60 if r["status"] == 429 else 30
-            due[path] = max(due[path],epoch(r["at"]) + max(delay,retry(r)))
-    for route in ("prod","check"):
-        if due[route] > stamp:
-            continue
-        current = [j for j in candidates if j["stage"] == route]
-        if not current:
-            continue
+        first = next(iter(route_attempts(j, "check")), None)
+        if first:
+            last_opened = max(last_opened or 0, epoch(first["at"]))
+        for r in j.get("checks", []):
+            route = r["path"].split("/")[-1]
+            at = epoch(r["at"])
+            due[route] = max(due[route], at + max(30, retry(r)))
+            if r["status"] == 429:
+                for name in due:
+                    due[name] = max(due[name], at + max(60, retry(r)))
+                if route == "check":
+                    last_limit = max(last_limit or 0, at)
 
-        def ordering(j):
-            checks = j.get("checks",[])
-            attempts = [r for r in checks if r["status"] == 200 and r["path"].endswith("/"+route)]
-            nearest = j["nearest"][0]["r"]
-            metrics = j["detail"]["train"]
-            quality = min(metrics["sharpe"],3.5) + .25*min(metrics["fitness"],3) - 4*max(0,nearest-.48)
-            return (0 if len(attempts)==1 else 1 if not attempts else 2,
-                    len(attempts), -quality, j["completedAt"])
+    spacing = 120 if last_limit is not None and stamp - last_limit < 600 else 60
+    new_after = last_opened + spacing if last_opened is not None else 0
 
-        # Revisit the first accepted query before opening another. Retain slow jobs for later.
-        return min(current, key=ordering)
-    return next((j for j in candidates if j["stage"] == "pnl"),None)
+    def priority(j):
+        route = j["stage"]
+        attempts = route_attempts(j, route)
+        nearest = j["nearest"][0]["r"]
+        m = j["detail"]["train"]
+        quality = min(m["sharpe"], 3.5) + .25*min(m["fitness"], 3) - 4*max(0, nearest-.48)
+        if attempts:
+            return (0, j.get("due", 0), -quality, j["completedAt"])
+        return (1 if route == "prod" else 2, 0, -quality, j["completedAt"])
+
+    queued = [j for j in candidates if j["stage"] in due and due[j["stage"]] <= stamp and
+              (j["stage"] == "prod" or stamp >= new_after or route_attempts(j, "check"))]
+    if queued:
+        return min(queued, key=priority)
+    return next((j for j in candidates if j["stage"] == "pnl"), None)
+
+
+def review_delay(step, stage, accepted):
+    """Seconds to wait for an asynchronous check, counted from the last response."""
+    if step != stage:
+        return 0
+    if not accepted:
+        return 60
+    intervals = (150, 240, 300, 360) if step == "check" else (60, 120, 180, 240)
+    return intervals[min(accepted, len(intervals)) - 1]
 
 
 class Session:
@@ -280,10 +304,10 @@ class Session:
         logs = job.setdefault("checks", [])
         logs.append(reply)
         stage = proof_state(job)
-        accepted = sum(r["status"] == 200 and r["path"] == reply["path"] for r in logs)
-        if step == "prod" and stage == "prod" and accepted and accepted % 4 == 0:
+        accepted = len(route_attempts(job, step))
+        if step == stage == "prod" and reply["status"] == 200 and accepted % 4 == 0:
             stage = "check"
-        delay = 0 if step != stage else 30 if accepted < 2 else 90
+        delay = review_delay(step, stage, accepted)
         job.update(stage=stage, due=time.time() + max(delay, retry(reply)))
 
     def run(self):

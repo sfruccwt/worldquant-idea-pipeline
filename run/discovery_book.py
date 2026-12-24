@@ -169,7 +169,7 @@ def proof_state(job):
         job["fullCheck"] = full
         return "ready"
     if status == "rejected":
-        return "failed" if any(c["name"] == ev.PROD and c["result"] == "FAIL" for c in checks) else "check"
+        return "prod_overlap"
     return "prod" if status == ev.PROD else "check"
 
 
