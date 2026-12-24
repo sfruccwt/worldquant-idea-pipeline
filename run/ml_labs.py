@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 
 
-def lagged_panel(brain, membership=None, stride=5):
+def lagged_panel(brain, membership=None, stride=5, expanded=False):
     ret = brain.get_data_frame("returns")
     keep = (pd.to_datetime(ret.index).tz_localize(None) >= pd.Timestamp("2014-01-01")) & (
         pd.to_datetime(ret.index).tz_localize(None) < pd.Timestamp("2023-01-01"))
@@ -34,7 +34,10 @@ def lagged_panel(brain, membership=None, stride=5):
         a = get(name,optional)
         return a[s] if a is not None else None
 
-    close = at("close",True)
+    last = get("close",True)
+    close = last[s] if last is not None else None
+    if not expanded:
+        del last
     vol = get("volume")
     prior = sum(vol[s-i] for i in range(1,21)) / 20
     universe = np.isfinite(r[s]) & np.isfinite(vol[s]) & (vol[s] > 0)
@@ -58,20 +61,41 @@ def lagged_panel(brain, membership=None, stride=5):
             add("tradingVolume", prior)
         else:
             add("dollarVolume", close*prior)
-            vwap = at("vwap",True)
-            if vwap is not None:
-                add("pricePressure", vwap / close)
+            average = get("vwap",True)
+            if average is not None:
+                add("pricePressure", average[s] / close)
+                if expanded:
+                    add("pressure3",sum(average[s-i]/last[s-i] for i in range(3))/3)
+            del average
+            if expanded:
+                add("distance21",close/last[s-21])
+                del last
             high, low = at("high",True), at("low",True)
             if high is not None and low is not None:
                 add("closeInRange", (high-close)/(high-low))
-            del high, low, vwap
+            del high, low
         del vol, prior
         add("loss3", -r[s]-r[s-1]-r[s-2])
         add("volatility", np.sqrt(sum(r[s-i]**2 for i in range(20))/20))
-        call, put = at("implied_volatility_call_20",True), at("implied_volatility_put_20",True)
+        def option_pair(name):
+            values = get(name,True)
+            if values is None:
+                return None,None
+            return values[s],values[s-10] if expanded else None
+        call,old_call = option_pair("implied_volatility_call_20")
+        put,old_put = option_pair("implied_volatility_put_20")
         if call is not None and put is not None:
             add("optionSpread", call-put)
-        del call, put
+            if expanded:
+                add("optionLevel",call+put)
+                add("spreadChange",call-put-old_call+old_put)
+                add("levelChange",call+put-old_call-old_put)
+        del call, put, old_call, old_put
+        if expanded:
+            add("yesterday",r[s])
+            add("drift",sum(r[s-i] for i in range(5,25)))
+            add("downside",sum(np.minimum(0,r[s-i])**2 for i in range(20))/
+                sum(r[s-i]**2 for i in range(20)))
         cap = at("cap",True)
         if cap is not None:
             add("size",cap)
@@ -273,3 +297,34 @@ def evaluate_panel(features, y, actual, universe, dates, ends, info):
 
 def study(brain, membership=None):
     return evaluate_panel(*lagged_panel(brain,membership))
+
+class DevelopmentPanel:
+    """Read today's research universe history in the official analysis workspace."""
+    def __init__(self, brain):
+        self.brain=brain
+        self.evidence={}
+
+    def get_data_frame(self, name):
+        field=self.brain.get_data_field(name) if name=="TOP3000" else name
+        table=self.brain.get_data_frame(field, region="USA", delay=1, universe="TOP3000",
+                                        dates=[(">", "2013-12-31"), ("<", "2023-01-01")])
+        if not isinstance(table,pd.DataFrame) or table.empty:
+            raise ValueError("Missing field "+name)
+        dates=pd.to_datetime(table.index).tz_localize(None)
+        table=table.loc[(dates>="2014-01-01") & (dates<"2023-01-01")]
+        if table.empty or table.index.has_duplicates or table.columns.has_duplicates:
+            raise ValueError("Invalid development panel "+name)
+        self.evidence[name]=dict(days=len(table),columns=table.shape[1],
+                                 first=str(pd.Timestamp(table.index.min()).date()),
+                                 last=str(pd.Timestamp(table.index.max()).date()))
+        return table
+
+    def members(self):
+        mask=self.get_data_frame("TOP3000")
+        values=mask.to_numpy()
+        if ((~pd.isna(values)) & (values!=0) & (values!=1)).any():
+            raise ValueError("Expected historical membership indicators")
+        counts=(values==1).sum(axis=1)
+        self.evidence["TOP3000"].update(minMembers=int(counts.min()),maxMembers=int(counts.max()),
+                                        medianMembers=float(np.median(counts)))
+        return mask

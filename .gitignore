@@ -48,6 +48,9 @@
 !/run/ml_shape.py
 !/run/test_shape.py
 !/docs/逐股特征的方向和形状.md
+!/run/ml_matched.py
+!/run/test_matched.py
+!/docs/相似评分内的逐股学习.md
 !/run/ml_labs.py
 !/run/test_labs.py
 !/docs/逐股分组专项.md
