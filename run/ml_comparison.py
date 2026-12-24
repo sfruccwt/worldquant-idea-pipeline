@@ -17,6 +17,8 @@ def paired_report(folder, jobs, parents, binding):
                      alpha=j.get("alpha"), stage=j.get("stage",j["state"]), available=False)
         if j['ml'].get('algorithm') == 'residual_curve':
             entry['form'] = j['ml']['form']
+        if j["ml"].get("algorithm") == "loan_groups":
+            entry["mode"] = j["ml"]["mode"]
         out.append(entry)
         expected = detail_key(dict(j["request"], regular=j["controlCode"]))
         other = controls.get(expected) or j.get("priorControl")

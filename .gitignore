@@ -22,6 +22,9 @@
 !/run/ml_panel.py
 !/run/test_panel.py
 !/run/ml_candidates.py
+!/run/ml_lending.py
+!/run/test_lending.py
+!/docs/借券条件与期权预测.md
 !/run/ml_between.py
 !/run/test_between.py
 !/docs/期权报价的组内与组间学习.md

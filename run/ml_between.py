@@ -15,12 +15,12 @@ def groups():
 MODES = ("split", "pooled", "fixed", "within", "between", "pressure")
 
 
-def formula(proxy, mode, h=5, w=378, tenor=30):
+def formula(proxy, mode, h=5, w=378, tenor=30, pressure="ts_mean(vwap / close, 3)"):
     if mode not in MODES:
         raise ValueError(mode)
     offset = h+2
     code = [f"stateval = rank({proxy})",
-            "displaceval = rank(ts_mean(vwap / close, 3)) - 0.5",
+            f"displaceval = rank({pressure}) - 0.5",
             f"quoteval = rank(ts_backfill(implied_volatility_call_{tenor} - implied_volatility_put_{tenor}, 5)) - 0.5 + 0 * (stateval + displaceval)",
             "startval = 0.008 * displaceval + 0 * quoteval"]
     if mode == "pressure":

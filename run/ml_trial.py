@@ -7,7 +7,7 @@ import time
 from discovery_book import bank, ev, history, key, read, save
 from discovery_search import detail_key
 from discovery_session import Session, client, connected, epoch, retry, route_attempts
-from ml_slopes import proposals
+from ml_lending import proposals
 from ml_comparison import paired_report
 
 

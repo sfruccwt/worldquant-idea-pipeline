@@ -28,7 +28,14 @@ def learned_note(note, frame, meta):
     note.update(model=meta, fixedComparison=dict(development=dev, validation=val, total=fit))
     name = note["sources"][0]["alpha"]
     target = "成交均价涨幅的行业内排名"
-    if meta.get("algorithm") == "state_slopes":
+    if meta.get("algorithm") == "loan_groups":
+        components = "组内偏离与组间均值两项" if meta["mode"]=="split" else "组间均值一项"
+        logic = (f"以{meta['pressure']}作初始预测，按{meta['splitBy']}分十档。"
+                 f"将{meta['features']}的排名拆成档内偏离和档内均值。"
+                 f"用过去 {meta['window']} 行的逐股已兑现预测误差拟合两项系数，保留{components}，")
+        fixed_rule = "固定等权相加报价差和收盘偏离"
+        note["comparisonType"] = "fixed_quote"
+    elif meta.get("algorithm") == "state_slopes":
         base = {"vwap":"日成交均价","close":"收盘价","vwap_30m_pre_close_2":"末半小时成交均价",
                 "vwap_60m_pre_close_2":"末小时成交均价"}[meta["labelPrice"]]
         target = base + "涨幅的行业内排名"

@@ -2,6 +2,10 @@
 
 现行路线自 2026 年 12 月 24 日 B4 结清后启用。每个信号都须说明模型从当时可用的逐股数据中学到了什么，如何改变买卖排序，在哪些时期与股票池内有证据支持。按[研究目标](docs/机器学习研究目标.md)和[接续说明](docs/接续.md)执行。运行记录与成品归因保存在本机。整线脚本按当前的 Git 版本选择模型，历史章节所列命令对应各自版本。
 
+## ML13 · 借券条件和期权报价
+
+[借券条件与期权预测](docs/借券条件与期权预测.md)，按股票不同的借券条件拆开报价差。独立领单后，从主项目根运行 `python -B -X utf8 pipelines/discovery/run/ml_trial.py output/<folder>`。
+
 ## ML12 · 期权报价的组内与组间预测
 
 [专项设计](docs/期权报价的组内与组间学习.md)。四项分组条件，每项六个配对。独立领单后从主项目根目录运行 `python -B -X utf8 pipelines/discovery/run/ml_study.py output/<folder> between`。
