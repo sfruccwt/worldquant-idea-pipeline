@@ -242,8 +242,12 @@ def execution_window(folder,allocation):
     """Return the immutable time bounds; on revocation, only drain in-flight work."""
     if Path(folder).name.startswith('alpha-idea-v5-r2-'):
         try:
-            trial = current_trial(folder)
-        except PermissionError:
+            trial = current_trial(folder, 'settle')
+            import wq_runtime
+            wq_runtime.quota('A')
+            if wq_runtime.load()['A'].get('hold'):
+                return None
+        except (PermissionError, ValueError):
             return None
         if (Path(folder)/'STOP').exists() or quota_pause_reason():
             return None

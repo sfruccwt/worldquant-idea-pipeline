@@ -177,6 +177,9 @@ PREVIOUS_REVIEWS = ()
 
 
 def next_correlation_check(jobs, now):
+    if HERE.name.startswith('alpha-idea-v5-r2-'):
+        from brain_idea_checks import choose
+        return choose(jobs, now)
     if jobs and jobs[0].get('thesis'):
         from brain_v5_advisor import due_choice
         return due_choice(jobs, now, PREVIOUS_REVIEWS)
@@ -588,6 +591,7 @@ def simulation_history(account):
 
 
 def run(batch=None):
+    independent = HERE.name.startswith('alpha-idea-v5-r2-')
     managed = HERE.name.startswith('alpha-idea-v5-') or load('slot-allocation.json',{}).get('pipeline')=='V5'
     if managed:
         from brain_v5_runtime import require_executor, execution_window
@@ -607,6 +611,11 @@ def run(batch=None):
         return
 
     jobs = load('results-state.json', [])
+    if independent:
+        from brain_idea_trial import deferred, forecast_reviews, reconcile_attribution
+        if not (HERE / 'results-state.json').exists():
+            dispatch.save(jobs)
+        reconcile_attribution(HERE, jobs)
     scoped = {proposal['id'] for proposal in research.read(batch)} if batch else None
     if scoped is not None and any(job['id'] not in scoped and job['state'] in ACTIVE for job in jobs):
         raise RuntimeError('Resolve existing simulations outside the selected batch before restarting')
@@ -614,6 +623,10 @@ def run(batch=None):
     measured = {(r['settings']['universe'], name) for r in account_details.values()
                 for name in input_names(r['regular']['code'])}
     history = {research.actual_key(row): row['id'] for row in account_details.values()}
+    search = None
+    if independent and (HERE / 'research-plan.json').is_file():
+        from brain_idea_search import Search
+        search = Search(HERE, research, account_details, load('research-plan.json', {}))
     waiting_parents = load('checkpoint.json', {}).get('waitingParents', [])
     global PREVIOUS_REVIEWS
     backlog = None
@@ -707,8 +720,13 @@ def run(batch=None):
                                                opening=opening, peers=peers)
             else:
                 waiting_parents = register(jobs, history, batches, active_idea, account_details=account_details)
+                if search and not view['checkQueue']['pauseSimulations'] and time.time() < drain_at - 5:
+                    free = slots - sum(j['state'] in ACTIVE | {'planned', 'throttled'} for j in jobs)
+                    pending_batch = search.refill(jobs, free)
+                    if pending_batch:
+                        register(jobs, history, [pending_batch], account_details=account_details)
         for job in jobs:
-            if login_check_at is not None or time.time() >= pause_at:
+            if login_check_at is not None or (time.time() >= pause_at and not independent):
                 break
             if scoped is None or job['id'] in scoped:
                 if job['state'] in {'sending', 'uncertain', 'unresolved'} and time.time() >= job.get('reconcileDue', 0):
@@ -734,7 +752,7 @@ def run(batch=None):
                   and sum(job['state'] in ACTIVE for job in jobs) < slots
                   and bool(dispatch_queue(jobs, scoped, active_idea, time.time())))
         filled = False
-        checking = not draining and not dispatch.stopped()
+        checking = not (revoked or dispatch.stopped()) and (independent or not draining)
         if checking and prod.daily_busy():
             checking = False
             inherit_daily_gap = policy.get('pipeline') == 'V5'
@@ -750,11 +768,14 @@ def run(batch=None):
                 and (row.get('admission') or {}).get('status') in ('pending','advisor_deferred')
                 for row in jobs):
             from brain_v5_selection import apply_reviews
-            assessed = apply_reviews(jobs, load('economic-reviews.json', {}), save)
+            decisions = load('economic-reviews.json', {})
+            if independent:
+                decisions.update(forecast_reviews(jobs))
+            assessed = apply_reviews(jobs, decisions, save)
             if assessed:
                 print('Reviewed economic predictions', assessed, flush=True)
                 dispatch.save(jobs)
-        if not late and checking and login_check_at is None and time.time() >= next_check and any(
+        if not independent and not late and checking and login_check_at is None and time.time() >= next_check and any(
                 (row.get('admission') or {}).get('status') == 'advisor_deferred' for row in jobs):
             from brain_v5_advisor import resume_after_recovery
             reopened = resume_after_recovery(jobs, PREVIOUS_REVIEWS)
@@ -799,6 +820,8 @@ def run(batch=None):
                         if late:
                             late.revisit_after(job)
                 dispatch.save(jobs)
+                if independent and job['admission']['status'] == 'admitted':
+                    reconcile_attribution(HERE, jobs)
         view = progress(jobs, baseline, slots, active_idea)
         enough = view['targetReached']
         settled = not view['inflight'] and not any(
@@ -806,10 +829,17 @@ def run(batch=None):
             for row in jobs)
         if revoked and not view['inflight']:
             settled = True
-        if (enough or draining or dispatch.stopped()) and (settled or time.time() >= pause_at):
+        if independent and (draining or dispatch.stopped()):
+            settled = not view['inflight'] and (revoked or dispatch.stopped() or not view['pendingAdmissions'])
+        if (enough or draining or dispatch.stopped()) and (
+                settled or time.time() >= pause_at and (not independent or not view['inflight'])):
             if not draining and not view['inflight'] and login_check_at is None:
                 reserve.refresh_submitted(research.get)
-            if managed and draining and not revoked and not view['inflight']:
+            if independent:
+                deferred(jobs, save)
+                dispatch.save(jobs)
+                reconcile_attribution(HERE, jobs)
+            elif managed and draining and not revoked and not view['inflight']:
                 from brain_v5_advisor import close_window
                 if close_window(jobs, time.time(), save):
                     dispatch.save(jobs)

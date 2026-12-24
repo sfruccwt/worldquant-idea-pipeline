@@ -240,6 +240,8 @@ def admit(job, get, workdir, *, current_idea=False, mechanism_replacements=None,
 
     if advisor_proof is not None:
         from brain_v5_advisor import record as confirmed_record, validate_new, verified
+        if Path(workdir).name.startswith('alpha-idea-v5-r2-'):
+            from brain_idea_checks import record as confirmed_record, verified
         from brain_v5_selection import reviewed
         if not split or not validate_new(job) or not reviewed(job) or not verified(alpha, advisor_proof):
             raise ValueError('Missing advisor approval for this candidate')
@@ -281,8 +283,13 @@ def admit(job, get, workdir, *, current_idea=False, mechanism_replacements=None,
         if outcome:
             return outcome
 
+    preview = (Path(workdir).name.startswith('alpha-idea-v5-r2-') and split
+               and not allow_platform_check and advisor_proof is None)
+    if preview and not curve(alpha, get):
+        return {'status': 'pending', 'alpha': alpha, 'reason': '等待成品日盈亏'}
     with reserve_transaction():
-        submitted = sync_submitted(get)
+        submitted = (rules.read(BANK / 'submitted-current.json')['body']['results']
+                     if preview else sync_submitted(get))
         if submitted and {row['author'] for row in submitted} != {detail['author']}:
             raise RuntimeError('成品与已交名单来自不同账号')
         target = BANK / 'representatives.json'
@@ -350,7 +357,7 @@ def admit(job, get, workdir, *, current_idea=False, mechanism_replacements=None,
                 platform_evidence['prodCheck'] = receipt
             return record('rejected', reason=issues[0], issues=issues, pairs=pairs, **platform_evidence)
 
-        if job.get('thesis') and split:
+        if job.get('thesis') and split and not Path(workdir).name.startswith('alpha-idea-v5-r2-'):
             from brain_v5_advisor import latest_submission, for_portfolio
             job['selfAfter'] = latest_submission(submitted)
             if advisor_proof is not None and for_portfolio(advisor_proof, job['selfAfter'])['state'] == 'pending':
@@ -362,7 +369,10 @@ def admit(job, get, workdir, *, current_idea=False, mechanism_replacements=None,
             check = advisor_proof['fullCheck']
             evidence = dict(fullCheck=check, researchEvidence=local, advisorEvidence=advisor_proof)
             profile = v4.profile(detail['is'], check['body']['is']['checks'], v4.coverage(submitted))
-            profile.update(prod=local['prodMax'], self=local['selfMax'])
+            sc = local['localSelfMax'] if local.get('localSelfCheck') else local['selfMax']
+            profile.update(prod=local['prodMax'], self=sc,
+                           distinct=sc is not None and sc < .5 and local['prodMax'] is not None
+                           and local['prodMax'] < .5)
         elif split:
             if not allow_platform_check:
                 return dict(status='pending', alpha=alpha, reason='等待生产相关性', coexistenceChecked=True)
@@ -385,6 +395,8 @@ def admit(job, get, workdir, *, current_idea=False, mechanism_replacements=None,
         if split:
             job.pop('fullCheck', None)
             job.pop('admission', None)
+        if Path(workdir).name.startswith('alpha-idea-v5-r2-'):
+            require_executor(workdir, 'admit')
         now = datetime.now(timezone.utc).isoformat()
         relative = path.relative_to(root).as_posix()
         order = max((row.get('reserveOrder', 0) for row in old), default=-1) + 1

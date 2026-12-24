@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 
 ET = ZoneInfo('America/New_York')
 WINDOW = {'startDate': '2014-01-01', 'endDate': '2023-12-31'}
-LIMIT = 4
+LIMIT = 2
 BASIC = {'LOW_SHARPE', 'LOW_FITNESS', 'LOW_TURNOVER', 'HIGH_TURNOVER',
          'CONCENTRATED_WEIGHT', 'LOW_SUB_UNIVERSE_SHARPE'}
 TIME_TEST = {'IS_LADDER_SHARPE', 'LOW_2Y_SHARPE'}
@@ -35,6 +35,10 @@ def decision(rows, *, simulation=False, submitting=False):
             continue
         if result == 'FAIL':
             return 'rejected'
+        if (name == 'MATCHES_COMPETITION' and result == 'WARNING'
+                and set(row) == {'name', 'result', 'competitions'} and row['competitions']
+                and all(isinstance(c, dict) and c.get('id') and c.get('name') for c in row['competitions'])):
+            continue
         if simulation and name in MANDATORY - BASIC and result in ('PENDING', 'ERROR'):
             continue
         if result != 'PASS' and not (name in LABELS and result == 'WARNING'):

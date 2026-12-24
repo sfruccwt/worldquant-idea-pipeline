@@ -853,7 +853,8 @@ def evaluate(job, get, port, allow):
     if job['state']!='complete' or not job.get('simulation') or (job.get('dispatch') or {}).get('status')!=201:
         return finish('historical','历史回执不计新增')
     from brain_v5_runtime import current_trial
-    if (current_trial(getattr(port, 'HERE', '.')) or {}).get('kind') == 'study':
+    trial = current_trial(getattr(port, 'HERE', '.'))
+    if (trial or {}).get('kind') == 'study':
         return finish('study', '专项实验只保留测量结果')
     if not previous.get('coexistenceChecked'):
         if consultant.decision(job['detail']['is']['checks'],simulation=True)=='passed' and not validate_new(job):
@@ -865,12 +866,16 @@ def evaluate(job, get, port, allow):
         return True
     if not allow or not reviewed(job):
         return False
-    conflict = blocked_measurement(alpha, job.get('checkHistory', []), require_report=True)
+    conflict = not trial and blocked_measurement(alpha, job.get('checkHistory', []), require_report=True)
     if conflict:
         return finish('correlation_review','单项相关性达到限值，未确认平台例外',conflict=conflict)
     schedule=job.pop('advisorSchedule',None)
     start=time.time()
-    proof,receipt=next_review(job,get)
+    if trial:
+        from brain_idea_checks import next_review as trial_review
+        proof,receipt=trial_review(job,get)
+    else:
+        proof,receipt=next_review(job,get)
     if receipt:
         event=check_event(alpha,receipt,port,start)
         if schedule and schedule['route']==receipt.get('path'):
@@ -880,12 +885,14 @@ def evaluate(job, get, port, allow):
             event['schedule']=schedule
         job.setdefault('checkHistory',[]).append(event)
         job.setdefault('advisorStarted',start)
+    if proof['state']=='correlation_review':
+        return finish('correlation_review','生产相关性未取得合格回执', conflict=proof)
     if proof['state']=='rejected':
         failed=[c for c in rows_of(alpha,proof['fullCheck'])
                 if c['result']=='FAIL' and c['name']!='REGULAR_SUBMISSION']
         return finish('rejected','顾问检查未通过',failedChecks=failed,fullCheck=proof['fullCheck'])
     if proof['state']=='pending':
-        conflict = blocked_measurement(alpha, job.get('checkHistory', []), require_report=True)
+        conflict = not trial and blocked_measurement(alpha, job.get('checkHistory', []), require_report=True)
         if conflict:
             return finish('correlation_review','单项相关性达到限值，未确认平台例外',conflict=conflict)
         recovery = job.get('finalRecovery')

@@ -1,0 +1,266 @@
+"""Offline regression tests for the USA D1 Idea trial."""
+from datetime import datetime, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+import pandas as pd
+
+import brain_idea_checks as checks
+import brain_idea_trial as trial
+from brain_v5_selection import apply_reviews
+
+PC = checks.PC
+SC = checks.evidence.SELF
+
+
+def at(seconds):
+    return datetime.fromtimestamp(1700000000 + seconds, timezone.utc).isoformat()
+
+
+def report(t=310, pc="PENDING", sc="ERROR", dd="PASS"):
+    rows = [dict(name=name, result="PASS") for name in sorted(checks.rules.BASIC | {"LOW_2Y_SHARPE"})]
+    rows += [dict(name=PC, result=pc, limit=.70), dict(name=SC, result=sc),
+             dict(name="DATA_DIVERSITY", result=dd)]
+    return dict(at=at(t), status=200, path=checks.evidence.path("example", "check"),
+                body={"id": "example", "is": dict(checks=rows)})
+
+
+def direct(t=90, value=.59):
+    return dict(at=at(t), status=200, path=checks.evidence.path("example", PC),
+                body={"id": "example", "schema": {"name": "prodCorrelation"}, "max": value})
+
+
+def blank(t=0, prod=False):
+    r = direct(t) if prod else report(t)
+    r["body"] = ""
+    return dict(response=r, status=200, at=r["at"], retryAfter=0)
+
+
+class Checks(unittest.TestCase):
+    def test_never_approve_without_diversity_production_and_local_pairs(self):
+        for receipts in ([direct()], [report()], [report(dd="ERROR"), direct()],
+                         [report(), dict(direct(), path="/alphas/other/correlations/prod")]):
+            self.assertEqual(checks.assess("example", receipts)["state"], "pending")
+        for sc in ("FAIL",):
+            self.assertEqual(checks.assess("example", [direct(), report(sc=sc)])["state"], "rejected")
+        for sc in ("ERROR", "PENDING", "PASS"):
+            p = checks.assess("example", [direct(), report(sc=sc)])
+            self.assertTrue(checks.verified("example", p))
+            pair = dict(group="submitted", against="first", days=790, allowed=True, r=.53)
+            record = checks.record("example", p, [pair])
+            self.assertEqual(record["localSelfCheck"]["submittedIds"], ["first"])
+            self.assertEqual(record["prodMax"], .59)
+            self.assertIsNone(record["selfMax"])
+            for bad in ([], [dict(pair, days=499)], [dict(pair, allowed=False)], [dict(pair, group="reserve")]):
+                with self.assertRaises(ValueError):
+                    checks.record("example", p, bad)
+
+    def test_production_exception_and_error_chronology(self):
+        self.assertEqual(checks.assess("example", [direct(value=.7), report()])["state"],
+                         "correlation_review")
+        self.assertTrue(checks.verified("example", checks.assess(
+            "example", [direct(value=.74), report(pc="PASS")])))
+        stale = [direct(), report(pc="ERROR"), report(t=370)]
+        self.assertEqual(checks.assess("example", stale)["state"], "pending")
+        self.assertEqual(checks.assess("example", stale + [direct(t=390)])["state"], "passed")
+        self.assertEqual(checks.assess("example", [report(pc="FAIL"), report(t=650), direct(t=700)])["state"],
+                         "rejected")
+
+    def test_independent_production_while_report_pending(self):
+        r = dict(alpha="example", checkHistory=[blank()], economicReview=dict(reviewedAt=at(0)))
+        def paths(t):
+            now = datetime.fromisoformat(at(t)).timestamp()
+            return [u for _, due, u in checks.routes(r, now) if due <= now]
+        self.assertEqual(paths(29), [])
+        self.assertEqual(paths(30), [checks.evidence.path("example", PC)])
+        r["checkHistory"].append(dict(blank(t=35, prod=True), retryAfter=80))
+        self.assertEqual(paths(114), [])
+        self.assertEqual(paths(116), [checks.evidence.path("example", PC)])
+        r["checkHistory"].append(dict(at=at(116), status=200, response=direct(116)))
+        self.assertEqual(paths(309), [])
+        self.assertEqual(paths(310), [checks.evidence.path("example", "check")])
+
+    def test_available_direct_check_does_not_substitute_for_explicit_fail(self):
+        for name in ("LOW_FITNESS", "DATA_DIVERSITY", SC, PC):
+            full = report()
+            next(r for r in full["body"]["is"]["checks"] if r["name"] == name)["result"] = "FAIL"
+            self.assertEqual(checks.assess("example", [direct(), full])["state"], "rejected")
+
+
+class Measurement(unittest.TestCase):
+    def test_forecasts_and_frozen_conditions(self):
+        rule = dict(minSharpe=1.6, minConstrainedReturn=.035)
+        item = dict(id="one", role="candidate", state="complete", alpha="example",
+                    admission=dict(status="pending", coexistenceChecked=True),
+                    thesis=dict(mode="predictive", rejectIf="thresholds", measurement=rule),
+                    completedAt=at(0), detail={"is": dict(sharpe=1.6, bookSize=100,
+                    investabilityConstrained=dict(bookSize=100, returns=.036))})
+        self.assertTrue(trial.forecast_reviews([item])["one"]["retain"])
+        alt = item["detail"]["is"]["investabilityConstrained"]
+        alt["bookSize"] = 12
+        self.assertEqual(trial.forecast_reviews([item]), {})
+        alt.update(bookSize=100, returns=.035)
+        self.assertEqual(apply_reviews([item], trial.forecast_reviews([item]), lambda *x: None), ["one"])
+        self.assertEqual(item["admission"]["status"], "economic_rejected")
+
+    def test_explained_amount_includes_neither_intercept_nor_unmatched_dates(self):
+        idx = pd.date_range("2016-01-01", periods=700)
+        x = pd.Series(np.arange(700) % 37, index=idx)
+        y = pd.Series(np.arange(700) % 18, index=idx)
+        pnl = 4*x - .5*y + 10
+        daily, d = trial.attribution(pnl, {"a": x.iloc[8:], "b": y})
+        self.assertAlmostEqual(d["slopes"]["a"], 4)
+        self.assertAlmostEqual(d["slopes"]["b"], -.5)
+        self.assertEqual(d["matched"], 692)
+        self.assertAlmostEqual(d["residual"], 6920 + pnl.iloc[:8].sum())
+        self.assertAlmostEqual(d["total"], sum(d["components"].values()) + d["residual"])
+        self.assertAlmostEqual(d["total"], sum(v["actual"] for v in d["byYear"].values()))
+        self.assertTrue((daily.explained[:8] == 0).all())
+        self.assertAlmostEqual(d["rSquared"], 1)
+        self.assertNotAlmostEqual(d["fraction"], 1)
+
+    def test_ambiguous_benchmark_falls_back_to_periods(self):
+        x = pd.Series(np.arange(700), index=pd.date_range("2020-01-01", periods=700))
+        _, d = trial.attribution(x, {"a": x, "b": x})
+        self.assertFalse(d["components"])
+        self.assertIn("2021", trial.account_text("按相对价格排序", {}, d))
+
+    def test_close_preserves_real_inflight_and_uncertain_state(self):
+        jobs = [dict(state="planned"), dict(state="running", simulation="live"),
+                dict(state="uncertain"), dict(state="complete", alpha="pending",
+                detail=dict(type="REGULAR", settings=dict(instrumentType="EQUITY", region="USA",
+                            delay=1, simulationMode="FULL", **checks.rules.WINDOW)),
+                admission=dict(status="pending", reason="no receipt"))]
+        trial.deferred(jobs, lambda *x: None)
+        self.assertEqual([r["state"] for r in jobs], ["superseded", "running", "uncertain", "complete"])
+        self.assertEqual(jobs[-1]["admission"]["status"], "window_pending")
+        self.assertEqual(jobs[-1]["admission"]["reason"], "no receipt")
+
+
+class TrialIntegration(unittest.TestCase):
+    def test_worker_registers_an_independent_wave_and_uses_real_assigned_settings(self):
+        from brain_v5_session import worker
+        from brain_v5_selection import register
+        from brain_idea_opening import write
+        marker = dict(cycle=22, executor="example", version="test")
+        proposal = dict(id="Example", family="synthetic", formula="rank(close)", settings={"decay": 4},
+                        prediction="positive", test="compare", designReview="contrast", formulaReview="verified",
+                        source="synthetic", role="candidate", binding=marker,
+                        thesis=dict(mode="predictive", comparison="zero", rejectIf="negative"))
+        with TemporaryDirectory(prefix="alpha-idea-v5-r2-") as tmp:
+            folder = Path(tmp)
+            write(folder / "slot-allocation.json", {"slots":4, "pipeline":"V5"})
+            api = worker(folder)
+            register([proposal])
+            batch = folder / "batch-example.json"
+            write(batch, [proposal])
+            jobs = []
+            with patch("brain_v5_runtime.require_executor", return_value=marker), \
+                    patch.object(api.reserve, "reference", return_value=([], [])):
+                api.register(jobs, {}, [batch], account_details={})
+            self.assertEqual(jobs[0]["state"], "planned")
+            self.assertEqual(jobs[0]["binding"], marker)
+            self.assertEqual(jobs[0]["request"]["settings"]["region"], "USA")
+            self.assertEqual(jobs[0]["request"]["settings"]["delay"], 1)
+
+    def test_independent_advisor_uses_full_then_production_only(self):
+        from types import SimpleNamespace
+        from brain_v5_advisor import evaluate
+        from brain_v5_session import worker
+        with TemporaryDirectory(prefix="alpha-idea-v5-r2-") as tmp:
+            folder = Path(tmp)
+            api = worker(folder)
+            row = dict(id="one", role="candidate", state="complete", simulation="test",
+                       completedAt=at(0), alpha="example", dispatch={"status":201}, detail={},
+                       admission=dict(status="pending", coexistenceChecked=True),
+                       thesis=dict(rejectIf="negative"),
+                       economicReview=dict(alpha="example", retain=True, reviewedAt=at(1),
+                                           finding="positive", rejectIf="negative"))
+            port = SimpleNamespace(save=api.save, HERE=folder, research=api.research,
+                                   dispatch=api.dispatch, check_attempt=api.check_attempt)
+            requests = []
+            def get(url):
+                requests.append(url)
+                return report(sc="ERROR") if url.endswith("/check") else direct(420)
+            with patch("brain_v5_runtime.current_trial", return_value={"kind":"trial"}), \
+                    patch("brain_v5_advisor.identity", return_value=True), \
+                    patch("brain_v5_advisor.readback", return_value={"example"}), \
+                    patch.object(api.reserve, "admit", return_value=dict(status="admitted", researchEvidence={})):
+                evaluate(row, get, port, True)
+                self.assertEqual(row["admission"]["status"], "pending")
+                evaluate(row, get, port, True)
+            self.assertEqual(requests, ["/alphas/example/check", "/alphas/example/correlations/prod", "/alphas/example"])
+            self.assertEqual(row["admission"]["status"], "admitted")
+
+
+
+class Selection(unittest.TestCase):
+    def test_local_names_do_not_collide(self):
+        from brain_idea_search import combine
+        from brain_formula_preflight import input_names, inspect_request
+        code = combine(["a=rank(close);a", "a=rank(open);ts_mean(a,5)", "rank(volume)"])
+        self.assertEqual(input_names(code), {"close", "open", "volume"})
+        self.assertIn("ts_mean(src1x0,5)", code)
+        check = inspect_request(dict(type="REGULAR", regular=code, settings={"language":"FASTEXPR"}))
+        self.assertEqual(check["errors"], [])
+
+    def test_selection_preserves_control_dates_and_applies_limit(self):
+        from brain_idea_search import controls, representatives, proposals, exposure_matrix
+        idx = pd.bdate_range("2014-01-01", "2023-12-29")
+        rng = np.random.default_rng(77)
+        settings = dict(universe="TOP3000", instrumentType="EQUITY", region="USA", delay=1,
+                        testPeriod="P1Y", maxTrade="OFF", maxPosition="OFF", simulationMode="FULL",
+                        nanHandling="OFF", pasteurization="ON", **checks.rules.WINDOW)
+        details, paths = [], {}
+        for k in range(7):
+            key = str(k)
+            paths[key] = pd.Series(rng.normal(.15, 1, len(idx)), index=idx)
+            paths[key].loc["2023":] = -99
+            details.append(dict(id=key, type="REGULAR", settings=settings,
+                                regular={"code":f"ts_mean(close,{5+k})"}, train=dict(turnover=.15)))
+        paths["6"] = paths["4"].copy()
+        rows = controls(details, paths, settings, "2022-12-30")
+        dates = rows[0]["series"].index
+        self.assertEqual(len(rows), 7)
+        self.assertEqual(dates.max().year, 2022)
+        sources = representatives(rows, dates)
+        self.assertEqual(len(sources), 6)
+        refs = exposure_matrix(paths, dates, {"2":"submitted","1":"reserve"})
+        self.assertEqual(len(refs), 2)
+        self.assertLess(refs[0][1].sum(), refs[1][1].sum())
+        pool, cov = proposals(sources, dates, refs, rng, [2,3])
+        self.assertTrue(pool)
+        self.assertTrue(all(item[-1] < .8 for item in pool))
+        self.assertEqual(cov.shape, (6,6))
+
+    def test_dynamic_wave_reacts_to_failures_and_excludes_known_formula(self):
+        from brain_idea_search import Search, combine
+        from types import SimpleNamespace
+        selector = Search.__new__(Search)
+        selector.cycle, selector.binding = 1, {"cycle":1}
+        selector.api = SimpleNamespace(BASE_SETTINGS={"language":"FASTEXPR"},
+                                       request_key=lambda r:r["regular"])
+        selector.plan = dict(question="independent sources", prediction="positive under constraints",
+                             comparison="predefined benchmark", minSharpe=1.6, minConstrainedReturn=.01)
+        selector.sources = [dict(alpha=str(i), code=f"ts_mean(close,{5+i})",
+                                 settings={"neutralization":"MARKET","decay":2,"truncation":.08})
+                            for i in range(6)]
+        selector.index = {str(i):i for i in range(6)}
+        selector.cov = np.eye(6)
+        selector.rng = np.random.default_rng(8)
+        selector.pool = [(3.,(0,1),2.7,.2), (2.8,(2,3),2.3,.2), (2.1,(4,5),2.0,.2)]
+        selector.scanned = set()
+        selector.seen = {combine([r["code"] for r in selector.sources[:2]])}
+        first = selector.wave([],1)[0]
+        self.assertEqual(set(first["benchmarks"]), {"2","3"})
+        previous = dict(first, state="complete", admission=dict(status="correlation_review"))
+        second = selector.wave([previous],1)[0]
+        self.assertEqual(set(second["benchmarks"]), {"4","5"})
+        self.assertEqual(second["forecast"]["failures"], {first["id"]:"correlation_review"})
+
+
+if __name__ == "__main__":
+    unittest.main()
