@@ -612,7 +612,7 @@ def run(batch=None):
 
     jobs = load('results-state.json', [])
     if independent:
-        from brain_idea_trial import deferred, forecast_reviews, reconcile_attribution
+        from brain_idea_trial import check_settlements, deferred, forecast_reviews, reconcile_attribution
         if not (HERE / 'results-state.json').exists():
             dispatch.save(jobs)
         reconcile_attribution(HERE, jobs)
@@ -623,10 +623,14 @@ def run(batch=None):
     measured = {(r['settings']['universe'], name) for r in account_details.values()
                 for name in input_names(r['regular']['code'])}
     history = {research.actual_key(row): row['id'] for row in account_details.values()}
+    if independent:
+        for key, job_id in check_settlements(HERE, research, account_details).items():
+            history[key] = job_id
     search = None
     if independent and (HERE / 'research-plan.json').is_file():
         from brain_idea_search import Search
         search = Search(HERE, research, account_details, load('research-plan.json', {}))
+        search.seen.update(history)
     waiting_parents = load('checkpoint.json', {}).get('waitingParents', [])
     global PREVIOUS_REVIEWS
     backlog = None

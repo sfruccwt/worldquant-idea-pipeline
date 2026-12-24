@@ -83,11 +83,57 @@ class Checks(unittest.TestCase):
         self.assertEqual(paths(309), [])
         self.assertEqual(paths(310), [checks.evidence.path("example", "check")])
 
+    def test_throttled_request_is_not_an_active_check(self):
+        rejected = dict(blank(), status=429, retryAfter=150)
+        rejected["response"] = dict(rejected["response"], status=429, body={"detail": "THROTTLED"})
+        row = dict(alpha="example", checkHistory=[rejected], economicReview={"reviewedAt": at(0)})
+        def due(t):
+            now = checks.queue.seconds(at(t))
+            return [url for _, when, url in checks.routes(row, now) if when <= now]
+        self.assertEqual(due(149), [])
+        self.assertEqual(due(150), [checks.evidence.path("example", "check")])
+        row["checkHistory"].append(blank(160))
+        self.assertEqual(due(189), [])
+        self.assertEqual(due(190), [checks.evidence.path("example", PC)])
+
+    def test_due_report_precedes_blank_single_and_new_ids(self):
+        def item(alpha, sr, reviewed):
+            return dict(id=alpha, alpha=alpha, checkHistory=[],
+                        economicReview={"reviewedAt": at(reviewed)},
+                        admission=dict(status="pending", coexistenceChecked=True),
+                        detail={"is": dict(sharpe=sr, fitness=1.5)})
+        first, second = item("one", 1.9, 0), item("two", 2.6, 60)
+        primary = item("example", 2.2, 0)
+        primary["checkHistory"] = [blank(0), blank(60, prod=True)]
+        now = checks.queue.seconds(at(320))
+        jobs = [first, second, primary]
+        self.assertIs(checks.choose(jobs, now), primary)
+        self.assertEqual(primary["advisorPath"], checks.evidence.path("example", "check"))
+        self.assertIs(checks.choose(jobs, now - 100), second)
+        primary["checkHistory"].append(dict(at=at(321), status=200, response=report(321)))
+        self.assertIs(checks.choose(jobs, now + 40), primary)
+        self.assertEqual(primary["advisorPath"], checks.evidence.path("example", PC))
+
     def test_available_direct_check_does_not_substitute_for_explicit_fail(self):
         for name in ("LOW_FITNESS", "DATA_DIVERSITY", SC, PC):
             full = report()
             next(r for r in full["body"]["is"]["checks"] if r["name"] == name)["result"] = "FAIL"
             self.assertEqual(checks.assess("example", [direct(), full])["state"], "rejected")
+
+    def test_pending_reports_keep_their_slots_across_the_start_window(self):
+        rows = []
+        for i in range(4):
+            alpha = f"test{i}"
+            event = blank(i * 30)
+            event["response"]["path"] = checks.evidence.path(alpha, "check")
+            rows.append(dict(alpha=alpha, id=alpha, detail={"is": {"sharpe": 2.3}},
+                             economicReview={"reviewedAt":at(0)}, checkHistory=[event] if i < 3 else [],
+                             checkDue=checks.queue.seconds(at(500 if i < 3 else 50)),
+                             admission=dict(status="pending", coexistenceChecked=True)))
+        self.assertIsNone(checks.choose(rows, checks.queue.seconds(at(400))))
+        self.assertIs(checks.choose(rows, checks.queue.seconds(at(501))), rows[0])
+        rows[0]["admission"]["status"] = "rejected"
+        self.assertIs(checks.choose(rows, checks.queue.seconds(at(400))), rows[3])
 
 
 class Measurement(unittest.TestCase):
@@ -141,6 +187,47 @@ class Measurement(unittest.TestCase):
 
 
 class TrialIntegration(unittest.TestCase):
+    def test_manual_settlement_excludes_replay_and_only_records_late_matches(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from brain_idea_opening import read, write
+        from brain_v5_session import worker
+        from brain_v5_runtime import bind_transport
+        with TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "alpha-idea-v5-r2-A-past"
+            folder = Path(tmp) / "alpha-idea-v5-r2-A-new"
+            worker_api = worker(folder).research
+            original = dict(type="REGULAR", regular="rank(close)", settings=dict(worker_api.BASE_SETTINGS))
+            receipt = dict(job="old", ticket="past", requestStartedAt=at(5), replayAllowed=False,
+                           countsTowardAdditions=False, requestCopy=dict(file="original.json"))
+            write(archive / "original.json", original)
+            write(archive / "manual-settlement-old.json", receipt)
+            transport = SimpleNamespace(api=Mock(), HERE=folder, now=lambda:at(20),
+                                        request_key=worker_api.request_key, actual_key=worker_api.actual_key)
+            equivalent = dict(original, regular="rank( close )", settings=dict(original["settings"], testPeriod="P1Y0M0D"))
+            alternate = dict(original, settings=dict(original["settings"], decay=12))
+            def observed(request, name, t):
+                return dict(id=name, dateCreated=at(t), regular=dict(code=request["regular"]),
+                            settings={**request["settings"], **worker_api.FULL_WINDOW})
+            past = observed(original, "past", 2)
+            other = observed(alternate, "other", 7)
+            late = observed(equivalent, "late", 10)
+            evidence = folder / "settlement-readback.json"
+            for rowset, expected in (([past, other], []), ([past, other, late], ["late"])):
+                blocked = trial.check_settlements(folder, transport, {row["id"]:row for row in rowset})
+                self.assertEqual(blocked, {transport.request_key(equivalent):"old"})
+                self.assertEqual(read(evidence)["checks"][0]["matches"], expected)
+                self.assertFalse(read(evidence)["checks"][0]["countsTowardAdditions"])
+            send = transport.api
+            bind_transport(transport)
+            with patch("brain_v5_runtime.require_executor"):
+                with self.assertRaises(PermissionError):
+                    transport.api("/simulations", "POST", equivalent)
+                send.assert_not_called()
+                transport.api("/simulations", "POST", alternate)
+                self.assertEqual(send.call_count, 1)
+            self.assertEqual(read(archive / "original.json"), original)
+
     def test_worker_registers_an_independent_wave_and_uses_real_assigned_settings(self):
         from brain_v5_session import worker
         from brain_v5_selection import register

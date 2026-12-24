@@ -11,6 +11,35 @@ from brain_v5_catalog import scenarios
 from brain_v5_research import read
 
 
+def settled_requests(folder, research):
+    """Look up manually closed requests by the same identity used for simulation history."""
+    blocked = {}
+    for path in folder.parent.glob("alpha-idea-v5-r2-A-*/manual-settlement-*.json"):
+        entry = read(path)
+        if entry["replayAllowed"] is not False or entry["countsTowardAdditions"] is not False:
+            raise ValueError(f"Review the manual settlement rules for {path.name}")
+        request = read(path.parent / entry["requestCopy"]["file"])
+        blocked[research.request_key(request)] = entry
+    return blocked
+
+
+def check_settlements(folder, research, details):
+    """Read late arrivals against the refreshed account. They stay with their original trial."""
+    blocked = settled_requests(folder, research)
+    if not blocked:
+        return {}
+    matches = {k: [] for k in blocked}
+    for item in details.values():
+        key = research.actual_key(item)
+        if key in blocked and datetime.fromisoformat(item["dateCreated"]) >= datetime.fromisoformat(
+                blocked[key]["requestStartedAt"]):
+            matches[key].append(item["id"])
+    report = [dict(ticket=entry["ticket"], job=entry["job"], matches=sorted(matches[key]),
+                   replayAllowed=False, countsTowardAdditions=False) for key, entry in blocked.items()]
+    write(folder / "settlement-readback.json", dict(at=research.now(), accountRows=len(details), checks=report))
+    return {key: entry["job"] for key, entry in blocked.items()}
+
+
 def forecast_reviews(jobs):
     """Apply only the numeric rule registered with each prospective forecast."""
     decisions = {}

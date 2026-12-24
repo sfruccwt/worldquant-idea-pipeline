@@ -216,6 +216,10 @@ def bind_transport(research):
             if method!='POST' or endpoint!='/simulations':
                 deny('write','只读诊断和 V5 研究均无权提交。',state())
             require_executor(research.HERE,'POST /simulations')
+            if Path(research.HERE).name.startswith('alpha-idea-v5-r2-A-'):
+                from brain_idea_trial import settled_requests
+                if research.request_key(request_body) in settled_requests(research.HERE, research):
+                    raise PermissionError('本次模拟已人工核销，禁止重发。')
         return original(endpoint,method,request_body,ident)
 
     guarded.v5_bound=True
