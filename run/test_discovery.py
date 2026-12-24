@@ -1,0 +1,138 @@
+"""Offline acceptance using generated curves. No account actions."""
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from discovery_book import decompose, proof_state, key, overlaps
+from discovery_search import propose
+from discovery_session import Session
+from brain_consultant import BASIC
+import numpy as np
+import pandas as pd
+
+
+class Tests(unittest.TestCase):
+    def test_generation(self):
+        rng = np.random.default_rng(20261224)
+        idx = pd.bdate_range("2014-01-01", "2022-12-30")
+        curves = {}
+        parents = {}
+        for i in range(23):
+            name = str(i)
+            curves[name] = pd.Series(rng.normal(.10,1,len(idx)),index=idx)
+            parents[name] = dict(id=name,regular=dict(code=f"v=ts_mean(close,{i+2}); rank(v)",operatorCount=2),
+                                 train=dict(sharpe=1.5,fitness=1.0,turnover=.23),
+                                 settings=dict(region="USA",universe="TOP3000",instrumentType="EQUITY",
+                                               delay=1,startDate="2014-01-01",endDate="2023-12-31",
+                                               neutralization="INDUSTRY",decay=3,simulationMode="FULL",testPeriod="P1Y"))
+        tools = SimpleNamespace(curve=curves.get, evidence=SimpleNamespace(series=curves.get))
+        tools.curve = lambda a: a in curves
+        queue, info = propose(parents, [dict(id="1")], [], dict(ticket="effa"), tools)
+        self.assertGreater(len(queue), 20)
+        formulas = {j["request"]["regular"] for j in queue}
+        self.assertEqual(len(queue),len(formulas))
+        for code in formulas:
+            self.assertIn("leg0v0=",code)
+            self.assertIn("leg1v0=",code)
+        self.assertEqual(info["distinct"],23)
+
+    def test_attribution(self):
+        frame = pd.DataFrame(dict(x=[2,8,3,6,1], y=[3,4,8,3,4]), index=pd.date_range("2018-12-30",periods=5))
+        frame.insert(0, "z", 2*frame.x - .8*frame.y + 1)
+        r = decompose(frame)
+        np.testing.assert_allclose(r["beta"],[2,-.8])
+        self.assertAlmostEqual(r["unexplained"],5)
+        self.assertAlmostEqual(sum(r["yearly"].values()),r["total"])
+        self.assertAlmostEqual(sum(r["amounts"])+r["unexplained"],r["total"])
+
+    def test_receipts(self):
+        at = datetime.now(timezone.utc).isoformat()
+        checks = [dict(name=n,result="PASS") for n in [*BASIC,"IS_LADDER_SHARPE","DATA_DIVERSITY"]]
+        checks.extend(dict(name=n,result="PENDING") for n in ("SELF_CORRELATION","PROD_CORRELATION"))
+        full = dict(at=at,path="/alphas/foo/check",status=200,body={"is":{"checks":checks}})
+        job = dict(alpha="foo",checks=[full])
+        self.assertEqual(proof_state(job),"prod")
+        direct = dict(at=at,path="/alphas/foo/correlations/prod",status=200,
+                      body=dict(max=.55,schema=dict(name="prodCorrelation")))
+        job["checks"].append(direct)
+        self.assertEqual(proof_state(job),"ready")
+        direct["body"]["max"] = .71
+        self.assertEqual(proof_state(job),"check")
+        checks[-2]["result"] = "FAIL"
+        self.assertEqual(proof_state(job),"failed")
+
+    def test_account(self):
+        x = dict(regular=dict(code=" rank( x ) "),settings=dict(testPeriod="P1Y0M0D",maxTrade="OFF"))
+        y = dict(regular=dict(code="rank(x)"),settings=dict(testPeriod="P1Y"))
+        self.assertEqual(key(x),key(y))
+        y["settings"]["decay"] = 4
+        self.assertNotEqual(key(x),key(y))
+        self.assertTrue(overlaps([dict(days=499,r=.2,allowed=True)]))
+        self.assertTrue(overlaps([dict(days=800,r=.79,allowed=False)]))
+
+    def test_transport(self):
+        s = Session.__new__(Session)
+        s.paused = False
+        j = {}
+        s.accept(j,dict(status=201,headers=dict(location="/simulations/abc")))
+        self.assertEqual(j["simulation"],"abc")
+        self.assertEqual(j["state"],"running")
+        s.accept({},None)
+        self.assertTrue(s.paused)
+
+
+
+    def test_round_trip(self):
+        """An admitted fixture must pass the independent controller's receipt reconciliation."""
+        import json
+        from contextlib import nullcontext
+        import receipts
+        import discovery_book as b
+        from brain_reserve_categories import CURRENT_IDEA_FILE
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            folder = root / "output" / "fixture"
+            target = root / "output" / "alpha-submit-ready-40-20261121"
+            (target / "分类").mkdir(parents=True)
+            (folder / "daily-pnl").mkdir(parents=True)
+
+            def write(path, obj):
+                path.write_text(json.dumps(obj),encoding="utf-8")
+            settings = dict(instrumentType="EQUITY",region="USA",delay=1,simulationMode="FULL",
+                            startDate="2014-01-01",endDate="2023-12-31")
+            early = "2024-01-01T00:00:00+00:00"
+            d = dict(id="new", author="one",type="REGULAR",settings=settings,regular=dict(code="rank(close)"),
+                     dateCreated=early, **{"is":dict(sharpe=2,checks=[dict(name=n,result="PASS")
+                        for n in [*BASIC,"IS_LADDER_SHARPE","DATA_DIVERSITY","PROD_CORRELATION"]])})
+            other = dict(d,id="other",dateSubmitted=early,regular=dict(code="rank(open)"))
+            write(target/"submitted-current.json", dict(body=dict(results=[other])))
+            write(target/"representatives.json", [])
+            write(target/"分类"/CURRENT_IDEA_FILE, [])
+            write(folder/"consultant-history.json",dict(account="one",rows=[other]))
+            write(folder/"daily-pnl/new.json",{})
+            trial = dict(cycle=3,version="v",lane="B",executor="exec",folder="fixture",start=early,claimed=early,
+                         drain="2050-01-01T00:00:00+00:00",end="2050-01-01T00:10:00+00:00")
+            bind = receipts.binding(trial)
+            job = dict(alpha="new", id="example",role="candidate",state="complete",binding=bind,detail=d,
+                       request=dict(type="REGULAR",settings=settings,regular="rank(close)"),sources=["other"],
+                       requestStartedAt=early,completedAt=early,dispatch=dict(at=early,status=201),simulation="sim",
+                       checks=[dict(path="/alphas/new/check",at=early,status=200,body=d)])
+            self.assertEqual(proof_state(job),"ready")
+            series = pd.Series(np.arange(600),index=pd.bdate_range("2018-01-01",periods=600))
+            evidence = SimpleNamespace(series=lambda a:series,remember_curve=lambda a,r:True)
+            rules = SimpleNamespace(write=write,tools=SimpleNamespace(evidence=evidence))
+            fake = SimpleNamespace(BANK=target, policy=lambda:rules,reserve_transaction=nullcontext,
+                curve=lambda a:True, coexistence_pair=lambda *args:(dict(days=600,r=.1,allowed=True),False),
+                refresh_local_self=lambda r,s:r["researchEvidence"].update(localSelfCheck=dict(result="PASS")))
+            with (patch.object(b,"ROOT",root),patch.object(b,"bank",fake),
+                  patch.object(b,"authorize",return_value=bind), patch.object(receipts,"reserve_transaction",nullcontext)):
+                result = b.admit(folder,job,trial,set(),{"other":other})
+                job["admission"] = dict(status=result)
+                trial["closed"] = b.now()
+                self.assertEqual(receipts.products(root,trial,[job],[])[0]["alpha"],"new")
+
+if __name__ == "__main__":
+    unittest.main()

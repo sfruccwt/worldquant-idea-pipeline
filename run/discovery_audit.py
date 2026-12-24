@@ -1,0 +1,49 @@
+"""Recalculate contribution tables and reconcile a B round without requesting platform data."""
+from collections import Counter
+from pathlib import Path
+import sys
+
+from discovery_book import read, bank
+import numpy as np
+import pandas as pd
+
+
+def audit(folder):
+    jobs = read(folder/"results-state.json")
+    notes = read(folder/"attribution.json")
+    guard = read(folder/"binding.json")
+    checkpoint = read(folder/"checkpoint.json")
+    cleanup = read(folder/"browser-cleanup.json")
+    assert cleanup["closed"] and not cleanup["remaining"] and not checkpoint["inflight"]
+    assert checkpoint["peak"] <= 4 and all(j["binding"] == guard for j in jobs)
+    good = {j["alpha"]:j for j in jobs if j.get("admission",{}).get("status") == "admitted"}
+    assert set(good) == set(notes)
+    print(len(jobs), "jobs",Counter(j.get("stage",j["state"]) for j in jobs))
+    tools = bank.policy().tools
+    for a,j in good.items():
+        note = notes[a]
+        attribution = read(folder/note["evidence"])
+        assert [r["alpha"] for r in attribution["sources"]] == j["sources"]
+        assert attribution["expression"] == j["detail"]["regular"]["code"]
+        assert note["period"] == attribution["period"]
+        panel = pd.read_csv(folder/attribution["daily"],index_col=0,parse_dates=True)
+        panel.columns = panel.columns.astype(str)
+        original = pd.concat([tools.evidence.series(i).rename(i) for i in [a,*j["sources"]]],
+                             axis=1, join="inner").dropna().loc["2014-01-01":"2022-12-30"]
+        pd.testing.assert_frame_equal(panel,original,check_freq=False,check_names=False)
+        assert len(panel) == attribution["days"] and len(panel) >= 500
+        x = np.column_stack([np.ones(len(panel)),panel.iloc[:,1:].values])
+        beta = np.linalg.lstsq(x,panel[a].values,rcond=None)[0]
+        amounts = beta * x.sum(axis=0)
+        np.testing.assert_allclose(amounts,[attribution["unexplained"],*attribution["amounts"]],atol=.01)
+        np.testing.assert_allclose(panel[a].sum(),attribution["total"],atol=.01)
+        np.testing.assert_allclose(sum(attribution["yearly"].values()),amounts.sum(),atol=.01)
+        report = read(folder/("admission-"+a+".json"))
+        pairs = report["pairs"]
+        assert all(p["allowed"] and p["days"] >= 500 for p in pairs)
+        print(a, len(pairs), "pairs", min(p["days"] for p in pairs), "minimum days",
+              note["period"],note["summary"])
+
+
+if __name__ == "__main__":
+    audit(Path(sys.argv[1]))

@@ -13,6 +13,11 @@
 
 /run/*
 !/run/discovery_runtime.py
+!/run/discovery_book.py
+!/run/discovery_search.py
+!/run/discovery_session.py
+!/run/discovery_audit.py
+!/run/test_discovery.py
 !/run/brain_parallel_reserve.py
 !/run/brain_reserve_categories.py
 !/run/brain_formula_preflight.py
