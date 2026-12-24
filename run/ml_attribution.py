@@ -29,7 +29,29 @@ def learned_note(note, frame, meta):
     name = note["sources"][0]["alpha"]
     target = "成交均价涨幅的行业内排名"
     selected_period = ""
-    if meta.get("algorithm") == "cash_events":
+    if meta.get("algorithm") == "event_residual":
+        rule = meta["tree"]["fit"]
+        leaf = rule["leaves"]
+        name_group = "行业" if rule["peer"]=="industry" else "板块"
+        target = "复合收益减"+name_group+"均值后的截面排名"
+        label = (f"大幅修正用 {leaf[1]:.5f}，其余有效修正用 {leaf[0]:.5f}，乘修正方向"
+                 if meta["mode"]=="shape" else "仅在超过分界时取修正方向，其他记零")
+        logic = (f"按 2014 至 2016 年 {rule['events']} 次现金流预期变动的未来方向收益拟合分界 {100*rule['cut']:.3f}%。"
+                 f"{label}，再合计近 {meta['memory']} 个截面。"
+                 f"先按{meta['features']}拟合价格预测，再用预期变动信号拟合价格预测误差。"
+                 f"两次拟合都在已兑现的 {meta['window']} 个截面上，同日股票等权，每日等权，"
+                 f"各自用乘积均值除以列平方均值加 {meta['penalty']:g}。"
+                 "预期变动的斜率允许转为负数，买入两步预测之和高的股票、卖出低的股票，")
+        fixed_rule = "同一价格模型，用全部有效修正的方向合计预测价格残差"
+        note["comparisonType"] = "event_residual_"+meta["mode"]
+        note["stockStudySplit"] = dict(training=spread_stats(delta.loc[:"2016-12-31"]),
+                                       confirmation=spread_stats(delta.loc["2017-01-01":"2018-12-31"]),
+                                       validation=spread_stats(delta.loc["2019-01-01":]))
+        confirm=note["stockStudySplit"]["confirmation"]["total"]/10000
+        later=note["stockStudySplit"]["validation"]["total"]/10000
+        selected_period = (f"2014 至 2016 年用于拟合。2017 至 2018 年差 {confirm:+.2f} 万美元，"
+                           f"2019 至 2022 年差 {later:+.2f} 万美元。")
+    elif meta.get("algorithm") == "cash_events":
         estimated = meta["tree"]["fit"]
         threshold = f"{100*estimated['cut']:.4g}%"
         group = "行业" if estimated["peer"]=="industry" else "板块"

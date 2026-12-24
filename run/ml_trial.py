@@ -7,10 +7,19 @@ import time
 from discovery_book import bank, ev, history, key, read, save
 from discovery_search import detail_key
 from discovery_session import Session, client, connected, epoch, retry, route_attempts
-from ml_forecast import load_rule, proposals, without_events
+from ml_forecast import without_events
+from ml_increment import learned_tree, proposals, without_news
 from ml_prior import contribution, restore_known
 from discovery_runtime import wq_runtime
 from ml_comparison import paired_report
+
+
+def second_reference(spec):
+    if spec["algorithm"]=="event_residual":
+        return without_news(spec)
+    if spec["algorithm"]=="cash_events":
+        return without_events(spec)
+    raise ValueError("Unknown omission comparison")
 
 
 def pace_check(job, step, stamp, deadline=None):
@@ -83,12 +92,12 @@ class PanelTrial(Session):
         if not self.allowed("study"):
             return
         runs = wq_runtime.load()["B"]["history"]
-        origin = load_rule(self.folder.parent, runs)
+        origin = learned_tree(self.folder.parent, runs)
         queued = proposals(self.trial, prior, origin)
         cached = {row["priorControl"]:dict(row["request"], regular=row["controlCode"])
                   for row in queued if row.get("priorControl")}
         for candidate in queued:
-            comp = without_events(candidate["ml"])
+            comp = second_reference(candidate["ml"])
             previous = prior.get(detail_key(comp))
             if previous:
                 cached[previous] = comp
@@ -99,11 +108,7 @@ class PanelTrial(Session):
         if not (self.folder / "search.json").exists():
             save(self.folder / "search.json", plan)
         elif read(self.folder / "search.json") != plan:
-            raise ValueError("Forecast study or opening changed")
-        for candidate in queued:
-            if candidate["ml"]["basis"]=="plain" and candidate["ml"]["pairedStart"]:
-                self.schedule_omission(candidate)
-                break
+            raise ValueError("Event learning source or plans changed")
         for j in self.jobs:
             if j.get("alpha") and j.get("detail"):
                 self.parents[j["alpha"]] = j["detail"]
@@ -127,11 +132,11 @@ class PanelTrial(Session):
     def schedule_omission(self, job):
         spec = job["ml"]
         if not spec["priorExtra"]:
-            self.queue_reference(without_events(spec), "without-" + spec["family"])
+            self.queue_reference(second_reference(spec), "without-" + spec["family"])
 
     def schedule_control(self, job):
         # A paired measurement alone cannot become a product.
-        if not job.get("measureOnly") and job["ml"].get("algorithm")=="cash_events":
+        if (not job.get("measureOnly") or job["ml"].get("fitSingle")) and job["ml"].get("algorithm") in ("event_residual","cash_events"):
             self.schedule_omission(job)
         if not job.get("priorControl"):
             self.queue_reference(dict(job["request"], regular=job["controlCode"]), job["id"])
@@ -223,8 +228,8 @@ class PanelTrial(Session):
                 job.update(stage="unverified_learning", due=0)
                 return
             other = self.initial_id
-            if job.get("ml",{}).get("algorithm")=="cash_events":
-                extra = without_events(job["ml"])
+            if job.get("ml",{}).get("algorithm") in ("event_residual","cash_events"):
+                extra = second_reference(job["ml"])
                 token = detail_key(extra)
                 other = self.baselines.get(token) or job["ml"]["priorExtra"]
                 if not other or not self.get_daily(other):
@@ -241,6 +246,8 @@ class PanelTrial(Session):
                     return
                 if job.get("ml",{}).get("algorithm")=="cash_events":
                     omission["description"] = ("直接跟随修正" if job["ml"]["basis"]=="plain" else "去掉全部现金流修正事件")
+                if job.get("ml",{}).get("algorithm")=="event_residual":
+                    omission["description"] = "去掉全部预期修正后仅用逐日拟合的价格信号"
                 job["omission"] = omission
             job["sources"] = [src]
         step = job["stage"]

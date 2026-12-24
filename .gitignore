@@ -77,6 +77,9 @@
 !/run/ml_forecast.py
 !/run/test_forecast.py
 !/docs/从预期修正的幅度学习股票方向.md
+!/run/ml_increment.py
+!/run/test_increment.py
+!/docs/用现金流修正预测价格模型的误差.md
 !/run/ml_liquid.py
 !/run/test_liquid.py
 !/docs/同时学习期权差和活跃股票的收盘偏离.md
