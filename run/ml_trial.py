@@ -7,7 +7,7 @@ import time
 from discovery_book import bank, ev, history, key, read, save
 from discovery_search import detail_key
 from discovery_session import Session, client, connected, epoch, retry, route_attempts
-from ml_candidates import proposals
+from ml_groups import proposals
 
 
 def pace_check(job, step, stamp):
@@ -33,6 +33,8 @@ def pace_check(job, step, stamp):
     elif stage == "prod" and direct:
         first = epoch(direct[0]["at"])
         job["due"] = max(first+480, stamp+max(60,retry(last)))
+    elif step != stage:
+        job["due"] = max(job.get("due", 0), stamp+max(30,retry(last)))
 
 
 class PanelTrial(Session):
@@ -93,6 +95,8 @@ class PanelTrial(Session):
         j = self.jobs[-1]
         if j.get("control"):
             j["role"] = "control"
+        elif j["state"] == "running" and self.drain - time.time() < 120:
+            self.schedule_control(j)
         if (j.get("dispatch") or {}).get("status") == 429 and j.get("retryCount", 0) < 2:
             new = {k:v for k,v in j.items() if k in ("control","forModel","request","ml","controlCode","priorControl")}
             self.queue.insert(0, dict(new, retryCount=j.get("retryCount", 0)+1))

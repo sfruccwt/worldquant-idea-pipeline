@@ -27,10 +27,19 @@ def learned_note(note, frame, meta):
     p = note["paired"]
     note.update(model=meta, fixedComparison=dict(development=dev, validation=val, total=fit))
     name = note["sources"][0]["alpha"]
+    if "strata" in meta:
+        term = "前两项之和与第三项的交互" if meta["style"] == "cross" else "前两项之和与第三项的差"
+        logic = (f"使用{meta['features']}。按历史{meta['strata']}分两组，"
+                 f"用过去 {meta['window']} 日的已兑现标签拟合三项总分和{term}的系数，")
+        fixed_rule = "三项相加"
+    else:
+        logic = (f"按{meta['features']}，以两列等权同向为先验，"
+                 f"用此前 {meta['window']} 日已兑现标签逐日拟合两列系数，")
+        fixed_rule = "两列相加"
     summary = (
-        f"按{meta['features']}，以两列等权同向为先验，用此前 {meta['window']} 日已兑现标签逐日拟合两列系数，"
+        logic +
         f"预测隔一日起 {meta['horizon']} 天成交均价涨幅的行业内排名。行业内偏多高预测、偏空低预测。"
-        f"同设置固定两列相加的对照 {name} 累计 {p['original']/10000:.2f} 万美元，"
+        f"相同设置下，固定{fixed_rule}的对照 {name} 累计 {p['original']/10000:.2f} 万美元，"
         f"学习版 {note['total']/10000:.2f} 万美元，差 {fit['total']/10000:+.2f} 万美元，"
         f"其中 2020 至 2022 年差 {val['total']/10000:+.2f} 万美元。"
         f"按日盈亏回归，对照的 {note['beta'][0]:.3f} 倍可复现 {note['amounts'][0]/10000:.2f} 万美元，"

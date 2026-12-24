@@ -22,6 +22,9 @@
 !/run/ml_panel.py
 !/run/test_panel.py
 !/run/ml_candidates.py
+!/run/ml_groups.py
+!/run/test_groups.py
+!/docs/分组逐股学习.md
 !/run/ml_trial.py
 !/run/ml_attribution.py
 !/run/test_ml_trial.py
