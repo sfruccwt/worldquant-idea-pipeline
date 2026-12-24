@@ -3,8 +3,8 @@ import unittest
 import numpy as np
 import pandas as pd
 
-from brain_formula_preflight import operator_count
 from discovery_search import detail_key
+from brain_formula_preflight import operator_count
 from ml_attribution import learned_note
 from ml_profile import profiles, profile_score, proposals
 from test_issuer import parse

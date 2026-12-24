@@ -6,9 +6,8 @@ from datetime import datetime
 import numpy as np
 import pandas as pd
 
+from discovery_book import key, scope
 from brain_formula_preflight import local_rejection
-from brain_reserve_categories import scope
-from receipts import key
 
 
 def standardized(values):
