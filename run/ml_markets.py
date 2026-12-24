@@ -51,3 +51,27 @@ def read_scope(folder, binding, allowed, api):
         save(path,data)
         if r.get("status") in (401,403,429):
             break
+
+
+def accounting_fields(folder, binding, regions, allowed, api):
+    """Record only observed market/universe combinations. Keep the current models unchanged."""
+    path = folder / "regional-accounting.json"
+    if path.exists():
+        return
+    record = dict(binding=binding, replies={}, markets={m:{} for m in regions})
+    for field in ("cashflow_op","net_income","assets","sales","debt","anl4_afv4_eps_mean"):
+        if not allowed("study"):
+            return
+        reply = api("/data-fields/"+field)
+        record["replies"][field] = reply
+        data = reply.get("body")
+        if (reply["status"]==200 and isinstance(data,dict) and data.get("id")==field and
+                data.get("type")=="MATRIX"):
+            for row in data.get("data") or []:
+                m = row.get("region")
+                if m in regions and row.get("delay")==1 and regions[m]==row.get("universe"):
+                    info = {k:row.get(k) for k in ("coverage","dateCoverage","universe")}
+                    record["markets"][m][field] = info
+        save(path,record)
+        if reply["status"] not in (200,404):
+            break

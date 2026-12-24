@@ -25,6 +25,9 @@
 !/run/ml_lending.py
 !/run/test_lending.py
 !/docs/借券条件与期权预测.md
+!/run/ml_replication.py
+!/run/test_replication.py
+!/docs/跨市场逐股预测比较.md
 !/run/ml_markets.py
 !/run/test_markets.py
 !/run/ml_branch.py

@@ -13,7 +13,8 @@ from discovery_search import detail_key
 from discovery_session import Session, client, connected, epoch, retry
 from ml_branch import arms as branch_arms, contrasts as branch_contrasts
 from ml_between import arms as between_arms, contrasts as between_contrasts
-from ml_markets import read_scope
+from ml_markets import read_scope, accounting_fields
+from ml_replication import arms as replicate_arms, by_market, contrasts as replicate_contrasts, inventory, markets
 from ml_models import arms as python_arms
 from ml_panel import arms as panel_arms
 from ml_shape import arms as shape_arms, contrasts, direction_arms, direction_contrasts
@@ -55,7 +56,7 @@ def compare(curves):
                      ("conditional", "additive"), ("fixedConditional", "fixedAdditive"),
                      ("interaction", "linear"), ("interaction", "reversal"),
                      ("interaction", "dislocation"), ("linear", "reversal"), ("linear", "dislocation"),
-                     *branch_contrasts(section.columns), *between_contrasts(section.columns),
+                     *replicate_contrasts(section.columns), *branch_contrasts(section.columns), *between_contrasts(section.columns),
                      *contrasts(section.columns), *direction_contrasts(section.columns)]:
             if a in section and b in section:
                 delta = section[a] - section[b]
@@ -74,7 +75,7 @@ class Study(Session):
         self.observe_cycle = observe_cycle
         self.followup = []
         self.next_observation = 0
-        if method not in ("python", "panel", "shape", "direction", "between", "branch"):
+        if method not in ("python", "panel", "shape", "direction", "between", "branch", "replication"):
             raise ValueError("Unknown study")
         prior = read(folder / "design.json")
         if prior and prior.get("method", "python") != method:
@@ -117,15 +118,28 @@ class Study(Session):
     def prepare(self):
         owner = self.startup_get("/users/self")["body"]["id"]
         self.record = history(self.folder, self.startup_get, owner)
-        if self.method == "branch":
+        if self.method in ("branch","replication"):
             read_scope(self.folder, self.binding, self.allowed, client.api)
+        if self.method == "replication":
+            scope = read(self.folder / "regional-scope.json",{})
+            if scope.get("binding")!=self.binding:
+                raise ValueError("Wrong market survey")
+            regions = markets(scope)
+            if len(regions)<2:
+                raise ValueError("No other eligible market in scope")
+            other = inventory(self.folder, self.binding, owner, self.startup_get)
+            if all(v['reply']['status']==200 for v in scope['fields'].values()):
+                accounting_fields(self.folder,self.binding,regions,self.allowed,client.api)
+            self.record = dict(self.record,rows=self.record["rows"]+other["rows"])
         known = {key(d) for d in self.record["rows"]}
         done = {detail_key(j["request"]) for j in self.jobs if j["state"] != "withdrawn"}
         prior = {}
         paired = {"direction":direction_arms, "between":between_arms, "branch":branch_arms}
+        if self.method == "replication":
+            paired[self.method] = lambda: replicate_arms(regions)
         if self.method in paired:
             batch = paired[self.method]()
-            if self.method == "between" and self.observe_cycle:
+            if self.method in ("between","replication") and self.observe_cycle:
                 self.prepare_followup(owner)
             existing = {key(d):d for d in self.record["rows"]
                         if epoch(d["dateCreated"]) < epoch(self.trial["start"])}
@@ -230,7 +244,8 @@ class Study(Session):
                 save(path,reply)
                 curves[arm] = development(reply)
             if curves and self.allowed("study"):
-                save(self.folder / "development.json", dict(binding=self.binding, **compare(curves)))
+                data = dict(regions=by_market(curves,compare)) if self.method=="replication" else compare(curves)
+                save(self.folder / "development.json", dict(binding=self.binding, **data))
 
 
 def main(folder, method="python", observe_cycle=None):
