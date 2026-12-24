@@ -46,6 +46,21 @@ class LabsTests(unittest.TestCase):
         f.arrays["returns"][f.date.year==2023,:]=10
         self.assertEqual(evaluate_panel(*lagged_panel(f)),report)
 
+    def test_aggregate_reconciliation(self):
+        f=Fields()
+        result=evaluate_panel(*lagged_panel(f))
+        frame=pd.DataFrame(**result["byDate"])
+        self.assertTrue((frame["through"]<"2023").all())
+        self.assertEqual(len(frame),result["validationDates"])
+        self.assertEqual(sum(n["count"] for n in result["treeLeaves"]),result["trainPairs"])
+        for method in ("fixed","tree","ridge","trainLeaves"):
+            diff=frame[method+"LongBp"]-frame[method+"ShortBp"]
+            np.testing.assert_allclose(diff,frame[method+"Spread"],atol=2e-6)
+            self.assertAlmostEqual(diff.mean(),result["dateMean"][method+"Spread"],places=3)
+        hi=result["treeHigh"]["id"]
+        self.assertAlmostEqual(result["treeLeaves"][hi]["excessBp"],
+                               result["dateMean"]["trainLeavesLongBp"],places=3)
+
     def test_only_confirmed_inputs_available(self):
         f=Fields()
         f.arrays={k:v for k,v in f.arrays.items() if k in ("volume","returns")}

@@ -177,6 +177,7 @@ def evaluate_panel(features, y, actual, universe, dates, ends, info):
     high = max(model[1],key=lambda l:l["prediction"])
     low = min(model[1],key=lambda l:l["prediction"])
     rows, used, previous = [], [], {}
+    groups = [[] for _ in model[1]]
     liquidity = "dollarVolume" if "dollarVolume" in names else "tradingVolume"
     reference = [k for k in ("pricePressure","optionSpread","cashYield") if k in names] or ["loss3"]
     info.update(reference=reference, liquidity=liquidity)
@@ -190,6 +191,11 @@ def evaluate_panel(features, y, actual, universe, dates, ends, info):
         ids, tree = predict_tree(model,x)
         ref = sum(x[:,names.index(k)] for k in reference)
         base = f[valid].mean()
+        for node in model[1]:
+            take = ids == node["id"]
+            seen = take & valid
+            groups[node["id"]].append((int(take.sum()), int(seen.sum()),
+                                       float(1e4 * (f[seen].mean()-base)) if seen.any() else np.nan))
         results = dict(year=int(dates[i].year),eligible=len(f),labeled=int(valid.sum()))
         liquid = x[:,names.index(liquidity)] > 1/6
         for name,score in [("fixed",ref),("ridge",x@beta),("tree",tree),("trainLeaves",tree)]:
@@ -237,9 +243,26 @@ def evaluate_panel(features, y, actual, universe, dates, ends, info):
         for lag in range(1,min(5,len(arr))):
             ss += 2*(1-lag/5)*(centered[lag:] @ centered[:-lag])
         return round(float(np.sqrt(max(0,ss))/len(arr)),3)
-    means = table.drop(columns="year").mean().round(4)
+    leaf_results = []
+    for node,batch in zip(model[1],groups):
+        raw = pd.DataFrame(batch, columns=["selected","realized","excess"])
+        excess = raw["excess"].dropna()
+        leaf_results.append(dict(node, validationDates=len(excess),
+                                 eligibleMean=round(float(raw["selected"].mean()),2),
+                                 availableMean=round(float(raw["realized"].mean()),2),
+                                 excessBp=round(float(excess.mean()),4) if len(excess) else None,
+                                 seBp=hac4(excess) if len(excess) else None))
+    # This compact table contains no security identifiers, stock-level observations or holdings.
+    columns = ["date","through","eligible","labeled"] + [name+suffix
+               for name in ("fixed","ridge","tree","trainLeaves")
+               for suffix in ("LongBp","ShortBp","Spread","LiquidBp") if name+suffix in table]
+    table["date"] = [str(dates[i].date()) for i in used]
+    table["through"] = [str(ends[i].date()) for i in used]
+    evidence = json.loads(table[columns].to_json(orient="split",index=False,double_precision=7))
+    means = table.drop(columns=["date","through","year"]).mean().round(4)
     means = {k:float(v) for k,v in means.items() if np.isfinite(v)}
     return dict(info=info, trainDates=int(train.sum()), trainPairs=int(fit.sum()),
+                treeLeaves=leaf_results, byDate=evidence,
                 lastTrainLabel=str(ends[train].max().date()), validationDates=len(rows),
                 firstValidation=str(dates[used].min().date()), lastValidationLabel=str(ends[used].max().date()),
                 ridge=dict(zip(names,beta.round(5).tolist())),treeHigh=high,treeLow=low,
