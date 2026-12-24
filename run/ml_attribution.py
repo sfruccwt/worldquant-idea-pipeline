@@ -28,7 +28,18 @@ def learned_note(note, frame, meta):
     note.update(model=meta, fixedComparison=dict(development=dev, validation=val, total=fit))
     name = note["sources"][0]["alpha"]
     target = "成交均价涨幅的行业内排名"
-    if meta.get("algorithm") == "conditional_contrast":
+    if meta.get("algorithm") == "size_tail":
+        is_tail = meta["mode"]=="tails"
+        target = "复合收益进入市值档前后各两成的方向" if is_tail else "复合收益在市值档内的排名"
+        if meta.get("fit")=="gradient":
+            update = "从零权重按逐股分类损失的梯度学习各列权重" if is_tail else "从零权重按逐股平方损失的梯度学习各列权重"
+        else:
+            update = "用两端样本的二阶矩学习两列权重" if is_tail else "用全部样本做两列岭回归"
+        logic = (f"以{meta['features']}的排名减去各自的市值档均值，"
+                 f"用过去 {meta['window']} 行内兑现的逐股标签，每日{update}，")
+        fixed_rule = "相同输入的档内偏离按原方向相加"
+        note["comparisonType"] = "tail_direction" if is_tail else "continuous_order"
+    elif meta.get("algorithm") == "conditional_contrast":
         conditional = meta["mode"]=="adaptive"
         adjustment = f"再按{meta['exposure']}排名连续调整" if conditional else "对所有股票使用同一调整"
         logic = (f"以成交均价相对收盘价的 {meta['priceDays']} 日均值排名和{meta['features']}排名等权作起点，"

@@ -48,6 +48,9 @@
 !/run/ml_shape.py
 !/run/test_shape.py
 !/docs/逐股特征的方向和形状.md
+!/run/ml_tail.py
+!/run/test_tail.py
+!/docs/从强弱股分类到单条预测.md
 !/run/ml_news.py
 !/run/test_news.py
 !/docs/公司信息与未来十日强弱股.md
