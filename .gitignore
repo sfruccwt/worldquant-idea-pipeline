@@ -51,6 +51,10 @@
 !/run/ml_tail.py
 !/run/test_tail.py
 !/docs/从强弱股分类到单条预测.md
+!/run/ml_bridge.py
+!/run/ml_peers.py
+!/run/test_bridge.py
+!/docs/从强弱股分组走到每日持仓.md
 !/run/ml_news.py
 !/run/test_news.py
 !/docs/公司信息与未来十日强弱股.md
