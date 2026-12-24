@@ -77,3 +77,32 @@ def contrasts(columns):
             x,z=family+"_"+a,family+"_"+b
             if x in columns and z in columns:
                 yield x,z
+
+
+def direction_arms():
+    batch = []
+    for family, feature, meaning in [
+        ("interval","avg_vwap_to_last_price_ratio","分时成交均价相对分时最后成交价"),
+        ("half","avg_vwap_last_half / close","后半成交量时段的平均成交均价相对收盘价"),
+        ("close30","vwap_30m_pre_close_2 / close","最后三十分钟成交均价相对收盘价"),
+    ]:
+        raw = f"ts_mean({feature}, 5)"
+        line = curve(raw,5,378,"line")
+        fixed = curve(raw,5,378,"fixed")
+        direction = line.rsplit(";\n",1)[0] + ";\nsign(rightfit - leftfit) * subject"
+        for form, formula in (("reverse",fixed.rsplit(";\n",1)[0]+";\n-subject"),
+                              ("sign",direction), ("line",line), ("fixed",fixed)):
+            req = dict(type="REGULAR",settings=dict(SETTINGS,decay=10),regular=formula)
+            issues = inspect_request(req)["errors"]
+            if issues:
+                raise ValueError(issues)
+            batch.append(dict(arm=family+"_"+form,request=req,characteristic=meaning))
+    return batch
+
+
+def direction_contrasts(columns):
+    for family in ("interval","half","close30"):
+        for a,b in (("line","reverse"),("line","fixed"),("sign","reverse"),("line","sign")):
+            x,z = family+"_"+a,family+"_"+b
+            if x in columns and z in columns:
+                yield x,z

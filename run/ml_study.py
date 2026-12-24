@@ -13,7 +13,7 @@ from discovery_search import detail_key
 from discovery_session import Session, client, connected, epoch, retry
 from ml_models import arms as python_arms
 from ml_panel import arms as panel_arms
-from ml_shape import arms as shape_arms, contrasts
+from ml_shape import arms as shape_arms, contrasts, direction_arms, direction_contrasts
 from ml_attribution import spread_stats
 
 
@@ -52,7 +52,7 @@ def compare(curves):
                      ("conditional", "additive"), ("fixedConditional", "fixedAdditive"),
                      ("interaction", "linear"), ("interaction", "reversal"),
                      ("interaction", "dislocation"), ("linear", "reversal"), ("linear", "dislocation"),
-                     *contrasts(section.columns)]:
+                     *contrasts(section.columns), *direction_contrasts(section.columns)]:
             if a in section and b in section:
                 delta = section[a] - section[b]
                 weeks = delta.resample("W-FRI").sum(min_count=1).dropna()
@@ -67,7 +67,7 @@ class Study(Session):
     def __init__(self, folder, method):
         super().__init__(folder)
         self.method = method
-        if method not in ("python", "panel", "shape"):
+        if method not in ("python", "panel", "shape", "direction"):
             raise ValueError("Unknown study")
         prior = read(folder / "design.json")
         if prior and prior.get("method", "python") != method:
@@ -78,13 +78,22 @@ class Study(Session):
         self.record = history(self.folder, self.startup_get, owner)
         known = {key(d) for d in self.record["rows"]}
         done = {detail_key(j["request"]) for j in self.jobs if j["state"] != "withdrawn"}
-        if self.method == "shape":
+        prior = {}
+        if self.method == "direction":
+            batch = direction_arms()
+            existing = {key(d):d for d in self.record["rows"]
+                        if epoch(d["dateCreated"]) < epoch(self.trial["start"])}
+            for item in batch:
+                match = existing.get(detail_key(item["request"]))
+                if match and match["regular"]["code"] == item["request"]["regular"]:
+                    prior[item["arm"]] = match["id"]
+        elif self.method == "shape":
             batch = shape_arms(self.trial)
         else:
             batch = panel_arms() if self.method == "panel" else python_arms()
         self.queue = [item for item in batch if detail_key(item["request"]) not in known | done]
         if not (self.folder / "design.json").exists():
-            save(self.folder / "design.json", dict(binding=self.binding, method=self.method, arms=batch,
+            save(self.folder / "design.json", dict(binding=self.binding, method=self.method, arms=batch, references=prior,
                                                     testFrom="2023-01-01", validationFrom="2020-01-01", start=now()))
 
     def settle(self, job):
@@ -162,7 +171,17 @@ class Study(Session):
         if not self.paused and self.allowed("study"):
             curves = {j["arm"]: development(read(self.folder / "daily-pnl" / (j["alpha"] + ".json")))
                       for j in self.jobs if j.get("stage") == "measured"}
-            if curves:
+            for arm,a in read(self.folder / "design.json").get("references",{}).items():
+                if not self.allowed("study"):
+                    return
+                reply = self.startup_get(f"/alphas/{a}/recordsets/daily-pnl")
+                if reply.get("status") != 200 or not (reply.get("body") or {}).get("records"):
+                    continue
+                path = self.folder / "daily-pnl" / (a + ".json")
+                path.parent.mkdir(exist_ok=True)
+                save(path,reply)
+                curves[arm] = development(reply)
+            if curves and self.allowed("study"):
                 save(self.folder / "development.json", dict(binding=self.binding, **compare(curves)))
 
 

@@ -2,6 +2,10 @@
 
 现行路线自 2026 年 12 月 24 日 B4 结清后启用。每个信号都须说明模型从当时可用的逐股数据中学到了什么，如何改变买卖排序，在哪些时期与股票池内有证据支持。按[研究目标](docs/机器学习研究目标.md)和[接续说明](docs/接续.md)执行。运行记录与成品归因保存在本机。
 
+## ML8 · 方向与幅度的贡献
+
+用[分时价格专项](docs/逐股特征的方向和形状.md)检验固定反向、只学方向和完整直线。领单后运行 `python -B -X utf8 pipelines/discovery/run/ml_study.py output/<folder> direction`。
+
 ## ML7 · 逐股特征的方向和形状
 
 比较[固定方向、逐日学习的直线与折线](docs/逐股特征的方向和形状.md)。新领单后在主项目根目录运行 `python -B -X utf8 pipelines/discovery/run/ml_study.py output/<folder> shape`。

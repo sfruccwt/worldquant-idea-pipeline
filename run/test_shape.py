@@ -3,7 +3,7 @@ import unittest
 import numpy as np
 import pandas as pd
 
-from ml_shape import inputs, curve, arms, contrasts
+from ml_shape import inputs, curve, arms, contrasts, direction_arms, direction_contrasts
 from ml_panel import inspect_request, SETTINGS
 from ml_study import compare
 
@@ -19,7 +19,7 @@ def simulate(expr, stock, vwap):
     env = dict(feature=stock, vwap=vwap, industry=0, rank=rank, abs=abs,
                winsorize=clip_sd,group_neutralize=lambda x,_:x.sub(x.mean(axis=1),axis=0),
                ts_mean=lambda x,n:x.rolling(n,min_periods=1).mean(),
-               normalize=lambda x:x.sub(x.mean(axis=1),axis=0), group_rank=lambda x,_:rank(x),
+               normalize=lambda x:x.sub(x.mean(axis=1),axis=0), group_rank=lambda x,_:rank(x),sign=np.sign,
                ts_delay=lambda x,n:x.shift(n))
     statements=expr.split(";\n")
     for row in statements[:-1]:
@@ -65,6 +65,21 @@ class ShapeTests(unittest.TestCase):
         fixed=simulate(curve("feature",1,60,"fixed"),x,vwap)
         self.assertGreater(shape.iloc[-1].corr(win.iloc[-1]),.999)
         self.assertLess(abs(fixed.iloc[-1].corr(win.iloc[-1])),1e-8)
+
+    def test_direction_arms(self):
+        batch = direction_arms()
+        self.assertEqual(len(batch),12)
+        codes = {item["arm"]:item["request"]["regular"] for item in batch}
+        self.assertEqual(len(set(codes.values())),12)
+        self.assertEqual(len(list(direction_contrasts(codes))),12)
+        x = pd.DataFrame(np.random.default_rng(234).normal(size=(100,41)))
+        price = (1-.03*rank(x).shift(6).fillna(0)).cumprod(axis=0)
+        raw = "ts_mean(avg_vwap_to_last_price_ratio, 5)"
+        got = {k:simulate(code.replace(raw,"feature"),x,price).iloc[-1]
+               for k,code in codes.items() if k.startswith("interval_")}
+        np.testing.assert_allclose(got["interval_fixed"],-got["interval_reverse"])
+        np.testing.assert_allclose(got["interval_sign"],got["interval_reverse"])
+        self.assertLess(got["interval_line"].corr(got["interval_fixed"]),-.999)
 
     def test_all_arms_and_pairing(self):
         for entries in inputs().values():
