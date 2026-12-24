@@ -42,26 +42,37 @@ def calendar_matrix(pnl, dates):
     return panel.fillna(0.).to_numpy().T
 
 
+def source_code(d, base, cutoff, limit=LIMIT - 5):
+    """Use formula and development metadata without inspecting performance on Test."""
+    s = d.get("settings") or {}
+    if (not scope(s) or d.get("type") != "REGULAR" or s.get("universe") != base["universe"]
+            or s.get("nanHandling") != base["nanHandling"] or s.get("pasteurization") != base["pasteurization"]
+            or s.get("maxTrade") != "OFF" or s.get("maxPosition") != "OFF"
+            or s.get("testPeriod") not in ("P1Y", "P1Y0M0D")):
+        return
+    code = d["regular"]["code"]
+    train = d.get("train") or {}
+    if (not code or "//" in code or "/*" in code
+            or (d.get("test") or {}).get("startDate", "2022-12-31") <= cutoff
+            or not 0 < (train.get("turnover") or 0) <= .72):
+        return
+    n = operator_count(code)
+    if 1 <= n <= limit:
+        return code, n
+
+
 def controls(details, paths, base, cutoff):
     """Only the development window and metadata enter the forecast."""
     rows = []
     for d in details:
-        s = d.get("settings") or {}
-        if (not scope(s) or d.get("type") != "REGULAR" or s.get("universe") != base["universe"]
-                or s.get("nanHandling") != base["nanHandling"] or s.get("pasteurization") != base["pasteurization"]
-                or s.get("maxTrade") != "OFF" or s.get("maxPosition") != "OFF"
-                or s.get("testPeriod") not in ("P1Y", "P1Y0M0D")):
-            continue
-        code = d["regular"]["code"]
         alpha = d["id"]
-        train = d.get("train") or {}
-        if (alpha not in paths or not code or "//" in code or "/*" in code
-                or (d.get("test") or {}).get("startDate", "2022-12-31") <= cutoff
-                or not 0 < (train.get("turnover") or 0) <= .72):
+        if alpha not in paths:
             continue
-        n = operator_count(code)
-        if not 1 <= n <= LIMIT - 5:
+        info = source_code(d, base, cutoff)
+        if not info:
             continue
+        code, n = info
+        s, train = d["settings"], d["train"]
         pnl = paths[alpha].loc[:cutoff]
         if len(pnl) < 1800 or not pnl.std() > 0:
             continue
