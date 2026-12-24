@@ -29,7 +29,22 @@ def learned_note(note, frame, meta):
     name = note["sources"][0]["alpha"]
     target = "成交均价涨幅的行业内排名"
     selected_period = ""
-    if meta.get("algorithm") == "peer_path":
+    if meta.get("algorithm") == "liquid_condition":
+        group = meta["historyGroup"]
+        logic = ("起始分数反映同档内异常成交与收盘偏离、期权差与近期波动的交互。"
+                 f"新列为{meta['features']}，两项均用居中排名。"
+                 f"每只股票按各历史日的{group}四分位找到同类公司，"
+                 f"对当天同组股票等权，再对过去 {meta['window']} 个截面等权。"
+                 f"用新列和预测误差的乘积均值除以新列平方均值加 {meta['penalty']:g}，得到斜率。"
+                 "当日斜率为正时，偏向看涨相对偏贵、收盘较弱的股票，斜率为负时方向反过来。"
+                 "将斜率乘新列加到起始分数上，")
+        fixed_rule = f"把新列斜率固定为 {meta['controlSlope']:+g}"
+        note["comparisonType"] = "liquid_condition_"+meta["mode"]
+        earlier = spread_stats(delta.loc[:"2018-12-31"])
+        later = spread_stats(delta.loc["2019-01-01":])
+        note["stockStudySplit"] = dict(selection=earlier,validation=later)
+        selected_period = f"按逐股研究的验证期，2019 至 2022 年差 {later['total']/10000:+.2f} 万美元。"
+    elif meta.get("algorithm") == "peer_path":
         group = meta["historyGroup"]
         cohort = (f"只用该股在各历史日所属的{group}四分位组" if meta["mode"]=="peer" else "用每天的全池股票")
         logic = ("在价格偏离、期权差和现金流收益率排名之和相近的股票内，"
