@@ -50,6 +50,10 @@ def source_code(d, base, cutoff, limit=LIMIT - 5):
             or s.get("maxTrade") != "OFF" or s.get("maxPosition") != "OFF"
             or s.get("testPeriod") not in ("P1Y", "P1Y0M0D")):
         return
+    # A surrounding zscore cannot fix incompatible units inside the source expression.
+    if any(c.get("name") == "UNITS" and c.get("result") in ("WARNING", "FAIL")
+           for c in (d.get("is") or {}).get("checks") or []):
+        return
     code = d["regular"]["code"]
     train = d.get("train") or {}
     if (not code or "//" in code or "/*" in code

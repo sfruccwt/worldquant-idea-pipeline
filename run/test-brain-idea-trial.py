@@ -41,6 +41,45 @@ def blank(t=0, prod=False):
 
 
 class Checks(unittest.TestCase):
+    def test_one_report_replaces_a_late_blank_production_poll(self):
+        history = [blank(), blank(40, prod=True),
+                   dict(at=at(320), status=200, response=report(320), verdicts={PC: "PENDING"}),
+                   blank(490, prod=True)]
+        row = dict(alpha="example", checkHistory=history)
+        def paths(t, allowed=True):
+            now = checks.queue.seconds(at(t))
+            return [url for _, due, url in checks.routes(row, now, "PENDING", allowed) if due <= now]
+        full = checks.evidence.path("example", "check")
+        prod = checks.evidence.path("example", PC)
+        self.assertEqual(paths(639), [])
+        self.assertEqual(paths(640, False), [prod])
+        self.assertEqual(paths(640), [full])
+        history[-1]["retryAfter"] = 180
+        self.assertEqual(paths(669), [])
+        self.assertEqual(paths(670), [full])
+        history.append(dict(at=at(670), status=200, response=report(670), retryAfter=340))
+        self.assertEqual(paths(1009), [])
+        self.assertEqual(paths(1010), [prod])
+        history.append(blank(1011, prod=True))
+        self.assertEqual(paths(1311), [prod])
+
+    def test_a_reread_needs_a_post_report_blank_and_cannot_hide_a_fail(self):
+        history = [blank(0, prod=True), blank(300, prod=True),
+                   dict(at=at(600), status=200, response=report(600), verdicts={PC: "PENDING"})]
+        row = dict(alpha="example", checkHistory=history)
+        now = checks.queue.seconds(at(930))
+        self.assertEqual([url for _, due, url in checks.routes(row, now) if due <= now],
+                         [checks.evidence.path("example", PC)])
+        history.append(blank(930, prod=True))
+        response = report(1280, pc="FAIL")
+        row["advisorPath"] = checks.evidence.path("example", "check")
+        result, raw = checks.next_review(row, lambda url: response)
+        self.assertEqual(result["state"], "rejected")
+        self.assertIs(response, raw)
+        history.append(dict(at=at(1280), status=200, response=response))
+        proof = checks.assess("example", [h["response"] for h in history] + [direct(t=1350)])
+        self.assertEqual(proof["state"], "rejected")
+
     def test_never_approve_without_diversity_production_and_local_pairs(self):
         for receipts in ([direct()], [report()], [report(dd="ERROR"), direct()],
                          [report(), dict(direct(), path="/alphas/other/correlations/prod")]):
@@ -473,6 +512,21 @@ class TrialIntegration(unittest.TestCase):
 
 
 class Selection(unittest.TestCase):
+    def test_source_rejects_inherited_unit_conflicts_only(self):
+        from brain_idea_search import source_code
+        settings = dict(universe="TOP3000", instrumentType="EQUITY", region="USA", delay=1,
+                        testPeriod="P1Y", maxTrade="OFF", maxPosition="OFF", simulationMode="FULL",
+                        nanHandling="OFF", pasteurization="ON", **checks.rules.WINDOW)
+        source = dict(type="REGULAR", settings=settings, regular={"code":"rank(close)"},
+                      train=dict(turnover=.14))
+        def eligible(*flags):
+            info = {"sharpe": -1., "checks": [dict(name=k, result=v) for k, v in flags]}
+            return source_code({**source, "is":info}, settings, "2022-12-30")
+        self.assertEqual(eligible(), ("rank(close)", 1))
+        self.assertEqual(eligible(("UNITS", "PASS"), ("CLUSTER_TEST", "WARNING")), eligible())
+        self.assertIsNone(eligible(("UNITS", "WARNING")))
+        self.assertIsNone(eligible(("UNITS", "FAIL")))
+
     def test_local_names_do_not_collide(self):
         from brain_idea_search import combine
         from brain_formula_preflight import input_names, inspect_request

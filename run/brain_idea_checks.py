@@ -68,7 +68,7 @@ def record(alpha, proof, pairs):
                 localSelfCheck=local, submissionVerified=True)
 
 
-def routes(row, now, last_report=None):
+def routes(row, now, last_report=None, allow_refresh=True):
     """One production request can run alongside an accepted, unfinished report."""
     alpha = row["alpha"]
     history = row.get("checkHistory", [])
@@ -111,6 +111,19 @@ def routes(row, now, last_report=None):
     else:
         delay = 120
     due = queue.seconds(last["at"]) + max(delay, last.get("retryAfter") or 0)
+    # Recheck one previously pending report in place of a repeated blank production query.
+    if target == prod and queue.blank(last) and len(blanks) >= 2:
+        reports = [h for h in history if h["response"].get("path") == report]
+        first = next((h for h in reports if evidence.rows_of(alpha, h["response"])), None)
+        if first and queue.seconds(last["at"]) > queue.seconds(first["at"]):
+            reread = reports[-1]
+            if reread is not first:
+                due = max(due, queue.seconds(reread["at"]) + max(300, reread.get("retryAfter") or 0))
+            elif allow_refresh:
+                refresh_at = max(due, queue.seconds(first["at"]) + max(310, first.get("retryAfter") or 0))
+                if now >= refresh_at:
+                    yield -2, refresh_at, report
+                    return
     if now >= due:
         order = -2 if started else 0
         # A late first success after throttling can expire before the next recovery probe.
@@ -204,7 +217,8 @@ def choose(jobs, now, deadline=float("inf")):
             continue
         choices = first_measurement(row, health, now, deadline)
         if choices is None:
-            choices = routes(row, now, health["latestReport"])
+            allow_refresh = len(waiting) < health["newLimit"] and not health["consecutiveThrottles"]
+            choices = routes(row, now, health["latestReport"], allow_refresh)
         for order, due, url in choices:
             if (url and url.endswith("/check") and row["id"] not in waiting
                     and (len(waiting) >= health["newLimit"] or waiting and health["consecutiveThrottles"])
