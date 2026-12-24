@@ -68,8 +68,12 @@ def record(alpha, proof, pairs):
                 localSelfCheck=local, submissionVerified=True)
 
 
-def routes(row, now, last_report=None, allow_refresh=True):
-    """One production request can run alongside an accepted, unfinished report."""
+FIRST_REPORT = 310
+DURING_DELAY = 165
+
+
+def routes(row, now, *, allow_refresh=True):
+    """Collect complete reports first. Limit direct probes when the service is silent."""
     alpha = row["alpha"]
     history = row.get("checkHistory", [])
     report = evidence.path(alpha, "check")
@@ -78,59 +82,54 @@ def routes(row, now, last_report=None, allow_refresh=True):
     if proof["state"] != "pending":
         yield -3, 0, None
         return
-    target = proof["next"]
-    events = [h for h in history if h["response"].get("path") == target]
-    if not events:
-        if target == prod:
-            yield -1, queue.seconds(history[-1]["at"]) + GAP, prod
-        else:
-            yield 1, queue.seconds(row["economicReview"]["reviewedAt"]), report
+    reports = [h for h in history if h["response"].get("path") == report]
+    singles = [h for h in history if h["response"].get("path") == prod]
+    if not reports:
+        yield 1, queue.seconds(row["economicReview"]["reviewedAt"]), report
         return
-    last = events[-1]
-    overlap = last_report not in ("PASS", "FAIL")
-    if (overlap and target == report and queue.blank(last)
-            and not any(h["response"].get("path") == prod for h in history)
-            and not any(evidence.rows_of(alpha, h["response"]) for h in events)):
-        available = queue.seconds(last["at"]) + max(GAP, last.get("retryAfter") or 0)
-        if now >= available:
-            yield -1, available, prod
-    blanks = [h for h in events if queue.blank(h)]
-    started = any(h.get("status") == 200 for h in events)
-    if last.get("status") == 429:
-        delay = 60
-    elif target == report and queue.blank(last):
-        if len(blanks) == 1:
-            delay = 310 if last_report in ("PENDING", "ERROR") else 120
-        elif len(blanks) == 2:
-            age = queue.seconds(last["at"]) - queue.seconds(blanks[0]["at"])
-            delay = max(120, 310 - age)
+    last = reports[-1]
+    prior = queue.seconds(last["at"])
+    accepted = [e for e in reports if e["status"] == 200]
+    if not accepted:
+        delay = max(60, last.get("retryAfter") or 0)
+        started = row.get("advisorStarted")
+        order = 2 if started is not None and now + FIRST_REPORT >= started + BUDGET else 0
+        yield order, prior + delay, report
+        return
+    first = accepted[0]
+    start = queue.seconds(first["at"])
+    full = next((e for e in reports if evidence.rows_of(alpha, e["response"])), None)
+    measured = next((e for e in singles if evidence.value_of(alpha, PC, e["response"]) is not None), None)
+    if proof["next"] == report:
+        if last["status"] == 429:
+            delay = 60
+        elif full or len(accepted) == 1:
+            delay = FIRST_REPORT
         else:
-            delay = 300
-    elif target == prod:
-        delay = 60 if len(blanks) <= 1 else 150 if len(blanks) == 2 else 300
-    else:
-        delay = 120
-    due = queue.seconds(last["at"]) + max(delay, last.get("retryAfter") or 0)
-    # Recheck one previously pending report in place of a repeated blank production query.
-    if target == prod and queue.blank(last) and len(blanks) >= 2:
-        reports = [h for h in history if h["response"].get("path") == report]
-        first = next((h for h in reports if evidence.rows_of(alpha, h["response"])), None)
-        if first and queue.seconds(last["at"]) > queue.seconds(first["at"]):
-            reread = reports[-1]
-            if reread is not first:
-                due = max(due, queue.seconds(reread["at"]) + max(300, reread.get("retryAfter") or 0))
-            elif allow_refresh:
-                refresh_at = max(due, queue.seconds(first["at"]) + max(310, first.get("retryAfter") or 0))
-                if now >= refresh_at:
-                    yield -2, refresh_at, report
-                    return
-    if now >= due:
-        order = -2 if started else 0
-        # A late first success after throttling can expire before the next recovery probe.
-        if not started and target == report and row.get("advisorStarted") is not None:
-            if now + 300 >= row["advisorStarted"] + BUDGET:
-                order = 2
-        yield order, due, target
+            delay = 150 if len(accepted) == 2 else 300
+        if not full or allow_refresh:
+            yield -2, prior + max(delay, last.get("retryAfter") or 0), report
+        if measured or full or not queue.blank(last):
+            return
+    arm = (reports[0].get("schedule") or {}).get("productionStart")
+    if not singles:
+        if full:
+            yield -1, prior + max(GAP, last.get("retryAfter") or 0), prod
+        elif arm == "during":
+            yield 0, start + max(DURING_DELAY, first.get("retryAfter") or 0), prod
+        return
+    direct = singles[-1]
+    then = queue.seconds(direct["at"])
+    retry = max(GAP, direct.get("retryAfter") or 0)
+    if direct["status"] == 429:
+        yield 0, then + max(60, retry), prod
+        return
+    blanks = [e for e in singles if queue.blank(e)]
+    if len(blanks) <= 1:
+        yield -1, then + retry, prod
+    elif full and len(blanks) == 2:
+        after = max(then + max(retry, 300), queue.seconds(full["at"]) + GAP)
+        yield 2, after, prod
 
 
 def check_health(jobs, now):
@@ -149,59 +148,15 @@ def check_health(jobs, now):
     health["recentStarts"] = sum(fresh and event.get("status") == 200 and t > now - 300
                                  for t, _, event, fresh in events)
     health["consecutiveThrottles"] = limited
-    first_reports = {}
-    for _, key, event, _ in events:
-        if PC in (event.get("verdicts") or {}):
-            first_reports.setdefault(key, event["verdicts"][PC])
-    # A report obtained after production was measured cannot establish how quickly a cold report returns.
-    early = {r["alpha"] for r in jobs if r.get("alpha") and r.get("checkHistory")
-             and r["checkHistory"][0]["response"].get("path") == evidence.path(r["alpha"], PC)}
-    health["latestReport"] = next((first_reports[k] for k in reversed(first_reports) if k not in early), None)
     return health
-
-
-def first_measurement(row, health, now, deadline):
-    """When the report stalls, give production a head start before requesting a report."""
-    alpha = row["alpha"]
-    prod = evidence.path(alpha, PC)
-    report = evidence.path(alpha, "check")
-    history = row.get("checkHistory", [])
-    if any(h["response"].get("path") == report for h in history):
-        return
-    latest = health["latestReport"]
-    started = [h for h in history if h["status"] == 200]
-    if not history:
-        if ((latest in ("PENDING", "ERROR") or latest is None and health["recentStarts"] > 0)
-                and now + 540 + 310 + 2 * GAP < deadline):
-            return [(1, queue.seconds(row["economicReview"]["reviewedAt"]), prod)]
-        return
-    last = history[-1]
-    prior = queue.seconds(last["at"])
-    retry = max(GAP, last.get("retryAfter") or 0)
-    if not started or last["status"] == 429:
-        return [(0, prior + max(60, retry), report)]
-    ready = evidence.value_of(alpha, PC, last["response"]) is not None
-    first = queue.seconds(started[0]["at"])
-    if (ready or now + 310 + 2 * GAP >= deadline or latest in ("PASS", "FAIL")
-            or prior - first >= 540):
-        return [(-2, prior + retry, report)]
-    early = (started[0].get("schedule") or {}).get("firstLook") == "early"
-    if early and len(started) == 1 and queue.blank(last) and now < first + 90 and retry < 90:
-        return [(-1, first + retry, prod)]
-    waits = [90, 310, 540]
-    if latest in ("PENDING", "ERROR"):
-        waits = [540]
-    elif early and len(started) > 1:
-        waits = [310, 540]
-    target = next(age for age in waits if age > prior - first)
-    return [(-1, max(first + target, prior + retry), prod)]
 
 
 def choose(jobs, now, deadline=float("inf")):
     health = check_health(jobs, now)
-    if now < health["nextProbeAt"]:
+    if now >= deadline or now < health["nextProbeAt"]:
         return
-    active = [row for row in jobs if queue.can_probe(row)]
+    active = [row for row in jobs if queue.can_probe(row)
+              and (row.get("advisorStarted") is None or now < row["advisorStarted"] + BUDGET)]
     waiting = set()
     for row in active:
         report = evidence.path(row["alpha"], "check")
@@ -212,24 +167,15 @@ def choose(jobs, now, deadline=float("inf")):
     limit = len(waiting) >= health["newLimit"] or health["recentStarts"] >= health["newLimit"]
     limit = limit or (health["consecutiveThrottles"] > 0 and bool(waiting))
     # Reserve the time to read a new report before the trial closes.
-    first_wait = 310 if health["latestReport"] in ("PENDING", "ERROR") else 120
-    limit = limit or now + first_wait + GAP >= deadline
+    limit = limit or now + FIRST_REPORT + GAP >= deadline
     options = []
     for row in active:
         if now < row.get("checkDue", 0):
             continue
         if limit and row["id"] not in waiting and queue.fresh(row, now):
             continue
-        choices = first_measurement(row, health, now, deadline)
-        if choices is None:
-            allow_refresh = len(waiting) < health["newLimit"] and not health["consecutiveThrottles"]
-            choices = routes(row, now, health["latestReport"], allow_refresh)
-        for order, due, url in choices:
-            if (url and url.endswith("/check") and row["id"] not in waiting
-                    and (len(waiting) >= health["newLimit"] or waiting and health["consecutiveThrottles"])
-                    and not any(h.get("status") == 200 and h["response"].get("path") == url
-                                for h in row.get("checkHistory", []))):
-                continue
+        allow_refresh = len(waiting) < health["newLimit"] and not health["consecutiveThrottles"]
+        for order, due, url in routes(row, now, allow_refresh=allow_refresh):
             if due <= now:
                 quality = queue.score(row)[:2] if not row.get("checkHistory") else (0, 0)
                 options.append((order, quality, due, row["id"], url, row))
@@ -237,13 +183,12 @@ def choose(jobs, now, deadline=float("inf")):
         order, _, due, _, url, row = min(options)
         row["advisorPath"] = url
         row["advisorSchedule"] = dict(route=url, due=due, priority=order, selected=now)
-        if not row.get("checkHistory") and url == evidence.path(row["alpha"], PC):
-            # Assign before seeing this reply. Preserve the arm across restarts and missed windows.
-            index = sum(1 for j in jobs if j.get("checkHistory") and
-                        (j["checkHistory"][0].get("schedule") or {}).get("firstLook"))
+        if not row.get("checkHistory") and url:
+            index = sum(bool(j.get("checkHistory")) for j in jobs)
             cycle = (row.get("binding") or {}).get("cycle", 0)
-            early = (index + index // 2 + cycle) % 2 == 0
-            row["advisorSchedule"].update(firstLook="early" if early else "usual", pair=index // 2 + 1)
+            during = (index + index // 2 + cycle) % 2 == 0
+            row["advisorSchedule"].update(productionStart="during" if during else "after",
+                                          pair=index // 2 + 1)
         return row
 
 

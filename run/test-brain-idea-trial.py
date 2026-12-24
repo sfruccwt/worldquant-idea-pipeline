@@ -41,85 +41,67 @@ def blank(t=0, prod=False):
 
 
 class Checks(unittest.TestCase):
-    def test_assign_one_early_look_per_pair_before_the_first_response(self):
+    def test_first_request_is_always_a_report_with_one_arm_per_pair(self):
         start = checks.queue.seconds(at(0))
-        for cycle, expected in [(8, ["early", "usual", "usual", "early"]),
-                                (9, ["usual", "early", "early", "usual"])]:
-            old = dict(id="old", alpha="example", admission={"status": "advisor_deferred"},
-                       checkHistory=[blank(), dict(at=at(310), status=200, response=report(),
-                                                   verdicts={PC:"PENDING"})])
-            jobs = [old]
+        for cycle, expected in [(8, ["during", "after", "after", "during"]),
+                                (9, ["after", "during", "during", "after"])]:
+            jobs = []
             for i, arm in enumerate(expected):
                 alpha = str(i)
-                row = dict(id=alpha, alpha=alpha, binding={"cycle":cycle}, checkHistory=[],
+                row = dict(id=alpha, alpha=alpha, binding={"cycle": cycle}, checkHistory=[],
                            admission=dict(status="pending", coexistenceChecked=True),
-                           economicReview={"reviewedAt": at(0)}, detail={"is":dict(sharpe=2.1)})
+                           economicReview={"reviewedAt": at(0)}, detail={"is": dict(sharpe=2.1)})
                 jobs.append(row)
-                t = 312 + i*302
+                t = 312 + i * 302
                 self.assertIs(checks.choose(jobs, start + t), row)
                 schedule = row.pop("advisorSchedule")
-                self.assertEqual(schedule["route"], checks.evidence.path(alpha, PC))
-                self.assertEqual((schedule["pair"], schedule["firstLook"]), (1 + i//2, arm))
-                event = dict(blank(t, prod=True), schedule=schedule)
+                self.assertEqual(schedule["route"], checks.evidence.path(alpha, "check"))
+                self.assertEqual((schedule["pair"], schedule["productionStart"]), (1 + i//2, arm))
+                event = dict(blank(t), schedule=schedule)
                 event["response"]["path"] = schedule["route"]
                 row["checkHistory"].append(event)
                 row["admission"]["status"] = "advisor_deferred"
 
-    def test_early_look_yields_to_report_retry_and_missed_slot(self):
-        start = checks.queue.seconds(at(0))
-        event = dict(blank(0, prod=True), schedule={"firstLook":"early","pair":1})
-        row = dict(alpha="example", checkHistory=[event])
-        def paths(t, latest="PENDING", remaining=1800):
-            now = start+t
-            return [url for _, due, url in checks.first_measurement(
-                row, {"latestReport":latest}, now, now + remaining) if due<=now]
-        prod = checks.evidence.path("example", PC)
-        full = checks.evidence.path("example", "check")
-        self.assertEqual(paths(29), [])
-        self.assertEqual(paths(30), [prod])
-        self.assertEqual(paths(90), [])
-        self.assertEqual(paths(31, "PASS"), [full])
-        self.assertEqual(paths(31, remaining=300), [full])
-        event["retryAfter"] = 65
-        self.assertEqual(paths(64), [])
-        self.assertEqual(paths(65), [prod])
-        event["retryAfter"] = 105
-        self.assertEqual(paths(105), [])
-        self.assertEqual(paths(540), [prod])
-        event["retryAfter"] = 0
-        row["checkHistory"].append(blank(34, prod=True))
-        self.assertEqual(paths(90, None), [])
-        self.assertEqual(paths(310, None), [prod])
-        self.assertEqual(paths(539), [])
-        self.assertEqual(paths(540), [prod])
-        row["checkHistory"][-1] = dict(status=200, at=at(34), response=direct(34))
-        self.assertEqual(paths(63), [])
-        self.assertEqual(paths(64), [full])
-
-    def test_one_report_replaces_a_late_blank_production_poll(self):
-        history = [blank(), blank(40, prod=True),
-                   dict(at=at(320), status=200, response=report(320), verdicts={PC: "PENDING"}),
-                   blank(490, prod=True)]
+    def paths(self, history, t, allow=True):
         row = dict(alpha="example", checkHistory=history)
-        def paths(t, allowed=True):
-            now = checks.queue.seconds(at(t))
-            return [url for _, due, url in checks.routes(row, now, "PENDING", allowed) if due <= now]
-        full = checks.evidence.path("example", "check")
-        prod = checks.evidence.path("example", PC)
-        self.assertEqual(paths(639), [])
-        self.assertEqual(paths(640, False), [prod])
-        self.assertEqual(paths(640), [full])
-        history[-1]["retryAfter"] = 180
-        self.assertEqual(paths(669), [])
-        self.assertEqual(paths(670), [full])
-        history.append(dict(at=at(670), status=200, response=report(670), retryAfter=340))
-        self.assertEqual(paths(1009), [])
-        self.assertEqual(paths(1010), [prod])
-        history.append(blank(1011, prod=True))
-        self.assertEqual(paths(1311), [prod])
+        now = checks.queue.seconds(at(t))
+        return [url for _, due, url in checks.routes(row, now, allow_refresh=allow) if due <= now]
 
-    def test_a_reread_needs_a_post_report_blank_and_cannot_hide_a_fail(self):
-        history = [blank(0, prod=True), blank(300, prod=True),
+    def test_early_direct_after_the_first_accepted_report_request(self):
+        prod = checks.evidence.path("example", PC)
+        full = checks.evidence.path("example", "check")
+        first = dict(blank(), schedule={"productionStart": "during", "pair": 1})
+        history = [first]
+        self.assertEqual(self.paths(history, 164), [])
+        self.assertEqual(self.paths(history, 165), [prod])
+        first["retryAfter"] = 180
+        self.assertEqual(self.paths(history, 179), [])
+        self.assertEqual(self.paths(history, 180), [prod])
+        history.append(blank(180, prod=True))
+        self.assertEqual(self.paths(history, 209), [])
+        self.assertEqual(self.paths(history, 210), [prod])
+        history.append(blank(211, prod=True))
+        self.assertEqual(self.paths(history, 309), [])
+        self.assertEqual(self.paths(history, 310), [full])
+        history.append(blank(311))
+        self.assertEqual(self.paths(history, 460), [])
+        self.assertEqual(self.paths(history, 461), [full])
+        history.append(blank(462))
+        self.assertEqual(self.paths(history, 761), [])
+        self.assertEqual(self.paths(history, 762), [full])
+
+    def test_at_most_three_blank_direct_observations_without_an_extra_report(self):
+        prod = checks.evidence.path("example", PC)
+        history = [blank(), blank(170, prod=True), blank(202, prod=True)]
+        self.assertNotIn(prod, self.paths(history, 900))
+        history.append(dict(at=at(520), status=200, response=report(520), verdicts={PC: "PENDING"}))
+        self.assertEqual(self.paths(history, 549), [])
+        self.assertEqual(self.paths(history, 550), [prod])
+        history.append(blank(551, prod=True))
+        self.assertEqual(self.paths(history, 1499), [])
+
+    def test_a_new_report_cannot_hide_an_explicit_fail(self):
+        history = [blank(), blank(180, prod=True), blank(300, prod=True),
                    dict(at=at(600), status=200, response=report(600), verdicts={PC: "PENDING"})]
         row = dict(alpha="example", checkHistory=history)
         now = checks.queue.seconds(at(930))
@@ -134,6 +116,18 @@ class Checks(unittest.TestCase):
         history.append(dict(at=at(1280), status=200, response=response))
         proof = checks.assess("example", [h["response"] for h in history] + [direct(t=1350)])
         self.assertEqual(proof["state"], "rejected")
+
+    def test_high_value_without_a_fresh_pass_cannot_extend_the_window(self):
+        begin = checks.queue.seconds(at(0))
+        row = dict(id="test", alpha="example", advisorStarted=begin,
+                   checkHistory=[blank(), dict(at=at(310), status=200, response=report()),
+                                 dict(at=at(345), status=200, response=direct(345, .72))],
+                   admission=dict(status="pending", coexistenceChecked=True),
+                   economicReview=dict(reviewedAt=at(0)))
+        self.assertIs(checks.choose([row], begin + 1499), row)
+        self.assertEqual(row["advisorPath"], checks.evidence.path("example", "check"))
+        self.assertIsNone(checks.choose([row], begin + 1500))
+        self.assertIsNone(checks.choose([row], begin + 1000, begin + 1000))
 
     def test_never_approve_without_diversity_production_and_local_pairs(self):
         for receipts in ([direct()], [report()], [report(dd="ERROR"), direct()],
@@ -164,36 +158,28 @@ class Checks(unittest.TestCase):
         self.assertEqual(checks.assess("example", [report(pc="FAIL"), report(t=650), direct(t=700)])["state"],
                          "rejected")
 
-    def test_single_production_start_and_priority_for_due_reports(self):
-        row = dict(id="one", alpha="example", checkHistory=[blank()],
-                   admission=dict(status="pending", coexistenceChecked=True),
-                   detail={"is": dict(sharpe=2.5, fitness=1.75)},
-                   economicReview=dict(reviewedAt=at(0)))
-        def paths(t, status=None):
-            now = checks.queue.seconds(at(t))
-            return [url for _, due, url in checks.routes(row, now, status) if due <= now]
-        full, pc = checks.evidence.path("example", "check"), checks.evidence.path("example", PC)
-        self.assertEqual(paths(29), [])
-        self.assertEqual(paths(30), [pc])
-        self.assertEqual(paths(30, "PASS"), [])
-        self.assertEqual(paths(30, "FAIL"), [])
-        self.assertEqual(paths(30, "PENDING"), [pc])
-        self.assertEqual(paths(120, "PASS"), [full])
-        self.assertIs(checks.choose([row], checks.queue.seconds(at(120))), row)
-        self.assertEqual(row["advisorPath"], full)
-        row["checkHistory"].append(blank(t=34, prod=True))
-        self.assertEqual(paths(119), [])
-        self.assertEqual(paths(120), [full])
-        self.assertEqual(paths(309, "PENDING"), [])
-        self.assertEqual(paths(310, "PENDING"), [full])
-        row["checkHistory"].append(blank(150))
-        self.assertEqual(paths(309), [])
-        self.assertEqual(paths(310), [full])
-        row["checkHistory"].append(dict(at=at(312), status=200, response=report(312)))
-        self.assertEqual(paths(342), [pc])
-        row["checkHistory"].append(dict(blank(t=343, prod=True), retryAfter=170))
-        self.assertEqual(paths(512), [])
-        self.assertEqual(paths(513), [pc])
+    def test_late_group_waits_for_content_and_skips_approved_singles(self):
+        first = dict(blank(), schedule={"productionStart": "after", "pair": 1})
+        history = [first]
+        full, prod = checks.evidence.path("example", "check"), checks.evidence.path("example", PC)
+        self.assertEqual(self.paths(history, 309), [])
+        self.assertEqual(self.paths(history, 310), [full])
+        history.append(blank(311))
+        self.assertEqual(self.paths(history, 460), [])
+        self.assertEqual(self.paths(history, 461), [full])
+        history.append(dict(at=at(465), status=200, response=report(465), retryAfter=60))
+        self.assertEqual(self.paths(history, 524), [])
+        self.assertEqual(self.paths(history, 525), [prod])
+        history.append(dict(blank(530, prod=True), retryAfter=170))
+        self.assertEqual(self.paths(history, 699), [])
+        self.assertEqual(self.paths(history, 700), [prod])
+        history.append(blank(700, prod=True))
+        self.assertEqual(self.paths(history, 999), [])
+        self.assertEqual(self.paths(history, 1000), [prod])
+        history.append(blank(1000, prod=True))
+        self.assertEqual(self.paths(history, 1499), [])
+        complete = dict(at=at(465), status=200, response=report(465, pc="PASS"))
+        self.assertEqual(self.paths([first, complete], 700), [None])
 
     def test_final_window_prioritizes_checks_that_can_be_collected(self):
         row = dict(id="one", alpha="example", checkHistory=[],
@@ -202,7 +188,8 @@ class Checks(unittest.TestCase):
                    economicReview=dict(reviewedAt=at(0)))
         now = checks.queue.seconds(at(312))
         self.assertIsNone(checks.choose([row], now, now + 110))
-        self.assertIs(checks.choose([row], now, now + 240), row)
+        self.assertIsNone(checks.choose([row], now, now + 340))
+        self.assertIs(checks.choose([row], now, now + 341), row)
         row["checkHistory"] = [blank(), blank(123)]
         self.assertIs(checks.choose([row], now, now + 110), row)
         self.assertEqual(row["advisorPath"], checks.evidence.path("example", "check"))
@@ -219,15 +206,19 @@ class Checks(unittest.TestCase):
         self.assertTrue(checks.verified("example", passed))
         self.assertEqual(passed["direct"], {})
 
-    def test_recent_first_reports_drive_early_production(self):
-        row = dict(id="one", alpha="example", checkHistory=[])
-        def result(t):
-            return checks.check_health([row], checks.queue.seconds(at(t)))["latestReport"]
-        self.assertIsNone(result(0))
-        for t, status in [(320, "PENDING"), (640, "PASS")]:
-            row["checkHistory"].append(dict(kind="advisor",at=at(t), status=200,
-                                            response=report(t, pc=status), verdicts={PC: status}))
-        self.assertEqual(result(730), "PENDING")
+    def test_start_group_survives_a_throttled_request(self):
+        event = dict(blank(), status=429, retryAfter=120, schedule={"productionStart":"during", "pair":1})
+        event["response"].update(status=429, body={"detail":"THROTTLED"})
+        history = [event]
+        prod, full = checks.evidence.path("example", PC), checks.evidence.path("example", "check")
+        self.assertEqual(self.paths(history, 119), [])
+        self.assertEqual(self.paths(history, 120), [full])
+        history.append(blank(130))
+        self.assertEqual(self.paths(history, 294), [])
+        self.assertEqual(self.paths(history, 295), [prod])
+        history.append(dict(at=at(300), status=200, response=direct(300)))
+        self.assertEqual(self.paths(history, 439), [])
+        self.assertEqual(self.paths(history, 440), [full])
 
     def test_throttles_back_off_without_consuming_successful_starts(self):
         row = dict(id="one", alpha="example", checkHistory=[], economicReview=dict(reviewedAt=at(0)),
@@ -261,70 +252,49 @@ class Checks(unittest.TestCase):
         self.assertEqual(due(150), [checks.evidence.path("example", "check")])
         row["checkHistory"].append(blank(160))
         self.assertEqual(due(189), [])
-        self.assertEqual(due(190), [checks.evidence.path("example", PC)])
+        self.assertEqual(due(469), [])
+        self.assertEqual(due(470), [checks.evidence.path("example", "check")])
 
-    def test_prefer_a_direct_measurement_after_an_unresolved_report(self):
-        def candidate(alpha, history):
-            return dict(id=alpha, alpha=alpha, checkHistory=history,
-                        economicReview={"reviewedAt": at(0)},
-                        admission=dict(status="pending", coexistenceChecked=True),
-                        detail={"is": dict(sharpe=2.2, fitness=1.5)})
+    def test_pending_on_another_id_does_not_change_the_first_query(self):
         now = checks.queue.seconds(at(0))
-        cold = dict(at=at(310), status=200, kind="advisor", response=report(),
-                    verdicts={PC: "PENDING"})
-        first = candidate("example", [blank(), cold])
-        first["admission"]["status"] = "advisor_deferred"
-        other = candidate("next", [])
-        jobs = [first, other]
-        self.assertIs(checks.choose(jobs, now + 311, now + 1800), other)
-        self.assertEqual(other["advisorPath"], checks.evidence.path("next", PC))
-        self.assertIs(checks.choose(jobs, now + 311, now + 780), other)
+        cold = dict(at=at(310), status=200, kind="advisor", response=report(), verdicts={PC: "PENDING"})
+        first = dict(id="one", alpha="example", checkHistory=[blank(), cold],
+                     admission={"status": "advisor_deferred"})
+        other = dict(id="two", alpha="next", checkHistory=[], economicReview={"reviewedAt":at(0)},
+                     admission=dict(status="pending", coexistenceChecked=True),
+                     detail={"is":dict(sharpe=2.2, fitness=1.5)})
+        self.assertIs(checks.choose([first, other], now + 312), other)
         self.assertEqual(other["advisorPath"], checks.evidence.path("next", "check"))
-        start = blank(311, prod=True)
-        start["response"]["path"] = checks.evidence.path("next", PC)
-        other["checkHistory"].append(start)
-        self.assertIsNone(checks.choose(jobs, now + 850, now + 1800))
-        self.assertIs(checks.choose(jobs, now + 851, now + 1800), other)
-        self.assertEqual(other["advisorPath"], checks.evidence.path("next", PC))
-        self.assertIs(checks.choose(jobs, now + 700, now + 1050), other)
-        self.assertEqual(other["advisorPath"], checks.evidence.path("next", "check"))
-        measured = dict(direct(t=851, value=.78), id="next", path=checks.evidence.path("next", PC))
-        measured["body"]["id"] = "next"
-        other["checkHistory"].append(dict(at=at(851), status=200, response=measured, values={PC: .78}))
-        self.assertIsNone(checks.choose(jobs, now + 880, now + 1800))
-        self.assertIs(checks.choose(jobs, now + 881, now + 1800), other)
-        self.assertEqual(other["advisorPath"], checks.evidence.path("next", "check"))
-        self.assertEqual(checks.assess("next", [measured])["state"], "pending")
-        full = report(1200, pc="PASS")
-        full["path"] = checks.evidence.path("next", "check")
-        full["body"]["id"] = "next"
-        self.assertTrue(checks.verified("next", checks.assess("next", [measured, full])))
-        other["checkHistory"].append(dict(at=at(1200), status=200, response=full, verdicts={PC:"PASS"}))
-        self.assertEqual(checks.check_health(jobs, now + 1200)["latestReport"], "PENDING")
+        self.assertEqual(other["advisorSchedule"]["productionStart"], "after")
 
-    def test_first_production_observation_respects_retry_and_throttle(self):
-        now = checks.queue.seconds(at(0))
-        row = dict(id="one", alpha="example", checkHistory=[dict(blank(0, prod=True), retryAfter=170)])
-        def routes(t):
-            return [url for _, when, url in checks.first_measurement(
-                row, {"latestReport":None}, now + t, now + 1800) if when <= now + t]
-        self.assertEqual(routes(169), [])
-        self.assertEqual(routes(170), [checks.evidence.path("example", PC)])
+    def test_retry_delay_and_priority_apply_on_both_routes(self):
         limited = dict(blank(170, prod=True), retryAfter=90, status=429)
-        limited["response"]["status"] = 429
-        row["checkHistory"].append(limited)
-        self.assertEqual(routes(259), [])
-        self.assertEqual(routes(260), [checks.evidence.path("example", "check")])
-
-    def test_switch_to_complete_report_after_slow_blank_production(self):
-        now = checks.queue.seconds(at(0))
-        row = dict(id="one", alpha="example", checkHistory=[blank(0, prod=True), blank(540, prod=True)],
-                   economicReview={"reviewedAt": at(0)},
+        limited["response"].update(status=429, body={"detail":"THROTTLED"})
+        history = [dict(blank(), schedule={"productionStart":"during"}), limited]
+        self.assertEqual(self.paths(history, 259), [])
+        self.assertEqual(self.paths(history, 260), [checks.evidence.path("example", PC)])
+        row = dict(id="one", alpha="example", checkHistory=history,
                    admission=dict(status="pending", coexistenceChecked=True),
-                   detail={"is": dict(sharpe=2.2, fitness=1.5)})
-        self.assertIsNone(checks.choose([row], now + 569, now + 1800))
-        self.assertIs(checks.choose([row], now + 570, now + 1800), row)
+                   economicReview=dict(reviewedAt=at(0)))
+        self.assertIsNone(checks.choose([row], checks.queue.seconds(at(259))))
+        self.assertIs(checks.choose([row], checks.queue.seconds(at(315))), row)
         self.assertEqual(row["advisorPath"], checks.evidence.path("example", "check"))
+        limited_report = dict(blank(316), status=429, retryAfter=80)
+        limited_report["response"].update(status=429, body={"detail":"THROTTLED"})
+        history.append(limited_report)
+        self.assertEqual(self.paths(history, 395), [])
+        self.assertEqual(self.paths(history, 396), [checks.evidence.path("example", "check")])
+
+    def test_high_measurement_after_a_pending_report_needs_a_new_verdict(self):
+        history = [blank(), dict(at=at(310), status=200, response=report()),
+                   dict(at=at(345), status=200, response=direct(345, .72))]
+        full = checks.evidence.path("example", "check")
+        self.assertEqual(self.paths(history, 619), [])
+        self.assertEqual(self.paths(history, 620, allow=False), [])
+        self.assertEqual(self.paths(history, 620), [full])
+        history.append(dict(at=at(630), status=200, response=report(630, pc="PASS")))
+        self.assertEqual(self.paths(history, 950), [None])
+        self.assertTrue(checks.verified("example", checks.assess("example", [h["response"] for h in history])))
 
     def test_first_success_needs_time_for_recovery(self):
         now = checks.queue.seconds(at(0))
@@ -347,12 +317,14 @@ class Checks(unittest.TestCase):
                         detail={"is": dict(sharpe=sr, fitness=1.5)})
         first, second = item("one", 1.9, 0), item("two", 2.6, 60)
         primary = item("example", 2.2, 0)
-        primary["checkHistory"] = [blank(0), blank(40, prod=True), blank(120)]
+        primary["checkHistory"] = [blank(0), blank(180, prod=True)]
         now = checks.queue.seconds(at(320))
         jobs = [first, second, primary]
         self.assertIs(checks.choose(jobs, now), primary)
         self.assertEqual(primary["advisorPath"], checks.evidence.path("example", "check"))
-        self.assertIs(checks.choose(jobs, now - 100), second)
+        self.assertIs(checks.choose(jobs, now - 120), second)
+        self.assertIs(checks.choose(jobs, now - 100), primary)
+        self.assertEqual(primary["advisorPath"], checks.evidence.path("example", PC))
         primary["checkHistory"].append(dict(at=at(321), status=200, response=report(321)))
         self.assertIs(checks.choose(jobs, now + 40), primary)
         self.assertEqual(primary["advisorPath"], checks.evidence.path("example", PC))
