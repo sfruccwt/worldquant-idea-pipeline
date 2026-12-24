@@ -22,6 +22,9 @@
 !/run/ml_panel.py
 !/run/test_panel.py
 !/run/ml_candidates.py
+!/run/ml_labs.py
+!/run/test_labs.py
+!/docs/逐股分组专项.md
 !/run/ml_groups.py
 !/run/test_groups.py
 !/docs/分组逐股学习.md
