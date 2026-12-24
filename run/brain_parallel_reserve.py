@@ -351,6 +351,13 @@ def admit(job, get, workdir, *, current_idea=False, mechanism_replacements=None,
                     issues.append(f'逐对相关与夏普例外未通过 {other_id}')
             elif group == 'reserve' and pair['r'] >= .70:
                 (predecessors if pair['allowed'] else after_candidate).add(other_id)
+        if preview:
+            rules.write(path.with_name(f'coexistence-{alpha}.json'), dict(
+                alpha=alpha, job=job['id'], binding=job.get('binding'),
+                checkedAt=datetime.now(timezone.utc).isoformat(),
+                submittedIds=sorted(row['id'] for row in submitted),
+                reserveIds=sorted(row['alpha'] for row in active),
+                pairs=pairs, issues=issues, upgrades=sorted(upgrades)))
         if issues:
             platform_evidence = {'fullCheck': check} if check is not None else {}
             if receipt:

@@ -185,9 +185,14 @@ def first_measurement(row, health, now, deadline):
     if (ready or now + 310 + 2 * GAP >= deadline or latest in ("PASS", "FAIL")
             or prior - first >= 540):
         return [(-2, prior + retry, report)]
+    early = (started[0].get("schedule") or {}).get("firstLook") == "early"
+    if early and len(started) == 1 and queue.blank(last) and now < first + 90 and retry < 90:
+        return [(-1, first + retry, prod)]
     waits = [90, 310, 540]
     if latest in ("PENDING", "ERROR"):
-        waits = waits[2:]
+        waits = [540]
+    elif early and len(started) > 1:
+        waits = [310, 540]
     target = next(age for age in waits if age > prior - first)
     return [(-1, max(first + target, prior + retry), prod)]
 
@@ -232,6 +237,13 @@ def choose(jobs, now, deadline=float("inf")):
         order, _, due, _, url, row = min(options)
         row["advisorPath"] = url
         row["advisorSchedule"] = dict(route=url, due=due, priority=order, selected=now)
+        if not row.get("checkHistory") and url == evidence.path(row["alpha"], PC):
+            # Assign before seeing this reply. Preserve the arm across restarts and missed windows.
+            index = sum(1 for j in jobs if j.get("checkHistory") and
+                        (j["checkHistory"][0].get("schedule") or {}).get("firstLook"))
+            cycle = (row.get("binding") or {}).get("cycle", 0)
+            early = (index + index // 2 + cycle) % 2 == 0
+            row["advisorSchedule"].update(firstLook="early" if early else "usual", pair=index // 2 + 1)
         return row
 
 

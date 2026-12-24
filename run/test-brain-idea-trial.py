@@ -41,6 +41,61 @@ def blank(t=0, prod=False):
 
 
 class Checks(unittest.TestCase):
+    def test_assign_one_early_look_per_pair_before_the_first_response(self):
+        start = checks.queue.seconds(at(0))
+        for cycle, expected in [(8, ["early", "usual", "usual", "early"]),
+                                (9, ["usual", "early", "early", "usual"])]:
+            old = dict(id="old", alpha="example", admission={"status": "advisor_deferred"},
+                       checkHistory=[blank(), dict(at=at(310), status=200, response=report(),
+                                                   verdicts={PC:"PENDING"})])
+            jobs = [old]
+            for i, arm in enumerate(expected):
+                alpha = str(i)
+                row = dict(id=alpha, alpha=alpha, binding={"cycle":cycle}, checkHistory=[],
+                           admission=dict(status="pending", coexistenceChecked=True),
+                           economicReview={"reviewedAt": at(0)}, detail={"is":dict(sharpe=2.1)})
+                jobs.append(row)
+                t = 312 + i*302
+                self.assertIs(checks.choose(jobs, start + t), row)
+                schedule = row.pop("advisorSchedule")
+                self.assertEqual(schedule["route"], checks.evidence.path(alpha, PC))
+                self.assertEqual((schedule["pair"], schedule["firstLook"]), (1 + i//2, arm))
+                event = dict(blank(t, prod=True), schedule=schedule)
+                event["response"]["path"] = schedule["route"]
+                row["checkHistory"].append(event)
+                row["admission"]["status"] = "advisor_deferred"
+
+    def test_early_look_yields_to_report_retry_and_missed_slot(self):
+        start = checks.queue.seconds(at(0))
+        event = dict(blank(0, prod=True), schedule={"firstLook":"early","pair":1})
+        row = dict(alpha="example", checkHistory=[event])
+        def paths(t, latest="PENDING", remaining=1800):
+            now = start+t
+            return [url for _, due, url in checks.first_measurement(
+                row, {"latestReport":latest}, now, now + remaining) if due<=now]
+        prod = checks.evidence.path("example", PC)
+        full = checks.evidence.path("example", "check")
+        self.assertEqual(paths(29), [])
+        self.assertEqual(paths(30), [prod])
+        self.assertEqual(paths(90), [])
+        self.assertEqual(paths(31, "PASS"), [full])
+        self.assertEqual(paths(31, remaining=300), [full])
+        event["retryAfter"] = 65
+        self.assertEqual(paths(64), [])
+        self.assertEqual(paths(65), [prod])
+        event["retryAfter"] = 105
+        self.assertEqual(paths(105), [])
+        self.assertEqual(paths(540), [prod])
+        event["retryAfter"] = 0
+        row["checkHistory"].append(blank(34, prod=True))
+        self.assertEqual(paths(90, None), [])
+        self.assertEqual(paths(310, None), [prod])
+        self.assertEqual(paths(539), [])
+        self.assertEqual(paths(540), [prod])
+        row["checkHistory"][-1] = dict(status=200, at=at(34), response=direct(34))
+        self.assertEqual(paths(63), [])
+        self.assertEqual(paths(64), [full])
+
     def test_one_report_replaces_a_late_blank_production_poll(self):
         history = [blank(), blank(40, prod=True),
                    dict(at=at(320), status=200, response=report(320), verdicts={PC: "PENDING"}),
@@ -375,6 +430,47 @@ class Measurement(unittest.TestCase):
 
 
 class TrialIntegration(unittest.TestCase):
+    def test_preview_saves_both_reference_groups_without_admission(self):
+        from types import SimpleNamespace
+        from brain_idea_opening import read, write
+        import brain_parallel_reserve as reserve
+        rules = SimpleNamespace(read=read, write=write, hard_reason=lambda *_: None,
+                                tools=SimpleNamespace(daily=SimpleNamespace(family=lambda _: ("idea",))))
+        settings = dict(instrumentType="EQUITY", region="USA", delay=1, simulationMode="FULL",
+                        **checks.rules.WINDOW)
+        job = dict(id="example-job", binding={"cycle":2}, alpha="example", reserveByAlpha=True,
+                   thesis={"mode":"predictive"}, detail=dict(type="REGULAR", author="test",
+                   settings=settings, **report()["body"]))
+        for mode in ("clear", "conflict", "missing"):
+            with self.subTest(mode=mode), TemporaryDirectory(prefix="alpha-idea-v5-r2-A-") as tmp:
+                folder = Path(tmp)
+                bank = folder / "bank"
+                bank.mkdir()
+                write(bank / "submitted-current.json", {"body":{"results":[dict(id="one", author="test")]}})
+                write(bank / "representatives.json", [dict(alpha="two")])
+                pair = dict(r=.4, days=1200, allowed=True)
+                other = dict(r=.85, days=1200, allowed=False) if mode == "conflict" else pair
+                with (patch.object(reserve, "BANK", bank), patch.object(reserve, "policy", return_value=rules),
+                      patch.object(reserve, "category", return_value=reserve.CURRENT_IDEA_FILE),
+                      patch("brain_v5_runtime.require_executor"),
+                      patch.object(reserve, "curve", side_effect=lambda a, _: mode != "missing" or a != "two"),
+                      patch.object(reserve, "coexistence_pair", side_effect=[(pair, False), (other, False)])):
+                    result = reserve.admit(job, self.fail, folder, current_idea=True, allow_platform_check=False)
+                file = folder / "coexistence-example.json"
+                self.assertEqual(read(bank / "representatives.json"), [dict(alpha="two")])
+                if mode == "missing":
+                    self.assertFalse(file.exists())
+                    self.assertFalse(result.get("coexistenceChecked"))
+                    continue
+                snapshot = read(file)
+                self.assertEqual(snapshot["binding"], job["binding"])
+                self.assertEqual((snapshot["submittedIds"], snapshot["reserveIds"]), (["one"], ["two"]))
+                self.assertEqual([(x["group"], x["against"]) for x in snapshot["pairs"]],
+                                 [("submitted", "one"), ("reserve", "two")])
+                self.assertEqual(bool(snapshot["issues"]), mode == "conflict")
+                self.assertEqual(result["status"], "rejected" if mode == "conflict" else "pending")
+                self.assertEqual((folder / "admission-example.json").exists(), mode == "conflict")
+
     def test_late_history_reloads_the_original_second_across_time_zones(self):
         from types import SimpleNamespace
         from unittest.mock import Mock
