@@ -65,6 +65,9 @@
 !/run/ml_listed.py
 !/run/test_listed.py
 !/docs/在较小股票池学习公司与交易信息.md
+!/run/ml_issuer.py
+!/run/test_issuer.py
+!/docs/借券条件相似时另一批股票的期权报价.md
 !/run/ml_separate.py
 !/run/test_separate.py
 !/docs/在实际持仓中分离档内预测与基础评分.md
