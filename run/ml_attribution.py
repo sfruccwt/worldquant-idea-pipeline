@@ -28,7 +28,18 @@ def learned_note(note, frame, meta):
     note.update(model=meta, fixedComparison=dict(development=dev, validation=val, total=fit))
     name = note["sources"][0]["alpha"]
     target = "成交均价涨幅的行业内排名"
-    if meta.get("algorithm") == "residual_curve":
+    if meta.get("algorithm") == "state_slopes":
+        base = {"vwap":"日成交均价","close":"收盘价","vwap_30m_pre_close_2":"末半小时成交均价",
+                "vwap_60m_pre_close_2":"末小时成交均价"}[meta["labelPrice"]]
+        target = base + "涨幅的行业内排名"
+        logic = (f"分别取{meta['features']}的 {meta['short']} 日与 {meta['long']} 日均值排名并相加。"
+                 f"按{meta['splitBy']}的中位数分组，历史 {meta['window']} 日的逐股收益标签决定两组的买卖方向和斜率，")
+        if meta.get("optionDays"):
+            logic = (f"先以 {meta['optionDays']} 日看涨减看跌隐含波动率差排名作初始预测。"
+                     + logic.replace("逐股收益标签","逐股预测误差"))
+        fixed_rule = "只用共同斜率、不分组"
+        note["comparisonType"] = "pooled_slope"
+    elif meta.get("algorithm") == "residual_curve":
         adjustment = ("低、高两端的历史误差直线插值" if meta["form"] == "line" else "低、中、高三组历史误差折线插值")
         logic = (f"先按{meta['optionDays']} 日看涨减看跌隐含波动率差和{meta['pressure']}的排名相加，"
                  f"再按{meta['features']}的排名，用过去 {meta['window']} 日的{adjustment}修正，")

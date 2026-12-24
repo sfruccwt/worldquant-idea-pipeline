@@ -22,6 +22,9 @@
 !/run/ml_panel.py
 !/run/test_panel.py
 !/run/ml_candidates.py
+!/run/ml_slopes.py
+!/run/test_slopes.py
+!/docs/股票状态与价格偏离.md
 !/run/ml_residual.py
 !/run/test_residual.py
 !/docs/逐股误差修正.md
