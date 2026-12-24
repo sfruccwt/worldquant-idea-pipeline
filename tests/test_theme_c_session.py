@@ -15,6 +15,7 @@ ROOT = next(p for p in HERE.parents if (p / "research-runtime/run").is_dir())
 sys.path[:0] = [str(HERE.parents[1] / "run"), str(ROOT / "run"), str(ROOT / "pipelines/theme/run")]
 
 import theme_c_session as session
+import brain_formula_preflight as preflight
 from brain_consultant import BASIC
 from brain_reserve_categories import WINDOW
 from receipts import CURRENT_IDEA_FILE, products
@@ -225,6 +226,32 @@ class PipelineTests(unittest.TestCase):
 
     def counted(self):
         return products(self.root, dict(TRIAL, closed=self.session.now()), self.session.jobs, [])
+
+    def test_reserved_assignments_reject_only_bad_jobs_and_fill_both_slots(self):
+        def with_formula(ident, code, fields):
+            item = proposal(ident, role="control")
+            item["request"]["settings"]["language"] = "FASTEXPR"
+            item["request"]["regular"] = code
+            item["thesis"]["observations"][0]["fields"] = fields
+            return item
+
+        self.enterContext(patch.object(preflight, "operator_names", return_value={"rank"}))
+        bad_cap = with_formula("bad-cap", "cap=rank(field_bad);cap", ["field_bad"])
+        bad_eps = with_formula("bad-eps", "v=rank(field_bad);\n  eps = v;eps", ["field_bad"])
+        good_read = with_formula("field-cap", "rank(cap)", ["cap"])
+        good_local = with_formula("local-eps", "eps_input=rank(eps);eps_input", ["eps"])
+        write(self.folder / "proposals.json", [bad_cap, bad_eps, good_read, good_local])
+
+        self.until(lambda: len(self.posts()) == 2)
+        recorded = read(self.folder / "results-state.json")
+        for job, reason in zip(recorded[:2], ["reserved_assignment:cap:1:1",
+                                             "reserved_assignment:eps:2:3"]):
+            self.assertEqual((job["state"], job["reason"], job["binding"]), ("rejected", reason, BINDING))
+            self.assertNotIn("dispatchCommand", job)
+            self.assertNotIn("requestStartedAt", job)
+        self.assertEqual([post[4] for post in self.posts()], [good_read["request"], good_local["request"]])
+        self.assertEqual(len(self.session.live()), 2)
+        self.until(lambda: all(job.get("stage") == "control" for job in self.session.jobs[2:]))
 
     def test_baseline_history_window_mismatch_stops_before_post(self):
         self.api.details["old-KOR"]["settings"]["startDate"] = "2015-01-01"

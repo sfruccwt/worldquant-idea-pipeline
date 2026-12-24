@@ -10,6 +10,7 @@ from receipts import check_theme
 
 LIVE = {"sending", "uncertain", "running", "awaiting_detail"}
 UNCERTAIN = {"sending", "uncertain"}
+RESERVED_ASSIGNMENTS = {"cap", "eps", "sales"}
 
 
 def catalog_body(receipt):
@@ -49,6 +50,13 @@ def register(folder, proposal, catalog, choices, theme_id, at):
                 registeredAt=at, state="queued")
 
 
+def token_position(code, token):
+    start = token.start()
+    line = code.count("\n", 0, start) + 1
+    column = start - code.rfind("\n", 0, start)
+    return f"{line}:{column}"
+
+
 def scoped_issue(request, field_types):
     """Reject confirmed syntax, name and direct VECTOR input errors."""
     code = request["regular"]
@@ -56,16 +64,15 @@ def scoped_issue(request, field_types):
     tokens = [token[0] for token in matches]
     for left, right in zip(matches, matches[1:]):
         if left[0] == right[0] == ";":
-            start = right.start()
-            line = code.count("\n", 0, start) + 1
-            column = start - code.rfind("\n", 0, start)
-            return f"empty_statement:{line}:{column}"
-    assignments = {
-        name for i, name in enumerate(tokens[:-1])
-        if (i == 0 or tokens[i - 1] == ";") and tokens[i + 1] == "="
-    }
-    if "sales" in assignments:
-        return "reserved_assignment:sales"
+            return f"empty_statement:{token_position(code, right)}"
+    assignments = set()
+    for i, token in enumerate(matches[:-1]):
+        if (token.lastgroup == "name" and (i == 0 or tokens[i - 1] == ";")
+                and tokens[i + 1] == "="):
+            name = token[0]
+            if name in RESERVED_ASSIGNMENTS:
+                return f"reserved_assignment:{name}:{token_position(code, token)}"
+            assignments.add(name)
     for i, name in enumerate(tokens):
         if name != "ts_backfill" or tokens[i + 1:i + 2] != ["("]:
             continue

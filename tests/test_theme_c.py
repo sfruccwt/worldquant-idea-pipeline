@@ -141,10 +141,24 @@ class ThemeTests(unittest.TestCase):
                 self.assertIsNone(c.scoped_issue(dict(regular=expression), fields))
 
     def test_reserved_name_applies_to_assignment_only(self):
-        for expression in ("sales=sample_value;sales", "local=sample_value;sales=local;sales"):
-            self.assertEqual(c.scoped_issue(dict(regular=expression), {}), "reserved_assignment:sales")
-        for expression in ("rank(sales)", "other(sales=sample_value)", "sales==sample_value"):
-            self.assertIsNone(c.scoped_issue(dict(regular=expression), {}))
+        fields = dict.fromkeys(("cap", "eps", "sales", "sample_value"), "MATRIX")
+        for name in ("cap", "eps", "sales"):
+            bad = {
+                f"{name}=sample_value;{name}": f"reserved_assignment:{name}:1:1",
+                f"local=sample_value;\n  {name} = local;{name}": f"reserved_assignment:{name}:2:3",
+            }
+            for expression, reason in bad.items():
+                with self.subTest(expression=expression):
+                    self.assertEqual(c.scoped_issue(dict(regular=expression), fields), reason)
+            for expression in (f"rank({name})", f"other({name}=sample_value)",
+                               f"{name}==sample_value", f"ts_backfill(x={name}, 12)",
+                               f"local_{name}=sample_value;local_{name}",
+                               f"{name}_local=sample_value;{name}_local",
+                               f"{name.upper()}=sample_value;{name.upper()}",
+                               f"{name.title()}=sample_value;{name.title()}",
+                               f'other(label=";{name}=sample_value",x=sample_value)'):
+                with self.subTest(expression=expression):
+                    self.assertIsNone(c.scoped_issue(dict(regular=expression), fields))
 
     def test_ready_skips_invalid_proposals_without_consuming_slots_or_extra_reads(self):
         vector, reserved, first, second = (self.job(f"job-{n}") for n in range(4))
@@ -157,7 +171,7 @@ class ThemeTests(unittest.TestCase):
         chosen, hold = c.ready(self.folder, [vector, reserved, first, second], [], get, START)
         self.assertEqual(chosen, [first, second])
         self.assertEqual(hold, {vector["id"]: "vector_requires_reduction:fixture_field",
-                                reserved["id"]: "reserved_assignment:sales"})
+                                reserved["id"]: "reserved_assignment:sales:1:1"})
         get.assert_called_once()
 
     def test_dispatch_rechecks_slots_and_gate(self):
