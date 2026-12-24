@@ -1,6 +1,9 @@
-"""Registered comparisons of adding a signal, adjusting its weight or changing trading decay."""
+"""Registered contrasts in signal composition, weights, decay and neutralization."""
 import argparse
+import msvcrt
+import os
 from collections import Counter
+from decimal import Decimal
 from itertools import combinations, permutations
 from math import isfinite
 from pathlib import Path
@@ -12,14 +15,18 @@ from brain_formula_preflight import input_names, inspect_request
 from brain_idea_opening import read, write
 from brain_idea_report_probe import authorize, monitor_accepted, open_study, ownership, seconds, snapshot
 from brain_idea_search import Search, combine, leg, trading
+from brain_idea_trial import settled_requests
 from brain_v5_catalog import scenarios
 from brain_v5_research import precheck
 from brain_v5_runtime import current_trial
 from brain_v5_selection import register
+from brain_v5_session import accepted_flight, connected, verify_previous_exit, worker
 
 ADDITION = ("base", "third")
 DECAY = ("standard", "longer")
+NEUTRAL = ("industry", "subindustry")
 WEIGHT = ("base", "half", "third")
+SUBPOOL = ("subSharpe", "subLimit", "subMargin")
 IS = ("maxR", "ordinary", "investable", "sharpe", "turnover", "constrainedTurnover")
 TEST = ("testOrdinary", "testInvestable", "testSharpe", "testTurnover", "testConstrainedTurnover")
 
@@ -92,6 +99,19 @@ def decay_pair(search, group, index):
     return out
 
 
+def neutral_pair(search, group, index):
+    """Compare industry and subindustry grouping at a fixed trading horizon."""
+    signal = prepare_pair(search, group, index)[1]
+    rows = []
+    for arm, suffix, role in zip(NEUTRAL, ("I", "S"), ("control", "candidate")):
+        rows.append(dict(signal, id=signal["id"][:-1]+suffix, arm=arm, role=role,
+                         family=f"neutral-{search.cycle}-{index}",
+                         settings=dict(signal["settings"], decay=8, neutralization=arm.upper()),
+                         designReview="三条来源、标准分权重、衰减和截尾固定，分别在行业和子行业内比较股票。",
+                         forecast=dict(signal["forecast"], contrast="neutral", neutralization=arm.upper())))
+    return rows
+
+
 def weighted_expression(codes, additional):
     """Keep the three input expressions in the same order and halve only the added signal."""
     parts = [leg(code, i) for i, code in enumerate(codes)]
@@ -134,10 +154,10 @@ def draw(search, count):
     pool = extensions(search.pool, plan["axis"], plan["threshold"])
     old = set(search.seen)
     experiment = plan.get("experiment", "addition")
-    form = {"addition":prepare_pair, "decay":decay_pair, "weight":weighted_group}[experiment]
+    form = {"addition":prepare_pair, "decay":decay_pair, "weight":weighted_group, "neutral":neutral_pair}[experiment]
     weight = experiment == "weight"
     width = 3 if weight else 2
-    unique = experiment in {"weight", "decay"}
+    unique = experiment in {"weight", "decay", "neutral"}
     prior_formulas = {k[0] for k in old if k} if unique else set()
     used, chosen, skipped = set(), [], Counter()
     offset = int(plan["seed"][-1], 16) % (6 if weight else 2)
@@ -181,6 +201,17 @@ def number(value):
     return value if type(value) in (float, int) and isfinite(value) else None
 
 
+def subpool(checks):
+    rows = [c for c in checks if c.get("name") == "LOW_SUB_UNIVERSE_SHARPE"]
+    if len(rows) != 1:
+        return {}
+    row = rows[0]
+    value, limit = number(row.get("value")), number(row.get("limit"))
+    margin = None if None in (value, limit) else float(Decimal(str(value)) - Decimal(str(limit)))
+    return dict(subSharpe=value, subLimit=limit, subMargin=margin,
+                subPass={"PASS":True, "FAIL":False}.get(row.get("result")))
+
+
 def observation(job, snapshot, opening):
     """Keep performance, service gaps, eligibility and current-book overlap separate."""
     out = dict(job=job["id"], arm=job["arm"], state=job["state"], alpha=job.get("alpha"),
@@ -194,7 +225,9 @@ def observation(job, snapshot, opening):
                ordinary=number(data.get("returns")), investable=number(constrained.get("returns")),
                constrainedTurnover=number(constrained.get("turnover")),
                simulation=decision(data.get("checks") or [], simulation=True))
-    if job["arm"] in DECAY or "multiplier" in job["forecast"]:
+    if job["arm"] in NEUTRAL:
+        out.update(subpool(data.get("checks") or []))
+    if job["arm"] in DECAY + NEUTRAL or "multiplier" in job["forecast"]:
         test = job["detail"].get("test") or {}
         if (test.get("startDate") == "2022-12-31" and number(data.get("bookSize"))
                 and test.get("bookSize") == data["bookSize"]):
@@ -226,6 +259,12 @@ def observation(job, snapshot, opening):
     return out
 
 
+def metrics_for(arms):
+    if arms == NEUTRAL:
+        return IS + TEST + SUBPOOL
+    return IS + TEST if arms == DECAY else IS
+
+
 def paired(rows, arms=ADDITION):
     blocks = {}
     for row in rows:
@@ -243,14 +282,23 @@ def paired(rows, arms=ADDITION):
                     or len(left["benchmarks"]) != 3 or left["settings"]["decay"] != 8
                     or dict(left["settings"], decay=12) != right["settings"]):
                 raise ValueError("Only the decay setting may differ")
+        elif arms == NEUTRAL:
+            if (left["formula"] != right["formula"] or left["benchmarks"] != right["benchmarks"]
+                    or len(left["benchmarks"]) != 3 or left["settings"]["decay"] != 8
+                    or left["settings"]["neutralization"] != "INDUSTRY"
+                    or dict(left["settings"], neutralization="SUBINDUSTRY") != right["settings"]):
+                raise ValueError("Only the neutralization setting may differ")
         elif (left["settings"] != right["settings"] or len(left["benchmarks"]) != 2
               or len(right["benchmarks"]) != 3 or not set(left["benchmarks"]) < set(right["benchmarks"])):
             raise ValueError("Only the added source may differ")
         base, extra = left["outcome"], right["outcome"]
         diff = {}
-        for metric in IS + (TEST if arms == DECAY else ()):
+        for metric in metrics_for(arms):
             if base.get(metric) is not None and extra.get(metric) is not None:
-                diff[metric] = extra[metric]-base[metric]
+                if metric in SUBPOOL:
+                    diff[metric] = float(Decimal(str(extra[metric]))-Decimal(str(base[metric])))
+                else:
+                    diff[metric] = extra[metric]-base[metric]
         results.append({"block":idx, arms[0]:base, arms[1]:extra, "change":diff})
     return results
 
@@ -312,7 +360,7 @@ def weight_effects(entries, opening):
 
 def report(folder, assignments, jobs):
     config = read(folder / "extension-plan.json", {})
-    arms = DECAY if config.get("experiment") == "decay" else ADDITION
+    arms = {"decay":DECAY, "neutral":NEUTRAL}.get(config.get("experiment"), ADDITION)
     frozen = read(folder / "development.json")["comparisonUniverse"]
     opening = {(g,k) for k,g in frozen.items()}
     actual = {j["id"]:j for j in jobs}
@@ -329,7 +377,9 @@ def report(folder, assignments, jobs):
         data = weight_effects(entries, opening)
     else:
         results = paired(entries, arms)
-        summary = summarize(results, arms, opening, IS + (TEST if arms == DECAY else ()))
+        summary = summarize(results, arms, opening, metrics_for(arms))
+        if arms == NEUTRAL:
+            summary["subPass"] = contrast(results, "subPass", arms)
         data = dict(summary=summary, pairs=results)
     write(folder / "extension-results.json", data)
     return data["summary"]
@@ -387,32 +437,137 @@ def drain_pair(folder, mod, jobs):
         raise RuntimeError("Pending receipts require reconciliation")
 
 
-def test_blocks(folder, mod, plan, owner, catalog, blocked, assignments):
-    jobs = []
+def interrupted_read(folder, command, reason, active):
+    req = command.get("request", {})
+    if command.get("action") != "api" or req.get("method") != "GET":
+        return False
+    error = read(folder / (command["id"]+".json"), {}).get("error")
+    if not error or error != str(reason) or not any(k in error for k in ("MCP request timeout", "SHARED_TOOL_FAILED")):
+        return False
+    targets = {"/simulations/"+j["simulation"] for j in active}
+    targets.update("/alphas/"+j["alpha"] for j in active if j.get("alpha"))
+    return req.get("path") in targets
+
+
+def pause_on_read(folder, mod, jobs, index, reason):
+    """Retain the unissued queue only for an interrupted read of a confirmed request."""
+    if (folder / "extension-resume.json").exists() or mod.dispatch.stopped():
+        return False
+    active = [j for j in jobs if j["state"] in mod.ACTIVE]
+    if not active or any(j["state"] not in {"running","awaiting_detail"} for j in active):
+        return False
+    if any((j.get("dispatch") or {}).get("status") != 201 or not j.get("simulation") for j in jobs[index:index+2]):
+        return False
+    command = read(folder / "command.json", {})
+    plan = read(folder / "extension-plan.json", {})
+    if not interrupted_read(folder, command, reason, active) or not plan or time.time() >= seconds(plan["drain"]):
+        return False
+    write(folder / "extension-interruption.json", dict(at=mod.research.now(), index=index, read=command,
+          plan=plan, error=str(reason), accepted=[j["id"] for j in active]))
+    return True
+
+
+def resume_state(folder, mod, ticket):
+    """Only the interrupted wave and its untouched successors can be continued."""
+    plan = read(folder / "extension-plan.json")
+    binding = {k:ticket[k] for k in ("cycle", "version", "executor")}
+    original = read(folder / "worker.json")
+    start = read(folder / "trial-start.json")
+    if (ticket["slots"] != 2 or plan["slots"] != 2 or ticket["ticket"] != plan["seed"]
+            or ticket["drain"] != plan["drain"] or time.time() >= seconds(plan["drain"])
+            or ticket["start"] != start["startedAt"] or read(folder / "binding.json") != binding
+            or any(r["binding"] != binding for r in (plan, original, start))):
+        raise PermissionError("Review study identity and dispatch deadline")
+    marker = read(folder / "extension-interruption.json", {})
+    checkpoint = read(folder / "checkpoint.json")
+    if (marker.get("plan") != plan or checkpoint["phase"] != "interrupted" or mod.dispatch.stopped()
+            or (folder / "extension-close.json").exists() or (folder / "extension-resume.json").exists()):
+        raise PermissionError("Only a single interruption in an open study may be continued")
+    jobs = read(folder / "results-state.json")
+    batch = read(folder / "extension-batch.json")
+    index = marker["index"]
+    if index < 0 or index % 2 or index >= len(jobs) or len(jobs) != len(batch):
+        raise ValueError("Review original block order")
+    for j,r in zip(jobs, batch):
+        expected = dict(type="REGULAR",regular=r["formula"],settings=mod.research.BASE_SETTINGS | r["settings"])
+        if j["binding"] != binding or any(j[k] != v for k,v in r.items()) or j["request"] != expected:
+            raise ValueError("Review registered requests and settings")
+    pending = accepted_flight(mod, jobs, binding)
+    wave, tail = jobs[index:index+2], jobs[index+2:]
+    active = [j["id"] for j in pending]
+    if (active != marker["accepted"] or active != checkpoint["inflight"]
+            or any(j not in wave for j in pending)
+            or any(j["state"] == "planned" for j in jobs[:index])
+            or checkpoint["queued"] != [j["id"] for j in tail]
+            or any(j["state"] != "planned" or any(k in j for k in
+                   ("attempts", "dispatch", "dispatchCommand", "requestStartedAt", "simulation")) for j in tail)):
+        raise ValueError("Only untouched registered requests may follow this wave")
+    for j in wave:
+        if (j["state"] not in {"running", "awaiting_detail", "complete", "failed"} or
+                j["dispatch"]["status"] != 201 or j["attempts"] != [j["dispatchCommand"]] or
+                read(folder/(j["dispatchCommand"]+".json")) != j["dispatch"]):
+            raise ValueError("Review original HTTP receipts")
+    if not interrupted_read(folder, marker["read"], marker["error"], pending):
+        raise ValueError("Review failed read")
+    return original, plan, jobs, batch, index
+
+
+def recent_requests(folder, mod, owner, jobs, plan, catalog):
+    """Preserve the original peer snapshot. Recheck for overlapping work during recovery."""
+    authorize(folder)
+    api = mod.research
+    own = {j["alpha"] for j in jobs if j["state"] == "complete"}
+    recent = api.account(full=False, cutoff=catalog["cutoff"])
+    if any(r["author"] != owner for r in recent.values()):
+        raise PermissionError("Unexpected account in refreshed history")
+    keys = {api.actual_key(r) for k,r in recent.items() if k not in own and r.get("type") == "REGULAR"}
+    keys.discard(None)
+    keys.update(settled_requests(folder, api))
+    used = {k[0] for k in keys} if plan["experiment"] in {"neutral", "decay", "weight"} else set()
+    matches = []
+    for j in jobs:
+        if j["state"] == "planned":
+            key = api.request_key(j["request"])
+            if key in keys or key[0] in used:
+                matches.append(j["id"])
+    write(folder / "extension-refresh.json", dict(at=api.now(),cutoff=catalog["cutoff"],
+          recent=list(recent.values()),conflicts=matches))
+    return matches
+
+
+def test_blocks(folder, mod, plan, owner, catalog, blocked, assignments, *, continuation=None):
+    jobs, first = continuation or ([], 0)
     until = seconds(plan["drain"])
     history = {mod.research.actual_key(r): k for k, r in catalog.items()} | blocked
     measured = {(r["settings"]["universe"], name) for r in catalog.values()
                 for name in input_names(r["regular"]["code"])}
     disposition = "completed"
+    interrupted = False
     try:
         if not assignments:
             return "no_pairs"
-        if time.time() + 155 >= until or mod.dispatch.stopped():
-            return "cutoff"
-        authorize(folder)
-        waiting = mod.register(jobs, history, [folder / "extension-batch.json"], account_details=catalog)
-        if waiting or [j["id"] for j in jobs] != [r["id"] for r in assignments]:
-            raise RuntimeError("Registration changed the paired design")
-        for index in range(0, len(jobs), 2):
-            group = jobs[index:index+2]
+        if continuation is None:
             if time.time() + 155 >= until or mod.dispatch.stopped():
-                disposition = "cutoff"
-                break
-            if not all(j["state"] == "planned" for j in group):
-                continue
+                return "cutoff"
             authorize(folder)
-            mod.fill_slots(jobs, {j["id"] for j in group}, None, 2, until - 140, measured=measured)
-            drain_pair(folder, mod, jobs)
+            waiting = mod.register(jobs, history, [folder / "extension-batch.json"], account_details=catalog)
+            if waiting or [j["id"] for j in jobs] != [r["id"] for r in assignments]:
+                raise RuntimeError("Registration changed the paired design")
+        for index in range(first, len(jobs), 2):
+            group = jobs[index:index+2]
+            if not (continuation and index == first):
+                if time.time() + 155 >= until or mod.dispatch.stopped():
+                    disposition = "cutoff"
+                    break
+                if not all(j["state"] == "planned" for j in group):
+                    continue
+                authorize(folder)
+                mod.fill_slots(jobs, {j["id"] for j in group}, None, 2, until - 140, measured=measured)
+            try:
+                drain_pair(folder, mod, jobs)
+            except RuntimeError as error:
+                interrupted = pause_on_read(folder, mod, jobs, index, error)
+                raise
             if any(j["state"] in {"throttled", "quota_stop", "planned", "receipt_mismatch"}
                    or mod.authentication_rejection(j) for j in group):
                 disposition = "dispatch_paused"
@@ -428,14 +583,20 @@ def test_blocks(folder, mod, plan, owner, catalog, blocked, assignments):
             report(folder, assignments, jobs)
             if disposition != "completed":
                 break
+            if (continuation and index == first and index + 2 < len(jobs)
+                    and time.time() + 155 < until and not mod.dispatch.stopped()
+                    and recent_requests(folder, mod, owner, jobs, plan, read(folder / "consultant-history.json"))):
+                disposition = "history_changed"
+                break
             print(mod.research.now(), "Block", group[0]["block"], [j["state"] for j in group], flush=True)
             if not mod.dispatch.stopped() and time.time() + 90 < until:
                 monitor_accepted(folder, mod.research, owner)
     finally:
-        for j in jobs:
-            if j["state"] in {"planned", "throttled"} and not j.get("simulation"):
-                j.update(state="superseded", disposition="Paired study closed without another dispatch")
-        snapshot(mod, jobs, "paused")
+        if not interrupted:
+            for j in jobs:
+                if j["state"] in {"planned", "throttled"} and not j.get("simulation"):
+                    j.update(state="superseded", disposition="Paired study closed without another dispatch")
+        snapshot(mod, jobs, "interrupted" if interrupted else "paused")
         report(folder, assignments, jobs)
     snapshot(mod, jobs, "completed" if disposition == "completed" else "paused")
     return disposition
@@ -454,11 +615,46 @@ def run(folder, mod, plan):
     write(folder / "extension-close.json", dict(at=mod.research.now(), outcome=result))
 
 
+def resume(folder):
+    """Read the original IDs before continuing the original preregistered order."""
+    ticket = authorize(folder)
+    with (folder / "campaign.lock").open("a+b") as lock:
+        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        mod = worker(folder)
+        original, plan, jobs, batch, index = resume_state(folder, mod, ticket)
+        prior = read(folder / "browser-cleanup.json")
+        exit_check = verify_previous_exit(folder, original, prior)
+        history = read(folder / "consultant-history.json")
+        account = history["account"]
+        start = dict(pid=os.getpid(), startedAt=mod.research.now(), binding=plan["binding"], action="resume")
+        write(folder / "extension-resume.json", dict(previous=original, cleanup=prior, exitCheck=exit_check,
+              start=start, checkpoint=read(folder / "checkpoint.json"), jobs=jobs))
+        write(folder / "worker.json", start)
+        write(folder / "browser-cleanup.json", dict(closed=False, startedAt=start["startedAt"]))
+
+        def proceed():
+            authorize(folder)
+            if mod.research.get("/users/self")["body"]["id"] != account:
+                raise PermissionError("Study account changed")
+            catalog = {r["id"]:r for r in history["rows"]}
+            outcome = test_blocks(folder, mod, plan, account, catalog, {}, batch, continuation=(jobs, index))
+            write(folder / "extension-close.json", dict(at=mod.research.now(), outcome=outcome))
+
+        connected(folder, mod, on_ready=proceed)
+        last = read(folder / "browser-cleanup.json", {})
+        if not last.get("closed") or last.get("remaining") != 0 or last == prior:
+            raise RuntimeError("Review recovery page closure")
+
+
 def main(args):
     folder = args.folder.resolve()
+    if getattr(args, "resume", False):
+        if any((args.question, args.prediction, args.reject)):
+            raise ValueError("Continuation uses only the recorded plan")
+        return resume(folder)
     t = authorize(folder)
     if (t["slots"] != 2 or not 1 <= args.pairs <= 20 or not 0 < args.threshold < 1
-            or not all(s.strip() for s in (args.question, args.prediction, args.reject))):
+            or not all(s and s.strip() for s in (args.question, args.prediction, args.reject))):
         raise ValueError("Declare a paired test, a positive development gap and a rejection condition")
     experiment = getattr(args, "experiment", "addition")
     comparison = ("固定三信号及交易设置，只将衰减从 8 改为 12，比较普通和可投资换手、收益、初筛及 Test 时段表现。"
@@ -466,6 +662,8 @@ def main(args):
                   "每组在相同交易设置下增加一个信号，比较与开局名单的最高相关、可投资收益、夏普和换手。")
     if experiment == "weight":
         comparison = "两条基础信号保持单位权重，仅第三条来源的系数取 0、0.5 或 1，比较可投资收益、换手和与开局名单的最高相关。"
+    if experiment == "neutral":
+        comparison = "固定三信号、等权和衰减 8，行业中性化改为子行业中性化，比较子股票池夏普、门槛、余量、初筛、收益及共存。"
     plan = dict(binding={k:t[k] for k in ("cycle", "version", "executor")}, slots=2,
                 question=args.question, prediction=args.prediction, rejectIf=args.reject,
                 comparison=comparison, experiment=experiment,
@@ -477,10 +675,11 @@ def main(args):
 if __name__ == "__main__":
     cli = argparse.ArgumentParser()
     cli.add_argument("folder", type=Path)
-    cli.add_argument("question")
-    cli.add_argument("prediction")
-    cli.add_argument("reject")
-    cli.add_argument("--experiment", choices=("addition", "decay", "weight"), default="addition")
+    cli.add_argument("question", nargs="?")
+    cli.add_argument("prediction", nargs="?")
+    cli.add_argument("reject", nargs="?")
+    cli.add_argument("--resume", action="store_true")
+    cli.add_argument("--experiment", choices=("addition", "decay", "weight", "neutral"), default="addition")
     cli.add_argument("--pairs", type=int, default=12)
     cli.add_argument("--axis", choices=("overlap", "quality"), default="overlap")
     cli.add_argument("--threshold", type=float, default=.035)

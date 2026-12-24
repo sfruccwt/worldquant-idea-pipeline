@@ -492,5 +492,277 @@ class Weight(unittest.TestCase):
         self.assertFalse(read(run.folder/"checkpoint.json")["inflight"])
 
 
+class Neutral(unittest.TestCase):
+    def setUp(self):
+        self.s = search()
+        self.s.plan["experiment"] = "neutral"
+        self.batch, self.flow = study.draw(self.s, 2)
+
+    def test_only_neutralization_changes(self):
+        self.assertEqual(self.flow["distinctSources"], 6)
+        self.assertEqual([r["arm"] for r in self.batch], ["industry","subindustry","subindustry","industry"])
+        for pair in (self.batch[:2], self.batch[2:]):
+            a,b = sorted(pair, key=lambda r:r["arm"])
+            self.assertEqual(a["formula"], b["formula"])
+            self.assertEqual(list(a["benchmarks"]), list(b["benchmarks"]))
+            self.assertEqual(len(a["benchmarks"]), 3)
+            self.assertEqual(a["settings"], dict(neutralization="INDUSTRY",truncation=.01,decay=8))
+            self.assertEqual(b["settings"], dict(a["settings"],neutralization="SUBINDUSTRY"))
+            self.assertEqual((a["role"], b["role"]), ("control", "candidate"))
+
+    def test_that_formula_at_a_third_setting_excludes_the_pair(self):
+        self.s.seen.add(self.s.api.request_key(dict(regular=self.batch[0]["formula"],
+                                                     settings={"neutralization":"MARKET"})))
+        fresh, stats = study.draw(self.s, 2)
+        self.assertGreaterEqual(stats["excluded"]["priorFormula"], 1)
+        self.assertFalse(any(j["formula"]==self.batch[0]["formula"] for j in fresh))
+
+    def test_unplanned_formula_decay_and_missing_side(self):
+        a,b = [dict(r,outcome={}) for r in self.batch[:2]]
+        for change in (dict(formula="x"),dict(settings=dict(b["settings"],decay=12)),
+                       dict(settings=dict(b["settings"],neutralization="MARKET")),dict(benchmarks={})):
+            with self.assertRaisesRegex(ValueError, "neutralization"):
+                study.paired([a,dict(b,**change)], study.NEUTRAL)
+        with self.assertRaisesRegex(ValueError, "Both assignments"):
+            study.paired([a],study.NEUTRAL)
+
+    def test_displayed_equality_keeps_platform_decision(self):
+        row = dict(name="LOW_SUB_UNIVERSE_SHARPE", value=.99,limit=.99,result="FAIL")
+        self.assertEqual(study.subpool([row]), dict(subMargin=0.,subPass=False,subSharpe=.99,subLimit=.99))
+        self.assertIs(study.subpool([dict(row,result="PASS")])["subPass"],True)
+        self.assertIsNone(study.subpool([dict(row,result="PENDING")])["subPass"])
+
+    def test_partial_and_ambiguous_checks(self):
+        row = dict(name="LOW_SUB_UNIVERSE_SHARPE",value=.73,result="PASS")
+        self.assertEqual(study.subpool([]), {})
+        self.assertEqual(study.subpool([row,row]), {})
+        self.assertEqual(study.subpool([row]), dict(subSharpe=.73,subLimit=None,subMargin=None,subPass=True))
+        for v in (True, "0.7", float("inf")):
+            self.assertIsNone(study.subpool([dict(row,limit=v)])["subMargin"])
+
+    def test_margin_pass_test_and_unknown_denominators(self):
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            write(folder/"extension-plan.json",self.s.plan)
+            write(folder/"development.json",dict(comparisonUniverse={"fixed":"submitted"}))
+            jobs = []
+            for row,value,limit,result in zip(self.batch,[.91,.93,1.1],[.94,.91,.9],["FAIL","PASS","PASS"]):
+                job = observed(row)
+                checks = job["detail"]["is"]["checks"]
+                selected = next(c for c in checks if c["name"]=="LOW_SUB_UNIVERSE_SHARPE")
+                selected.update(value=value,limit=limit,result=result)
+                job["detail"]["test"] = dict(bookSize=200,startDate="2022-12-31",returns=.05)
+                write(folder/("study-pairs-"+job["alpha"]+".json"),snap(job))
+                jobs.append(job)
+            stats = study.report(folder,self.batch,jobs)
+            changes = read(folder/"extension-results.json")["pairs"][0]["change"]
+            self.assertEqual([changes[key] for key in study.SUBPOOL], [.02,-.03,.05])
+            self.assertEqual(stats["metrics"]["subMargin"],dict(measured=1,median=.05,higher=1,lower=0))
+            self.assertEqual(stats["metrics"]["testOrdinary"]["measured"],1)
+            self.assertEqual(stats["subPass"], dict(counts={"subindustry":1,"unknown":1},bounds=[.5,1.]))
+            self.assertEqual(stats["subPass"], stats["initial"])
+
+
+class Reconnect(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.folder = root = Path(temp.name)
+        config = search()
+        self.plan = dict(config.plan, experiment="addition")
+        self.ticket = dict(config.binding, slots=2, ticket=config.plan["seed"],
+                           drain=config.plan["drain"], start=iso(10))
+        self.batch,_ = study.draw(config,2)
+        self.port = port = Simulations(root,["running","running"])
+        port.research.BASE_SETTINGS = config.api.BASE_SETTINGS
+        port.research.get = lambda _:{"body":{"id":"owner"}}
+        port.research.account = lambda **kw:{}
+        port.research.request_key = config.api.request_key
+        port.research.actual_key = lambda r: (r["key"][0], tuple(map(tuple,r["key"][1])))
+        def receive(j,jobs):
+            port.receive(j,jobs)
+            j["detail"]["key"] = port.research.request_key(j["request"])
+        port.dispatch.receive = receive
+        start = dict(pid=99,startedAt=self.ticket["start"],binding=config.binding)
+        self.jobs = []
+        for i,r in enumerate(self.batch):
+            request = dict(type="REGULAR",regular=r["formula"],settings=port.research.BASE_SETTINGS | r["settings"])
+            j = dict(r,state="planned",request=request)
+            if i<2:
+                name = "dispatch-"+str(i)
+                sid = "pending"+str(i)
+                receipt = dict(status=201,headers={"location":"/simulations/"+sid})
+                j.update(state="running",dispatch=receipt,simulation=sid,attempts=[name],dispatchCommand=name)
+                write(root/(name+".json"),receipt)
+            self.jobs.append(j)
+        self.error = "Error: MCP request timeout"
+        self.command = dict(id="read-id", action="api", request=dict(method="GET",path="/simulations/pending0"))
+        for name,value in {"worker":start, "trial-start":start, "binding":config.binding,
+                "browser-cleanup":dict(closed=True,remaining=0,at=iso(90)),
+                "consultant-history":dict(account="owner",cutoff=iso(10),rows=[]),
+                "development":dict(comparisonUniverse={"fixed":"submitted"}),
+                "extension-plan":self.plan,"extension-batch":self.batch,
+                "command":self.command,"read-id":dict(error=self.error)}.items():
+            write(root/(name+".json"),value)
+        for mock in (patch.object(study, "worker", return_value=port),
+                     patch.object(study, "authorize", return_value=self.ticket),
+                     patch.object(study, "current_trial"), patch.object(study,"monitor_accepted"),
+                     patch.object(study.time,"time",return_value=100),patch.object(study.time,"sleep")):
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def prepare(self):
+        self.assertTrue(study.pause_on_read(self.folder,self.port,self.jobs,0,self.error))
+        write(self.folder/"results-state.json",self.jobs)
+        study.snapshot(self.port,self.jobs,"interrupted")
+
+    def connect(self,folder,mod,on_ready):
+        on_ready()
+        write(folder/"browser-cleanup.json",dict(closed=True,remaining=0,at=iso(160)))
+
+    def resume(self):
+        with patch.object(study,"connected",self.connect):
+            study.resume(self.folder)
+
+    def test_continue_original_block_before_next_two_sends(self):
+        self.prepare()
+        self.resume()
+        ids = [j["id"] for j in self.jobs]
+        self.assertEqual(self.port.waves,[set(ids[2:])])
+        self.assertEqual(self.port.reads,ids)
+        self.assertEqual(read(self.folder/"checkpoint.json")["completed"],4)
+        self.assertEqual(read(self.folder/"extension-resume.json")["jobs"],self.jobs)
+        with self.assertRaises(PermissionError):
+            self.resume()
+
+    def test_partial_completion_and_remaining_detail(self):
+        self.port.dispatch.receive(self.jobs[1],self.jobs)
+        self.port.reads.clear()
+        self.jobs[0].update(state="awaiting_detail",alpha="detail")
+        self.command["request"]["path"] = "/alphas/detail"
+        write(self.folder/"command.json",self.command)
+        self.prepare()
+        self.resume()
+        self.assertNotIn(self.jobs[1]["id"],self.port.reads)
+        self.assertEqual(len(self.port.waves),1)
+
+    def test_no_continuation_of_uncertain_post_or_unrelated_get(self):
+        for method,path in (("POST","/simulations"),("GET","/simulations/other")):
+            write(self.folder/"command.json",dict(self.command,request=dict(method=method,path=path)))
+            self.assertFalse(study.pause_on_read(self.folder,self.port,self.jobs,0,self.error))
+        write(self.folder/"command.json",self.command)
+        self.jobs[1]["state"]="uncertain"
+        self.assertFalse(study.pause_on_read(self.folder,self.port,self.jobs,0,self.error))
+
+    def test_no_new_dispatch_after_an_intervening_match(self):
+        self.prepare()
+        key=self.port.research.request_key(self.jobs[-1]["request"])
+        self.port.research.account=lambda **kw: {"new":dict(author="owner",type="REGULAR",key=key)}
+        self.resume()
+        self.assertEqual(read(self.folder/"extension-close.json")["outcome"],"history_changed")
+        self.assertEqual(read(self.folder/"extension-refresh.json")["conflicts"],[self.jobs[-1]["id"]])
+        self.assertEqual(len(self.port.reads),2)
+        self.assertFalse(self.port.waves or read(self.folder/"checkpoint.json")["queued"])
+
+    def test_reject_modified_plan_worker_wave_or_queue(self):
+        self.prepare()
+        for filename,field,value in (("extension-plan","drain",iso(4000)),("worker","binding",{}),
+                ("extension-interruption","index",1),("checkpoint","phase","paused"),("dispatch-0","status",403)):
+            path=self.folder/(filename+".json")
+            item=read(path)
+            write(path, dict(item,**{field:value}))
+            with self.assertRaises((PermissionError,ValueError)):
+                self.resume()
+            write(path,item)
+        for name,value in (("request",{}),("dispatchCommand","sent"),("attempts",[]),
+                            ("state","superseded"),("requestStartedAt",iso(75))):
+            write(self.folder/"results-state.json",self.jobs[:-1]+[dict(self.jobs[-1],**{name:value})])
+            with self.assertRaises(ValueError):
+                self.resume()
+        self.assertFalse(self.port.waves or self.port.reads)
+
+    def test_stop_deadline_and_unclean_exit_precede_connection(self):
+        self.prepare()
+        with patch.object(study.time,"time",return_value=2400), self.assertRaises(PermissionError):
+            self.resume()
+        write(self.folder/"browser-cleanup.json",dict(closed=False))
+        with self.assertRaises(RuntimeError):
+            self.resume()
+        (self.folder/"STOP").touch()
+        with self.assertRaises(PermissionError):
+            self.resume()
+        self.assertFalse(self.port.reads)
+
+    def test_confirm_same_account_before_queries(self):
+        self.prepare()
+        self.port.research.get=lambda _ : {"body":{"id":"other"}}
+        with self.assertRaises(PermissionError):
+            self.resume()
+        self.assertFalse(self.port.waves or self.port.reads)
+
+    def test_no_new_pair_with_little_time(self):
+        self.prepare()
+        with patch.object(study.time,"time",return_value=2300):
+            self.resume()
+        self.assertEqual(len(self.port.reads),2)
+        self.assertFalse(self.port.waves)
+        self.assertEqual(read(self.folder/"extension-close.json")["outcome"],"cutoff")
+
+    def test_interruption_keeps_tail_only_once(self):
+        port=self.port
+        def register(jobs,*args,**kwargs):
+            jobs.extend(self.jobs)
+            return []
+        port.register=register
+        for job in self.jobs[:2]:
+            job["state"]="planned"
+            for k in ("dispatch", "simulation", "attempts", "dispatchCommand"):
+                job.pop(k)
+        def disconnect(j,jobs):
+            raise RuntimeError(self.error)
+        port.dispatch.receive=disconnect
+        def dispatch(jobs,scoped,*args,**kwargs):
+            port.waves.append(scoped)
+            for i,j in enumerate(jobs[:2]):
+                name="dispatch-"+str(i)
+                j.update(state="running",dispatch=read(self.folder/(name+".json")),attempts=[name],
+                         dispatchCommand=name,simulation="pending"+str(i))
+        port.fill_slots=dispatch
+        with self.assertRaisesRegex(RuntimeError,"MCP request timeout"):
+            study.test_blocks(self.folder,port,self.plan,"owner",{},{},self.batch)
+        self.assertEqual(read(self.folder/"checkpoint.json")["queued"],[j["id"] for j in self.jobs[2:]])
+        write(self.folder/"results-state.json",self.jobs)
+        with self.assertRaisesRegex(RuntimeError,"MCP request timeout"):
+            self.resume()
+        self.assertFalse(read(self.folder/"checkpoint.json")["queued"])
+        self.assertEqual(read(self.folder/"checkpoint.json")["inflight"],[j["id"] for j in self.jobs[:2]])
+        self.assertEqual(port.waves,[{j["id"] for j in self.jobs[:2]}])
+
+    def test_same_formula_and_other_settings_on_a_new_id(self):
+        self.plan["experiment"]="neutral"
+        key=self.port.research.request_key(self.jobs[2]["request"])
+        self.port.research.account=lambda **kw: {
+            "new":dict(author="owner",type="REGULAR",key=(key[0],(("decay",12),)))}
+        conflicts=study.recent_requests(self.folder,self.port,"owner",self.jobs,self.plan,{"cutoff":iso(15)})
+        self.assertIn(self.jobs[2]["id"],conflicts)
+
+    def test_permanent_seal_and_same_wave_completion(self):
+        self.port.dispatch.receive(self.jobs[0],self.jobs)
+        key=self.port.research.request_key(self.jobs[3]["request"])
+        self.port.research.account=lambda **kw: {
+            self.jobs[0]["alpha"]:dict(author="owner",type="REGULAR",key=key)}
+        query=(self.folder,self.port,"owner",self.jobs,self.plan,{"cutoff":iso(15)})
+        self.assertEqual(study.recent_requests(*query),[])
+        with patch.object(study,"settled_requests",return_value={key:"closed"}):
+            self.assertEqual(study.recent_requests(*query),[self.jobs[3]["id"]])
+
+    def test_stale_close_insufficient(self):
+        self.prepare()
+        def lost_exit(folder,mod,on_ready):
+            on_ready()
+        with patch.object(study,"connected",lost_exit), self.assertRaisesRegex(RuntimeError,"closure"):
+            study.resume(self.folder)
+
+
 if __name__=="__main__":
     unittest.main()
