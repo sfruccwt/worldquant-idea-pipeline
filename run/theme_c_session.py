@@ -560,7 +560,8 @@ class Session:
                 for job in self.jobs:
                     reason = hold.get(job["id"], "")
                     if reason.startswith(("unknown_field:", "outside_coverage:", "refresh_theme",
-                                          "reserved_assignment:", "vector_requires_reduction:")):
+                                          "reserved_assignment:", "vector_requires_reduction:",
+                                          "empty_statement:")):
                         job.update(state="rejected", reason=reason)
                         self.checkpoint()
                 if jobs:

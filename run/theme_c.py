@@ -50,8 +50,16 @@ def register(folder, proposal, catalog, choices, theme_id, at):
 
 
 def scoped_issue(request, field_types):
-    """Reject only confirmed local name and direct VECTOR input errors."""
-    tokens = [token[0] for token in theme.tokens(request["regular"])]
+    """Reject confirmed syntax, name and direct VECTOR input errors."""
+    code = request["regular"]
+    matches = theme.tokens(code)
+    tokens = [token[0] for token in matches]
+    for left, right in zip(matches, matches[1:]):
+        if left[0] == right[0] == ";":
+            start = right.start()
+            line = code.count("\n", 0, start) + 1
+            column = start - code.rfind("\n", 0, start)
+            return f"empty_statement:{line}:{column}"
     assignments = {
         name for i, name in enumerate(tokens[:-1])
         if (i == 0 or tokens[i - 1] == ";") and tokens[i + 1] == "="

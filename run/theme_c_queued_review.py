@@ -1,9 +1,33 @@
 """Keep C's platform checks and curve reads independent until the admission transaction."""
 
+from math import isfinite
+
 import brain_parallel_reserve as bank
 import theme_c as c
+from theme_c_book import pair
 from theme_c_review_reads import Read, ReferenceArchive, ReviewReads, platform_next, verified_curve, verify_original
 from theme_c_transport import factor, instant, read, retry_after, write
+
+
+def known_conflict(detail, groups, curve):
+    """Return a proved conflict from curves already available to the review."""
+    for group, opponents in groups:
+        for opponent in opponents:
+            if opponent["id"] == detail["id"]:
+                continue
+            try:
+                comparison = pair(detail, opponent, group, curve)
+            except LookupError:
+                continue
+            r = comparison["r"]
+            if r is None or not -1 <= r <= 1 or comparison["allowed"]:
+                continue
+            sharpes = (comparison["candidateSharpe"], comparison["counterpartSharpe"])
+            if any(v is None for d in (detail, opponent) for v in factor.sharpe_basis(d).values()):
+                continue
+            if all(isinstance(v, (int, float)) and isfinite(v) for v in sharpes):
+                return comparison
+    return None
 
 
 class QueuedReview:
@@ -18,8 +42,11 @@ class QueuedReview:
         self.reads = ReviewReads(self.events)
         self.snapshot = None
         self.snapshot_until = 0
+        self.snapshot_stamp = None
         self.reference_ids = set()
         self.curves = {}
+        self.screen_revision = None
+        self.screened = {}
         self.waiting = read(self.folder / "review-blockers.json", {})
         config = read(self.folder / "reference-cache.json", {})
         manifest = read(session.reserve.root / config["manifest"]) if config.get("manifest") else {}
@@ -61,14 +88,69 @@ class QueuedReview:
             write(self.folder / "review-blockers.json", waiting)
             self.waiting = waiting
 
-    def references(self, jobs, submitted):
+    def reference_stamp(self):
+        paths = (*self.session.reserve.paths.values(), bank.BANK / "submitted-current.json")
+        stamps = []
+        for path in paths:
+            try:
+                stamps.append(path.stat().st_mtime_ns)
+            except FileNotFoundError:
+                stamps.append(None)
+        return tuple(stamps)
+
+    def current_snapshot(self):
         s = self.session
-        if self.snapshot is None or s.clock() >= self.snapshot_until:
+        if (self.snapshot is None or s.clock() >= self.snapshot_until
+                or self.reference_stamp() != self.snapshot_stamp):
             with bank.reserve_transaction():
                 self.snapshot = s.reserve.snapshot()
+                self.snapshot_stamp = self.reference_stamp()
             self.snapshot_until = s.clock() + 30
+        return self.snapshot
+
+    def local_conflicts(self, pending):
+        s = self.session
+        if not pending or s.submitted is None or not s.account_verified:
+            return {}
+        ready = [job for job in pending
+                 if job["stage"] in ("prepare", "check", "prod") and not self.missing((job["alpha"],))]
+        if not ready:
+            return {}
         try:
-            s.reserve.validate_submitted(self.snapshot, submitted, s.account)
+            roster_at = instant(s.submitted["at"])
+            now = s.clock()
+            if roster_at > now:
+                return {}
+            submitted = s.submitted["body"]["results"]
+            snapshot = self.current_snapshot()
+            s.reserve.validate_submitted(snapshot, submitted, s.account)
+        except (LookupError, OSError, ValueError):
+            return {}
+        revision = (self.snapshot_until, self.snapshot_stamp, roster_at, len(self.curves))
+        if revision != self.screen_revision:
+            self.screened.clear()
+            self.screen_revision = revision
+        result = {}
+        for job in ready:
+            alpha, detail = job["alpha"], job["detail"]
+            if alpha not in self.screened:
+                peers = s.reserve.peers(snapshot, submitted, detail["settings"])
+                reserve = (r["detail"] for r in reversed(peers)
+                           if r["reserveAdmission"].get("active") is True
+                           and instant(r["reserveAdmission"]["asOf"]) <= now)
+                published = (r for r in submitted
+                             if r.get("dateSubmitted") and instant(r["dateSubmitted"]) <= roster_at)
+                self.screened[alpha] = known_conflict(
+                    detail, (("reserve", reserve), ("submitted", published)), self.curve)
+            if self.screened[alpha]:
+                result[alpha] = self.screened[alpha]
+        return result
+
+    def references(self, jobs, submitted):
+        s = self.session
+        try:
+            snapshot = self.current_snapshot()
+            s.reserve.validate_submitted(snapshot, submitted, s.account)
         except LookupError as error:
             s.submitted = None
             self.snapshot_until = 0
@@ -77,7 +159,7 @@ class QueuedReview:
         required = {}
         for job in jobs:
             settings = (job.get("detail") or job["request"])["settings"]
-            peers = s.reserve.peers(self.snapshot, submitted, settings)
+            peers = s.reserve.peers(snapshot, submitted, settings)
             required[job["id"]] = submitted_ids | {row["alpha"] for row in peers}
         self.reference_ids = set().union(*required.values())
         return required
@@ -157,9 +239,13 @@ class QueuedReview:
     def work(self):
         s = self.session
         pending = s.pending()
+        conflicts = self.local_conflicts(pending)
+        waiting = {j["alpha"]: dict(stage=j["stage"], coexistence=conflicts[j["alpha"]])
+                   for j in pending if j["alpha"] in conflicts}
+        pending = [j for j in pending if j["alpha"] not in conflicts]
         relevant = pending + [j for j in s.live() if j["role"] == "candidate"]
         if not relevant or (not pending and s.clock() >= s.drain):
-            self.remember_waiting({})
+            self.remember_waiting(waiting)
             return False
         action = "admit" if pending else "study"
         s.verify_account(action)
@@ -180,7 +266,6 @@ class QueuedReview:
         submitted = s.roster(action)
         by_job = self.references(relevant, submitted)
         offers = {Read("curve", a, 2): instant(s.trial["claimed"]) for a in self.missing(self.reference_ids)}
-        waiting = {}
         for job in pending:
             alpha = job["alpha"]
             try:

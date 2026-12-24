@@ -32,6 +32,7 @@
 !/tests/test_theme_c.py
 !/tests/test_theme_c_session.py
 !/tests/test_queued_review.py
+!/tests/test_c_local_review.py
 !/run/brain_idea_opening.py
 !/run/brain-idea-themes.json
 !/run/test-brain-idea-opening.py
