@@ -160,6 +160,36 @@ def check_health(jobs, now):
     return health
 
 
+def first_check(options, jobs, now):
+    """Alternate available age groups without keeping an otherwise free channel idle."""
+    best = min(options)
+    if best[0] != 1 or best[-1].get("checkHistory"):
+        return best, None
+    groups = {}
+    for item in options:
+        row = item[-1]
+        if item[0] != 1 or row.get("checkHistory") or not row.get("completedAt"):
+            continue
+        age = now - queue.seconds(row["completedAt"])
+        if 0 <= age <= 180:
+            arm = "prompt"
+        elif age >= 600:
+            arm = "held"
+        else:
+            continue
+        if arm not in groups or item < groups[arm]:
+            groups[arm] = item
+    if len(groups) != 2 or not any(best is item for item in groups.values()):
+        return best, None
+    index = sum(bool((events[0].get("schedule") or {}).get("ageChoice"))
+                for job in jobs if (events := job.get("checkHistory")))
+    cycle = (best[-1].get("binding") or {}).get("cycle", 0)
+    selected = ("held", "prompt")[(index+cycle) % 2]
+    record = dict(position=index+1, selected=selected, original=best[-1]["id"],
+                  alternatives={k:v[-1]["id"] for k,v in groups.items()})
+    return groups[selected], record
+
+
 def choose(jobs, now, deadline=float("inf")):
     health = check_health(jobs, now)
     if now >= deadline or now < health["nextProbeAt"]:
@@ -189,9 +219,12 @@ def choose(jobs, now, deadline=float("inf")):
                 quality = queue.score(row)[:2] if not row.get("checkHistory") else (0, 0)
                 options.append((order, quality, due, row["id"], url, row))
     if options:
-        order, _, due, _, url, row = min(options)
+        selected, comparison = first_check(options, jobs, now)
+        order, _, due, _, url, row = selected
         row["advisorPath"] = url
         row["advisorSchedule"] = dict(route=url, due=due, priority=order, selected=now)
+        if comparison:
+            row["advisorSchedule"]["ageChoice"] = comparison
         if not row.get("checkHistory") and url:
             index = sum(bool(j.get("checkHistory")) for j in jobs)
             cycle = (row.get("binding") or {}).get("cycle", 0)

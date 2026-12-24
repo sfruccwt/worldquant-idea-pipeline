@@ -158,6 +158,32 @@ def attribution(target, references):
                        components=contributions, byYear=years.to_dict(orient="index"))
 
 
+def test_breakdown(daily, result, test):
+    """Apply pre-test slopes to the same references during the reported test period."""
+    if not test or not test.get("startDate") or not result["components"]:
+        return None
+    cut = pd.Timestamp(test["startDate"])
+    before = daily.loc[(daily.index < cut) & daily.matched]
+    later = daily.loc[daily.index >= cut]
+    shared = later.loc[later.matched]
+    if shared.empty or len(before) < 500:
+        return None
+    names = list(result["components"])
+    _, fit = attribution(before.actual, {k: before[k] for k in names})
+    if not fit["slopes"]:
+        return None
+    amounts = {k: float(shared[k].sum() * fit["slopes"][k]) for k in names}
+    full = {k: float(shared[k].sum() * result["slopes"][k]) for k in names}
+    total = float(later.actual.sum())
+    summary = dict(startDate=test["startDate"], first=str(later.index.min().date()),
+                   last=str(later.index.max().date()), fitStart=fit["first"], fitEnd=fit["last"], fitDays=fit["matched"],
+                   days=len(later), matched=len(shared), slopes=fit["slopes"], total=total,
+                   components=amounts, residual=total-sum(amounts.values()), withFullSlopes=full)
+    if test.get("pnl") is not None and isfinite(test["pnl"]):
+        summary.update(platformTest=test["pnl"], dailyMinusTest=total-test["pnl"])
+    return summary
+
+
 def compare_platform(result, pnl):
     """Compare totals while keeping the daily benchmark estimate fixed."""
     if pnl is None or not isfinite(pnl):
@@ -185,6 +211,11 @@ def account_text(trade, labels, result):
         text += (f"按实际模拟盈亏分年，贡献最大的是 {best} 年（{part:+,.0f}），"
                  f"其余年份合计 {total-part:+,.0f}，共 {sum(v['actual'] > 0 for v in years.values())}"
                  f" 个盈利年份。分年仅定位收益集中期。")
+    section = result.get("testBreakdown")
+    if section:
+        terms = "、".join(f"{section['components'][k]:+,.0f}" for k in result["components"])
+        text += (f"用测试期前的系数分解测试期逐日盈亏 {section['total']:,.0f}，"
+                 f"各参照按上文顺序贡献 {terms}，余差 {section['residual']:+,.0f}。")
     check = result.get("totals")
     if check and check["dailyMinusIS"]:
         text += f"平台 IS 汇总 {check['platformIS']:,.0f}，逐日合计与之相差 {check['dailyMinusIS']:+,.0f}。"
@@ -220,6 +251,7 @@ def reconcile_attribution(folder, jobs):
         target = series(alpha).loc[settings["startDate"]:settings["endDate"]]
         daily, detail = attribution(target, references)
         detail["totals"] = compare_platform(detail, pnl)
+        detail["testBreakdown"] = test_breakdown(daily, detail, job["detail"].get("test"))
         trade = job.get("trade") or job.get("title") or job["prediction"]
         if labels:
             trade = "按" + "、".join(labels.values()) + "各自的横截面标准分加总，做多高分股、做空低分股"

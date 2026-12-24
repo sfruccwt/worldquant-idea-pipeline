@@ -563,6 +563,70 @@ class Neutral(unittest.TestCase):
             self.assertEqual(stats["subPass"], stats["initial"])
 
 
+class MarketComparison(unittest.TestCase):
+    def setUp(self):
+        self.search = search("0111")
+        self.search.plan["experiment"] = "market"
+        self.batch, self.flow = study.draw(self.search, 2)
+
+    def test_same_positions_rule_with_alternating_order(self):
+        self.assertEqual([j["arm"] for j in self.batch], ["market","industry","industry","market"])
+        self.assertEqual(self.flow["distinctSources"],6)
+        self.assertEqual(len({j["id"] for j in self.batch}),4)
+        for pair in (self.batch[:2],self.batch[2:]):
+            left,right=sorted(pair,key=lambda j:j["arm"])
+            self.assertEqual(left["role"],"control")
+            self.assertEqual(right["role"],"candidate")
+            self.assertEqual(left["settings"],dict(neutralization="INDUSTRY",decay=8,truncation=.01))
+            self.assertEqual(right["settings"],dict(left["settings"],neutralization="MARKET"))
+            self.assertEqual(left["formula"],right["formula"])
+            self.assertEqual(list(left["benchmarks"]),list(right["benchmarks"]))
+            self.assertEqual(right["forecast"]["neutralization"],"MARKET")
+            self.assertEqual(left["forecast"]["contrast"],"market")
+
+    def test_registration_excludes_formulas_seen_at_other_settings(self):
+        prior = dict(regular=self.batch[0]["formula"],settings={"neutralization":"SUBINDUSTRY"})
+        self.search.seen.add(self.search.api.request_key(prior))
+        chosen,stats = study.draw(self.search,2)
+        self.assertGreaterEqual(stats["excluded"]["priorFormula"],1)
+        self.assertNotIn(prior["regular"], {j["formula"] for j in chosen})
+
+    def test_crossed_group_and_changed_turnover_settings_rejected(self):
+        right,left=[dict(j,outcome={}) for j in self.batch[:2]]
+        for change in (dict(neutralization="SUBINDUSTRY"),dict(decay=6),dict(truncation=.03)):
+            other = dict(right,settings=right["settings"] | change)
+            with self.assertRaisesRegex(ValueError,"neutralization"):
+                study.paired([left,other],study.MARKET)
+        with self.assertRaisesRegex(ValueError,"Both assignments"):
+            study.paired([left,right],study.NEUTRAL)
+
+    def test_market_minus_industry_preserves_unknowns_and_test_book(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write(root/"extension-plan.json",self.search.plan)
+            write(root/"development.json",dict(comparisonUniverse={"fixed":"submitted"}))
+            jobs=[]
+            for r in self.batch[:3]:
+                market = r["arm"]=="market"
+                j = observed(r,.07 if market else .05)
+                sub = next(x for x in j["detail"]["is"]["checks"] if x["name"]=="LOW_SUB_UNIVERSE_SHARPE")
+                sub.update(value=.8 if market else .9,limit=.85,result="FAIL" if market else "PASS")
+                j["detail"]["test"]=dict(startDate="2022-12-31",bookSize=200,returns=.03,
+                    investabilityConstrained=dict(bookSize=200,returns=.025 if market else .02))
+                jobs.append(j)
+                write(root/("study-pairs-"+j["alpha"]+".json"),snap(j))
+            stats=study.report(root,self.batch,jobs)
+            table=read(root/"extension-results.json")
+            first,second=table["pairs"]
+            self.assertAlmostEqual(first["change"]["investable"],.02)
+            self.assertAlmostEqual(first["change"]["testInvestable"],.005)
+            self.assertEqual(first["change"]["subMargin"],-.1)
+            self.assertEqual(second["market"]["state"],"unsent")
+            self.assertEqual(stats["subPass"],dict(counts={"industry":1,"unknown":1},bounds=[-1.,-.5]))
+            self.assertEqual(stats["initial"],stats["subPass"])
+            self.assertEqual(stats["metrics"]["investable"]["measured"],1)
+
+
 class Reconnect(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()

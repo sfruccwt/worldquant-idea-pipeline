@@ -25,6 +25,9 @@ from brain_v5_session import accepted_flight, connected, verify_previous_exit, w
 ADDITION = ("base", "third")
 DECAY = ("standard", "longer")
 NEUTRAL = ("industry", "subindustry")
+MARKET = ("industry", "market")
+GROUPINGS = {"neutral": NEUTRAL, "market": MARKET}
+GROUP_ARMS = set().union(*GROUPINGS.values())
 WEIGHT = ("base", "half", "third")
 SUBPOOL = ("subSharpe", "subLimit", "subMargin")
 IS = ("maxR", "ordinary", "investable", "sharpe", "turnover", "constrainedTurnover")
@@ -100,15 +103,16 @@ def decay_pair(search, group, index):
 
 
 def neutral_pair(search, group, index):
-    """Compare industry and subindustry grouping at a fixed trading horizon."""
+    """Compare a registered alternative to industry grouping, holding the formula fixed."""
     signal = prepare_pair(search, group, index)[1]
+    experiment = search.plan["experiment"]
     rows = []
-    for arm, suffix, role in zip(NEUTRAL, ("I", "S"), ("control", "candidate")):
-        rows.append(dict(signal, id=signal["id"][:-1]+suffix, arm=arm, role=role,
-                         family=f"neutral-{search.cycle}-{index}",
+    for arm, role in zip(GROUPINGS[experiment], ("control", "candidate")):
+        rows.append(dict(signal, id=signal["id"][:-1]+arm[0].upper(), arm=arm, role=role,
+                         family=f"{experiment}-{search.cycle}-{index}",
                          settings=dict(signal["settings"], decay=8, neutralization=arm.upper()),
-                         designReview="三条来源、标准分权重、衰减和截尾固定，分别在行业和子行业内比较股票。",
-                         forecast=dict(signal["forecast"], contrast="neutral", neutralization=arm.upper())))
+                         designReview="三条来源、标准分权重、衰减和截尾固定，只改变中性化分组。",
+                         forecast=dict(signal["forecast"], contrast=experiment, neutralization=arm.upper())))
     return rows
 
 
@@ -154,10 +158,11 @@ def draw(search, count):
     pool = extensions(search.pool, plan["axis"], plan["threshold"])
     old = set(search.seen)
     experiment = plan.get("experiment", "addition")
-    form = {"addition":prepare_pair, "decay":decay_pair, "weight":weighted_group, "neutral":neutral_pair}[experiment]
+    form = neutral_pair if experiment in GROUPINGS else {
+        "addition":prepare_pair, "decay":decay_pair, "weight":weighted_group}[experiment]
     weight = experiment == "weight"
     width = 3 if weight else 2
-    unique = experiment in {"weight", "decay", "neutral"}
+    unique = experiment != "addition"
     prior_formulas = {k[0] for k in old if k} if unique else set()
     used, chosen, skipped = set(), [], Counter()
     offset = int(plan["seed"][-1], 16) % (6 if weight else 2)
@@ -225,9 +230,9 @@ def observation(job, snapshot, opening):
                ordinary=number(data.get("returns")), investable=number(constrained.get("returns")),
                constrainedTurnover=number(constrained.get("turnover")),
                simulation=decision(data.get("checks") or [], simulation=True))
-    if job["arm"] in NEUTRAL:
+    if job["arm"] in GROUP_ARMS:
         out.update(subpool(data.get("checks") or []))
-    if job["arm"] in DECAY + NEUTRAL or "multiplier" in job["forecast"]:
+    if job["arm"] in DECAY or job["arm"] in GROUP_ARMS or "multiplier" in job["forecast"]:
         test = job["detail"].get("test") or {}
         if (test.get("startDate") == "2022-12-31" and number(data.get("bookSize"))
                 and test.get("bookSize") == data["bookSize"]):
@@ -260,7 +265,7 @@ def observation(job, snapshot, opening):
 
 
 def metrics_for(arms):
-    if arms == NEUTRAL:
+    if arms in GROUPINGS.values():
         return IS + TEST + SUBPOOL
     return IS + TEST if arms == DECAY else IS
 
@@ -282,11 +287,11 @@ def paired(rows, arms=ADDITION):
                     or len(left["benchmarks"]) != 3 or left["settings"]["decay"] != 8
                     or dict(left["settings"], decay=12) != right["settings"]):
                 raise ValueError("Only the decay setting may differ")
-        elif arms == NEUTRAL:
+        elif arms in GROUPINGS.values():
             if (left["formula"] != right["formula"] or left["benchmarks"] != right["benchmarks"]
                     or len(left["benchmarks"]) != 3 or left["settings"]["decay"] != 8
                     or left["settings"]["neutralization"] != "INDUSTRY"
-                    or dict(left["settings"], neutralization="SUBINDUSTRY") != right["settings"]):
+                    or dict(left["settings"], neutralization=arms[1].upper()) != right["settings"]):
                 raise ValueError("Only the neutralization setting may differ")
         elif (left["settings"] != right["settings"] or len(left["benchmarks"]) != 2
               or len(right["benchmarks"]) != 3 or not set(left["benchmarks"]) < set(right["benchmarks"])):
@@ -360,7 +365,7 @@ def weight_effects(entries, opening):
 
 def report(folder, assignments, jobs):
     config = read(folder / "extension-plan.json", {})
-    arms = {"decay":DECAY, "neutral":NEUTRAL}.get(config.get("experiment"), ADDITION)
+    arms = {"decay":DECAY, **GROUPINGS}.get(config.get("experiment"), ADDITION)
     frozen = read(folder / "development.json")["comparisonUniverse"]
     opening = {(g,k) for k,g in frozen.items()}
     actual = {j["id"]:j for j in jobs}
@@ -378,7 +383,7 @@ def report(folder, assignments, jobs):
     else:
         results = paired(entries, arms)
         summary = summarize(results, arms, opening, metrics_for(arms))
-        if arms == NEUTRAL:
+        if arms in GROUPINGS.values():
             summary["subPass"] = contrast(results, "subPass", arms)
         data = dict(summary=summary, pairs=results)
     write(folder / "extension-results.json", data)
@@ -523,7 +528,7 @@ def recent_requests(folder, mod, owner, jobs, plan, catalog):
     keys = {api.actual_key(r) for k,r in recent.items() if k not in own and r.get("type") == "REGULAR"}
     keys.discard(None)
     keys.update(settled_requests(folder, api))
-    used = {k[0] for k in keys} if plan["experiment"] in {"neutral", "decay", "weight"} else set()
+    used = {k[0] for k in keys} if plan["experiment"] != "addition" else set()
     matches = []
     for j in jobs:
         if j["state"] == "planned":
@@ -664,6 +669,8 @@ def main(args):
         comparison = "两条基础信号保持单位权重，仅第三条来源的系数取 0、0.5 或 1，比较可投资收益、换手和与开局名单的最高相关。"
     if experiment == "neutral":
         comparison = "固定三信号、等权和衰减 8，行业中性化改为子行业中性化，比较子股票池夏普、门槛、余量、初筛、收益及共存。"
+    if experiment == "market":
+        comparison = "固定等权三信号和衰减 8，行业中性化改为市场中性化，比较可投资收益、风险、子股票池表现及共存。"
     plan = dict(binding={k:t[k] for k in ("cycle", "version", "executor")}, slots=2,
                 question=args.question, prediction=args.prediction, rejectIf=args.reject,
                 comparison=comparison, experiment=experiment,
@@ -679,7 +686,7 @@ if __name__ == "__main__":
     cli.add_argument("prediction", nargs="?")
     cli.add_argument("reject", nargs="?")
     cli.add_argument("--resume", action="store_true")
-    cli.add_argument("--experiment", choices=("addition", "decay", "weight", "neutral"), default="addition")
+    cli.add_argument("--experiment", choices=("addition", "decay", "weight", *GROUPINGS), default="addition")
     cli.add_argument("--pairs", type=int, default=12)
     cli.add_argument("--axis", choices=("overlap", "quality"), default="overlap")
     cli.add_argument("--threshold", type=float, default=.035)

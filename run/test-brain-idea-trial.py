@@ -382,6 +382,79 @@ class Checks(unittest.TestCase):
         self.assertIs(checks.choose(rows, checks.queue.seconds(at(400))), rows[3])
 
 
+class FirstCheckDispatch(unittest.TestCase):
+    def setUp(self):
+        self.now=checks.queue.seconds(at(1000))
+
+    def job(self, label, age, sharpe, cycle=2):
+        return dict(id=label,alpha=label,completedAt=at(1000-age),binding=dict(cycle=cycle),
+                    detail={"is":dict(sharpe=sharpe,fitness=1.1)},economicReview={"reviewedAt":at(1000-age)},
+                    admission=dict(status="pending",coexistenceChecked=True))
+
+    def test_eligible_age_boundaries_and_best_in_each_group(self):
+        fresh=self.job("young",180,3)
+        first=self.job("best",600,2.4)
+        prior=self.job("prior",910,1.9)
+        choice=checks.choose([fresh,prior,first],self.now)
+        self.assertIs(choice,first)
+        decision=choice["advisorSchedule"]["ageChoice"]
+        self.assertEqual(decision,dict(position=1,selected="held",original="young",
+                                      alternatives={"prompt":"young","held":"best"}))
+        self.assertNotIn("advisorSchedule",fresh)
+
+    def test_new_trial_reverses_first_choice(self):
+        fresh=self.job("now",50,2,cycle=3)
+        prior=self.job("prior",700,3,cycle=3)
+        self.assertIs(checks.choose([fresh,prior],self.now),fresh)
+        self.assertEqual(fresh["advisorSchedule"]["ageChoice"]["selected"],"prompt")
+
+    def test_only_recorded_starts_advance_the_alternation(self):
+        fresh=self.job("now",50,2)
+        old=self.job("old",800,2.7)
+        previous=self.job("previous",960,3.0)
+        rows=[fresh,old,previous]
+        self.assertIs(checks.choose(rows,self.now),previous)
+        self.assertIs(checks.choose(rows,self.now),previous)
+        first=previous["advisorSchedule"]
+        previous["admission"]["status"]="rejected"
+        previous["checkHistory"]=[dict(at=at(1000),schedule=first,status=200,kind="advisor",response={"body":""})]
+        self.assertIs(checks.choose(rows,self.now+80),fresh)
+        self.assertEqual(fresh["advisorSchedule"]["ageChoice"]["position"],2)
+
+    def test_no_idle_when_one_side_is_absent(self):
+        for age in (0,179,181,599,600):
+            only=self.job("solo",age,2.2)
+            self.assertIs(checks.choose([only],self.now),only)
+            self.assertNotIn("ageChoice",only["advisorSchedule"])
+
+    def test_do_not_displace_a_leading_intermediate_age(self):
+        rows=[self.job("mid",360,2.9),self.job("older",630,2.1),self.job("newer",30,2.2)]
+        self.assertIs(checks.choose(rows,self.now),rows[0])
+        self.assertNotIn("ageChoice",rows[0]["advisorSchedule"])
+
+    def test_no_competition_if_held_id_is_not_yet_due(self):
+        fresh=self.job("now",40,2)
+        old=self.job("old",710,3)
+        old["checkDue"]=self.now+10
+        self.assertIs(checks.choose([fresh,old],self.now),fresh)
+        self.assertNotIn("ageChoice",fresh["advisorSchedule"])
+
+    def test_due_reports_still_precede_new_ids(self):
+        pair=[self.job("young",45,3.1),self.job("prior",650,2.5)]
+        in_progress=self.job("example",700,2.1)
+        in_progress["checkHistory"]=[blank(500)]
+        self.assertIs(checks.choose(pair+[in_progress],self.now),in_progress)
+        self.assertNotIn("ageChoice",in_progress["advisorSchedule"])
+
+    def test_no_start_if_cutoff_or_prior_throttle_prevents_it(self):
+        pair=[self.job("young",45,3.1),self.job("prior",650,2.5)]
+        self.assertIsNone(checks.choose(pair,self.now,self.now+checks.FIRST_REPORT+checks.GAP))
+        prior=self.job("previous",960,3.0)
+        prior["admission"]["status"]="rejected"
+        prior["checkHistory"]=[dict(status=429,at=at(990),retryAfter=240,response={})]
+        self.assertIsNone(checks.choose(pair+[prior],self.now))
+
+
 class Overlap(unittest.TestCase):
     def setUp(self):
         from brain_idea_opening import write
@@ -724,6 +797,76 @@ class Measurement(unittest.TestCase):
         self.assertEqual([r["state"] for r in jobs], ["superseded", "running", "uncertain", "complete"])
         self.assertEqual(jobs[-1]["admission"]["status"], "window_pending")
         self.assertEqual(jobs[-1]["admission"]["reason"], "no receipt")
+
+
+class TestPeriodAttribution(unittest.TestCase):
+    def setUp(self):
+        self.idx = pd.date_range("2017-01-01", periods=700)
+        self.a = pd.Series(np.arange(700) % 13, index=self.idx)
+        self.b = pd.Series(np.arange(700) % 19, index=self.idx)
+        self.y = 2*self.a - 3*self.b + 5
+        self.test = dict(startDate=str(self.idx[500].date()), pnl=120.)
+
+    def estimate(self, target, refs, info=None):
+        daily, detail = trial.attribution(target, refs)
+        return trial.test_breakdown(daily, detail, info or self.test)
+
+    def test_cut_is_inclusive_and_uses_preceding_common_dates_only(self):
+        info = self.estimate(self.y, {"a":self.a,"b":self.b})
+        self.assertEqual((info["fitDays"],info["days"],info["matched"]), (500,200,200))
+        self.assertEqual(info["fitEnd"], str(self.idx[499].date()))
+        self.assertEqual(info["first"], self.test["startDate"])
+        self.assertAlmostEqual(info["components"]["a"], 2*self.a.iloc[500:].sum())
+        self.assertAlmostEqual(info["components"]["b"], -3*self.b.iloc[500:].sum())
+        self.assertAlmostEqual(info["residual"], 1000.)
+        self.assertEqual(info["dailyMinusTest"], self.y.iloc[500:].sum()-120.)
+
+    def test_test_changes_do_not_move_prefit_weights(self):
+        target = self.y.copy()
+        target.iloc[500:] += 10*self.a.iloc[500:]
+        info = self.estimate(target, {"a":self.a,"b":self.b})
+        self.assertAlmostEqual(info["slopes"]["a"], 2.)
+        self.assertAlmostEqual(info["slopes"]["b"], -3.)
+        self.assertGreater(info["withFullSlopes"]["a"], info["components"]["a"])
+        self.assertAlmostEqual(info["total"], info["residual"]+sum(info["components"].values()))
+
+    def test_unmatched_test_pnl_stays_in_residual(self):
+        info = self.estimate(self.y, {"a":self.a.iloc[:-20], "b":self.b})
+        self.assertEqual(info["matched"], 180)
+        self.assertAlmostEqual(info["residual"], 180*5+self.y.iloc[-20:].sum())
+
+    def test_partial_training_history_is_not_padded(self):
+        self.assertIsNone(self.estimate(self.y, {"a":self.a.iloc[1:]}))
+
+    def test_full_rank_may_depend_on_the_test_window(self):
+        b = self.b.copy()
+        b.iloc[:500] = self.a.iloc[:500]
+        daily, detail = trial.attribution(self.y, {"a":self.a, "b":b})
+        self.assertTrue(detail["components"])
+        self.assertIsNone(trial.test_breakdown(daily, detail, self.test))
+
+    def test_absent_test_reference_or_boundary(self):
+        self.assertIsNone(self.estimate(self.y, {"a":self.a.iloc[:500]}))
+        daily, detail = trial.attribution(self.y, {"a":self.a})
+        self.assertIsNone(trial.test_breakdown(daily, detail, None))
+        self.assertIsNone(trial.test_breakdown(daily, detail, {"pnl":3}))
+        self.assertIsNone(self.estimate(self.y, {}))
+
+    def test_test_totals_are_optional_and_zero_is_valid(self):
+        for value in (None, float("nan"), 0):
+            info = self.estimate(self.y, {"a":self.a}, dict(self.test, pnl=value))
+            self.assertEqual("platformTest" in info, value==0)
+            if value==0:
+                self.assertEqual(info["dailyMinusTest"], info["total"])
+
+    def test_text_refers_to_full_component_order(self):
+        daily, detail = trial.attribution(self.y, {"b":self.b,"a":self.a})
+        point = trial.test_breakdown(daily, detail, self.test)
+        point["components"] = dict(reversed(list(point["components"].items())))
+        detail["testBreakdown"] = point
+        note = trial.account_text("按两项信号排序", {"b":"乙", "a":"甲"}, detail)
+        terms = "、".join(f"{point['components'][k]:+,.0f}" for k in ("b","a"))
+        self.assertIn("各参照按上文顺序贡献 "+terms, note)
 
 
 class TrialIntegration(unittest.TestCase):
