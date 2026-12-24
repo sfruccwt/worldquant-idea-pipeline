@@ -987,7 +987,8 @@ class Selection(unittest.TestCase):
                    for k in "ab"]
         data = SimpleNamespace(series=curves.__getitem__)
         api = SimpleNamespace(actual_key=lambda item:item["id"], BASE_SETTINGS={})
-        policy = SimpleNamespace(tools=SimpleNamespace(evidence=data))
+        provenance = {"c":dict(path="sample/c.json", method="daily-pnl")}
+        policy = SimpleNamespace(tools=SimpleNamespace(evidence=data, PNL_SOURCES=provenance))
         trial = dict(cycle=2, version="v", executor="owner", ticket="87654321")
         current = [dict(id="c")]
         with TemporaryDirectory() as tmp, patch.object(search, "current_trial", return_value=trial), \
@@ -1000,6 +1001,7 @@ class Selection(unittest.TestCase):
             plan = dict(dimensions=[2])
             before = search.Search(folder, api, history, plan)
             opening = read(folder / "development.json")
+            self.assertEqual(read(folder / "pnl-sources.json")[0]["sources"], provenance)
             self.assertEqual(opening["comparisonUniverse"], {"c":"submitted"})
             self.assertTrue(before.pool)
             current.append(dict(id="d"))
@@ -1150,6 +1152,32 @@ class Selection(unittest.TestCase):
         selector.pool.append((1.5, (1, 3, 5), 1.85, .4))
         sizes = [len(r["benchmarks"]) for r in selector.wave([], 3)]
         self.assertEqual(sizes, [2, 3, 2])
+
+
+class DailySourceProvenance(unittest.TestCase):
+    def test_original_and_reconnected_curve(self):
+        from brain_idea_search import record_sources, read
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "pnl-sources.json"
+            prior = dict(path="old/daily-pnl/sample.json", method="daily-pnl")
+            later = dict(prior, path="new/daily-pnl/sample.json")
+            extra = dict(path="components/new-pnl.json", method="difference")
+            record_sources(root, {"sample": prior})
+            record_sources(root, {"sample": prior})
+            record_sources(root, {"sample": later, "new": extra})
+            record_sources(root, {"new": extra})
+            records = read(path)
+            self.assertEqual([r["sources"] for r in records],
+                             [{"sample": prior}, {"sample": later, "new": extra}])
+            self.assertTrue(all(datetime.fromisoformat(r["at"]).tzinfo for r in records))
+
+    def test_no_records_for_unused_curves(self):
+        from brain_idea_search import record_sources
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            record_sources(root, {})
+            self.assertFalse((root / "pnl-sources.json").exists())
 
 
 if __name__ == "__main__":

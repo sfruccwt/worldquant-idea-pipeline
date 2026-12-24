@@ -66,6 +66,9 @@ def connected(folder, mod, *, on_ready=None):
                     mod.save('command.json', {'id': f'close-{time.time_ns()}', 'action': 'finish'})
                 transport.wait(timeout=100)
             print('Browser cleanup', mod.load('browser-cleanup.json', {}), flush=True)
+            if folder.name.startswith('alpha-idea-v5-r2-A-'):
+                from brain_idea_search import record_sources
+                record_sources(folder, mod.reserve.policy().tools.PNL_SOURCES)
 
 
 def supervise(folder, mod):

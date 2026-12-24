@@ -1,5 +1,6 @@
 """Construct independent USA D1 tests from measured controls at execution time."""
 from collections import Counter
+from datetime import datetime, timezone
 from itertools import combinations
 import re
 
@@ -198,6 +199,19 @@ def source_summary(item):
     return {k: v for k, v in item.items() if k != "series"}
 
 
+def record_sources(folder, sources):
+    """Keep the actual local curve paths, including earlier reads before a reconnect."""
+    if not sources:
+        return
+    path = folder / "pnl-sources.json"
+    records = read(path, [])
+    prior = {key: source for row in records for key, source in row["sources"].items()}
+    changes = {k: v for k, v in sources.items() if v != prior.get(k)}
+    if changes:
+        records.append(dict(at=datetime.now(timezone.utc).isoformat(), sources=changes))
+        write(path, records)
+
+
 class Search:
     def __init__(self, folder, research, history, plan):
         trial = current_trial(folder, "study")
@@ -224,6 +238,7 @@ class Search:
                     paths[k] = data.series(k)
                 except (KeyError, ValueError, TypeError):
                     continue
+        record_sources(folder, policy().tools.PNL_SOURCES)
         if opening:
             if all_ids - paths.keys():
                 raise ValueError("Missing original comparison or control series")

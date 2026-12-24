@@ -153,10 +153,14 @@ def measure(mod, job, owner):
 
 
 def sample(folder, mod, plan, pairs, catalog, blocked, owner):
+    return screen(folder, mod, plan, len(pairs) // 2, catalog, blocked, owner)
+
+
+def screen(folder, mod, plan, target, catalog, blocked, owner):
     """Dispatch only unseen requests within the independent study's two-slot budget."""
     jobs = []
     snapshot(mod, jobs, "opening")
-    if not plan["slots"] or not pairs:
+    if not plan["slots"] or not target:
         return []
     search = Search(folder, mod.research, catalog, plan)
     history = {mod.research.actual_key(r): k for k, r in catalog.items()} | blocked
@@ -164,7 +168,6 @@ def sample(folder, mod, plan, pairs, catalog, blocked, owner):
     measured = {(r["settings"]["universe"], name) for r in catalog.values()
                 for name in input_names(r["regular"]["code"])}
     last_start = min(seconds(plan["drain"]) - 900, time.time() + 420)
-    target = len(pairs) // 2
     maximum = 2 * target
     fresh = []
     slots = plan["slots"]
