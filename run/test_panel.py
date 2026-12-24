@@ -7,8 +7,16 @@ from ml_panel import design, arms, inspect_request
 
 def evaluate(code, data):
     # Only expressions from this module's generator and the fixed test inputs are evaluated.
+    def group_rank(values, groups):
+        pieces = []
+        for g in np.unique(groups):
+            chunk = values.loc[:,groups == g]
+            pieces.append((chunk.rank(axis=1)-1)/(chunk.shape[1]-1))
+        return pd.concat(pieces, axis=1).sort_index(axis=1)
+
     names = dict(data, rank=lambda v: (v.rank(axis=1)-1)/(v.count(axis=1)-1).to_numpy()[:, None],
                  normalize=lambda v: v.sub(v.mean(axis=1), axis=0),
+                 group_rank=group_rank,
                  ts_delay=lambda v, lag: v.shift(lag), ts_mean=lambda v, n: v.rolling(n).mean(),
                  ts_sum=lambda v, n: v.rolling(n).sum(), abs=abs)
     for line in code.split(";\n")[:-1]:
@@ -32,6 +40,25 @@ class PanelTest(unittest.TestCase):
         np.testing.assert_allclose(score.values[-1], x[-1] @ beta, atol=1e-12)
         data["returns"].iloc[-1] *= -100
         np.testing.assert_allclose(evaluate(code,data).values[-1],score.values[-1],atol=1e-12)
+
+    def test_trading_price_target(self):
+        rng = np.random.default_rng(526)
+        panel = {k:pd.DataFrame(rng.uniform(.1,1.,size=(64,60))) for k in ("vwap","a","b")}
+        panel["industry"] = np.repeat([0,1,2],20)
+        code = design("a", "b", horizon=5, window=30, penalty=.04, prior=.01, vwap_target=True)
+        output = evaluate(code, panel)
+        prediction_days = np.arange(34,64)
+        spot = panel["vwap"].to_numpy()
+        future = spot[prediction_days-1] / spot[prediction_days-6]
+        blocks = future.reshape(-1,3,20)
+        y = (blocks.argsort(axis=2).argsort(axis=2)/19 - .5).ravel()
+        x = np.stack([panel["a"],panel["b"]],axis=2)
+        train = x[prediction_days-7].reshape(-1,2)
+        lhs = train.T @ train/len(y) + .04 * np.eye(2)
+        rhs = train.T @ y/len(y) + .04 * .01
+        np.testing.assert_allclose(output.values[-1], x[-1] @ np.linalg.solve(lhs,rhs), atol=1e-12)
+        panel["vwap"].iloc[-1] *= np.arange(1,61)
+        np.testing.assert_allclose(evaluate(code,panel).values[-1], output.values[-1], atol=1e-12)
 
     def test_ablation_and_limits(self):
         self.assertEqual({a["arm"] for a in arms()},

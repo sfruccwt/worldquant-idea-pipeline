@@ -28,6 +28,10 @@ def audit(folder):
         assert note["period"] == attribution["period"]
         panel = pd.read_csv(folder/attribution["daily"],index_col=0,parse_dates=True)
         panel.columns = panel.columns.astype(str)
+        for alpha in [a, *j["sources"]]:
+            path = folder / "daily-pnl" / (alpha + ".json")
+            if path.is_file():
+                tools.evidence._curves[alpha] = path
         original = pd.concat([tools.evidence.series(i).rename(i) for i in [a,*j["sources"]]],
                              axis=1, join="inner").dropna().loc["2014-01-01":"2022-12-30"]
         pd.testing.assert_frame_equal(panel,original,check_freq=False,check_names=False)
@@ -42,6 +46,15 @@ def audit(folder):
         np.testing.assert_allclose(panel.iloc[:,1].sum(),paired["original"],atol=.01)
         np.testing.assert_allclose((panel.iloc[:,0]-panel.iloc[:,1]).sum(),paired["difference"],atol=.01)
         np.testing.assert_allclose(paired["sourceUp"]+paired["sourceDown"],attribution["total"],atol=.01)
+        if j.get("ml"):
+            assert attribution["model"] == j["ml"] and len(j["sources"]) == 1
+            assert attribution["sources"][0]["expression"] == j["controlCode"]
+            delta = panel.iloc[:,0] - panel.iloc[:,1]
+            for part, data in [("total",delta), ("development",delta.loc[:"2019-12-31"]),
+                               ("validation",delta.loc["2020-01-01":])]:
+                report_part = attribution["fixedComparison"][part]
+                np.testing.assert_allclose(data.sum(),report_part["total"],atol=.01)
+                assert len(data) == report_part["days"] and data.index.max().year <= 2022
         report = read(folder/("admission-"+a+".json"))
         pairs = report["pairs"]
         assert all(p["allowed"] and p["days"] >= 500 for p in pairs)

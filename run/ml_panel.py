@@ -11,19 +11,23 @@ SETTINGS = dict(instrumentType="EQUITY", region="USA", universe="TOP3000", delay
                 visualization=False, testPeriod="P1Y", simulationMode="FULL")
 
 
-def design(x, z, horizon=3, window=252, penalty=.008, fit=True):
+def design(x, z, horizon=3, window=252, penalty=.008, fit=True, vwap_target=False, prior=0.):
     """Both regressors use the same observation mask. The newest label ends yesterday."""
     lines = [f"rawa = {x}", f"rawb = {z}",
              "xone = rawa + 0 * rawb", "xtwo = rawb + 0 * rawa"]
     if not fit:
         return ";\n".join([*lines, "xone + xtwo"])
-    lines.extend([f"yt = ts_delay(rank(ts_sum(returns, {horizon})) - 0.5, 1)",
-                  f"pone = ts_delay(xone, {horizon+2}) + 0 * yt",
-                  f"ptwo = ts_delay(xtwo, {horizon+2}) + 0 * yt"])
+    response = (f"group_rank(vwap / ts_delay(vwap, {horizon}), industry)" if vwap_target
+                else f"rank(ts_sum(returns, {horizon}))")
+    lines.extend([f"yt = ts_delay({response} - 0.5, 1)", "masky = 0 * yt",
+                  f"pone = ts_delay(xone, {horizon+2}) + masky",
+                  f"ptwo = ts_delay(xtwo, {horizon+2}) + masky"])
     for label, pair in [("aa", "pone * pone"), ("bb", "ptwo * ptwo"), ("ab", "pone * ptwo"),
                         ("ay", "pone * yt"), ("by", "ptwo * yt")]:
         name = "raw" + label
         ridge = f" + {penalty:g}" if label in ("aa", "bb") else ""
+        if prior and label in ("ay", "by"):
+            ridge = f" + {penalty * prior:.8f}"
         lines.extend([f"{name} = {pair}", f"mom{label} = ts_mean({name} - normalize({name}), {window}){ridge}"])
     lines.extend(["wone = momay * mombb - momby * momab", "wtwo = momby * momaa - momay * momab",
                   "(wone * xone + wtwo * xtwo) / (momaa * mombb - momab * momab)"])

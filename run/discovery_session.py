@@ -92,7 +92,7 @@ def next_review(jobs, stamp):
     def priority(j):
         route = j["stage"]
         attempts = route_attempts(j, route)
-        nearest = j["nearest"][0]["r"]
+        nearest = 0 if j.get("ml") else j["nearest"][0]["r"]
         m = j["detail"]["train"]
         quality = min(m["sharpe"], 3.5) + .25*min(m["fitness"], 3) - 4*max(0, nearest-.48)
         if attempts:

@@ -1,0 +1,39 @@
+"""Matched counterfactual and daily PnL attribution for a learned stock score."""
+import numpy as np
+
+
+def spread_stats(x, lags=20):
+    daily = x.to_numpy(dtype=float)
+    size = len(daily)
+    center = daily - daily.mean()
+    long_run = center @ center
+    for lag in range(1, min(lags+1, size)):
+        long_run += 2*(1-lag/(lags+1)) * (center[:-lag] @ center[lag:])
+    se = np.sqrt(max(0., long_run)) / size
+    byyear = x.groupby(x.index.year).sum()
+    return dict(days=size, total=float(daily.sum()), dailyMean=float(daily.mean()),
+                positiveYears=int((byyear > 0).sum()), years=len(byyear),
+                dailyMeanSE=float(se), hacLags=lags,
+                t=float(daily.mean()/se) if se > 0 else None,
+                yearly={str(k):float(v) for k,v in byyear.items()})
+
+
+def learned_note(note, frame, meta):
+    actual, fixed = frame.iloc[:,0], frame.iloc[:,1]
+    delta = actual - fixed
+    dev = spread_stats(delta.loc[:"2019-12-31"])
+    val = spread_stats(delta.loc["2020-01-01":])
+    fit = spread_stats(delta)
+    p = note["paired"]
+    note.update(model=meta, fixedComparison=dict(development=dev, validation=val, total=fit))
+    name = note["sources"][0]["alpha"]
+    summary = (
+        f"按{meta['features']}，以两列等权同向为先验，用此前 {meta['window']} 日已兑现标签逐日拟合两列系数，"
+        f"预测隔一日起 {meta['horizon']} 天成交均价涨幅的行业内排名。行业内偏多高预测、偏空低预测。"
+        f"同设置固定两列相加的对照 {name} 累计 {p['original']/10000:.2f} 万美元，"
+        f"学习版 {note['total']/10000:.2f} 万美元，差 {fit['total']/10000:+.2f} 万美元，"
+        f"其中 2020 至 2022 年差 {val['total']/10000:+.2f} 万美元。"
+        f"按日盈亏回归，对照的 {note['beta'][0]:.3f} 倍可复现 {note['amounts'][0]/10000:.2f} 万美元，"
+        f"余下 {note['unexplained']/10000:+.2f} 万美元未由该对照解释。"
+    )
+    return summary

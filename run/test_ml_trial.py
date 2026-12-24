@@ -1,0 +1,91 @@
+"""Synthetic end-to-end tests for discovery, counterfactuals and return accounting."""
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+import pandas as pd
+
+from discovery_book import decompose
+from discovery_search import detail_key
+from ml_candidates import families, pair, proposals
+from ml_panel import inspect_request
+from ml_attribution import learned_note
+from ml_trial import PanelTrial, pace_check
+
+
+class ProductionTests(unittest.TestCase):
+    def test_library_and_controls(self):
+        for family, first, second in families():
+            for a in first:
+                for b in second:
+                    for cond in (True, False):
+                        model, fixed, meta = pair(a, b, cond, 3, 252)
+                        self.assertLessEqual(inspect_request(model)["operatorCount"], 64)
+                        self.assertEqual(model["settings"], fixed["settings"])
+                        self.assertEqual(model["settings"]["decay"], 10)
+                        self.assertIn("group_rank(vwap / ts_delay(vwap,", model["regular"])
+                        self.assertTrue(model["regular"].startswith(fixed["regular"].rsplit(";", 1)[0]))
+                        self.assertIn("normalize(", model["regular"])
+                        self.assertNotIn("normalize(", fixed["regular"])
+                        self.assertEqual(meta["conditional"], cond)
+
+    def test_new_starts_and_full_history(self):
+        trial = dict(ticket="sample")
+        rows = proposals(trial, {}, 10)
+        self.assertEqual(rows, proposals(trial, {}, 10))
+        self.assertNotEqual(rows, proposals(dict(ticket="other"), {}, 10))
+        past = {detail_key(r["request"]): str(i) for i,r in enumerate(rows[:3])}
+        control = dict(rows[4]["request"], regular=rows[4]["controlCode"])
+        past[detail_key(control)] = "prior"
+        plans = proposals(trial, past, 10)
+        self.assertTrue(all(detail_key(r["request"]) not in past for r in plans))
+        self.assertIn("prior", {p["priorControl"] for p in plans})
+
+    def test_matching_control_cannot_enter_bank(self):
+        t = PanelTrial.__new__(PanelTrial)
+        item = dict(proposals(dict(ticket="sample"), {}, 1)[0], id="X")
+        t.queue, t.jobs, t.baselines, t.parents = [], [item], {}, {}
+        t.schedule_control(item)
+        t.schedule_control(item)
+        self.assertEqual(len(t.queue), 1)
+        ctrl = dict(t.queue.pop(), state="complete", alpha="Y", stage="simulation", detail={})
+        t.jobs.append(ctrl)
+        with patch("discovery_session.Session.settle"):
+            t.settle(ctrl)
+        self.assertEqual((ctrl["role"],ctrl["stage"]), ("control","pnl"))
+        with patch.object(t,"get_daily",return_value=True), patch("discovery_session.admit") as admit:
+            t.review(ctrl)
+            admit.assert_not_called()
+        self.assertEqual(t.baseline(item),"Y")
+        self.assertEqual(ctrl["stage"],"control")
+
+    def test_parallel_checks_respect_backoff(self):
+        from discovery_session import epoch
+        at = "2026-01-01T00:00:00+00:00"
+        stamp = epoch(at)
+        j = dict(stage="check", alpha="Q",checks=[dict(at=at,path="/alphas/Q/check",status=200,body=None)])
+        pace_check(j, "check", stamp)
+        self.assertEqual((j["stage"], j["due"]), ("prod",stamp+30))
+        j["checks"].append(dict(status=429,at=at,path="/alphas/Q/correlations/prod",
+                                headers={"retry-after":"90"}))
+        pace_check(j,"prod",stamp+30)
+        self.assertEqual(j["due"],stamp+120)
+        j["checks"].append(dict(status=200,at=at,path="/alphas/Q/correlations/prod",body=None))
+        pace_check(j,"prod",stamp+120)
+        self.assertEqual((j["stage"],j["due"]),("check",stamp+315))
+
+    def test_fixed_contribution_and_time_split(self):
+        dates = pd.bdate_range("2014-01-01","2022-12-30")
+        x = np.random.default_rng(581).normal(size=len(dates))
+        df = pd.DataFrame({"A": 1.5*x + 3, "B": x},index=dates)
+        result = dict(**decompose(df), sources=[{"alpha":"B"}], paired={"original":x.sum()})
+        learned_note(result, df, dict(features="两组逐股变量", horizon=3,window=252))
+        self.assertAlmostEqual(result["unexplained"],3*len(df),places=6)
+        self.assertAlmostEqual(result["amounts"][0],1.5*x.sum())
+        p = result["fixedComparison"]
+        self.assertAlmostEqual(p["total"]["total"],p["development"]["total"]+p["validation"]["total"])
+        self.assertEqual(p["validation"]["years"],3)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -2,6 +2,10 @@
 
 现行路线自 2026 年 12 月 24 日 B4 结清后启用。每个信号都须说明模型从当时可用的逐股数据中学到了什么，如何改变买卖排序，在哪些时期与股票池内有证据支持。按[研究目标](docs/机器学习研究目标.md)和[接续说明](docs/接续.md)执行。运行记录与成品归因保存在本机。
 
+## ML3 · 从滚动学习到顾问入库
+
+在同一条表达式内用历史截面估计两个特征的权重。独立执行者从逐股字段生成训练任务，模拟过关后补测相同输入的固定打分，按原顾问标准逐项核验、串行重查入库和保存归因。新整线领单后执行 `python -B -X utf8 pipelines/discovery/run/ml_trial.py output/<folder>`。见[实测与核账](docs/机器学习整线运行.md)。
+
 ## ML2 · 期权分歧与收盘压力
 
 把滚动岭回归的五个截面统计量放进单条 Fast Expression，在两套逐股特征上分别比较固定系数和按日期更新的系数。详见[逐股面板回归](docs/逐股面板回归.md)。本轮领单后用 `python -B -X utf8 pipelines/discovery/run/ml_study.py output/<folder> panel`，数值测试用 `python -B -X utf8 pipelines/discovery/run/test_panel.py`。

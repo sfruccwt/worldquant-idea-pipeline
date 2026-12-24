@@ -141,6 +141,13 @@ def attribution(folder, job, parents):
                   sourceUp=float(value[old>0].sum()), sourceDown=float(value[old<=0].sum()),
                   yearsImproved=int(((value-old).groupby(value.index.year).sum() > 0).sum()))
     note.update(paired=paired, changes=changes)
+    if job.get("ml"):
+        from ml_attribution import learned_note
+        if changes or len(ids) != 1 or job["controlCode"] != source["regular"]["code"]:
+            raise ValueError("Unmatched learning ablation")
+        summary = learned_note(note, frame, job["ml"])
+        save(folder / (a + ".json"), note)
+        return dict(period=period, summary=summary, evidence=a + ".json")
     save(folder / (a + ".json"), note)
     summary = (f"保留原交易 {ids[0]} 的选股规则，{'，'.join(changes)}。"
                f"按共同样本的平台日盈亏，原交易合计 {paired['original']/10000:.2f} 万，"

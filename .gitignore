@@ -21,6 +21,11 @@
 !/run/test_ml.py
 !/run/ml_panel.py
 !/run/test_panel.py
+!/run/ml_candidates.py
+!/run/ml_trial.py
+!/run/ml_attribution.py
+!/run/test_ml_trial.py
+!/docs/机器学习整线运行.md
 !/run/discovery_runtime.py
 !/run/discovery_book.py
 !/run/discovery_search.py
