@@ -8,13 +8,16 @@ from discovery_book import bank, ev, history, key, read, save
 from discovery_search import detail_key
 from discovery_session import Session, client, connected, epoch, retry, route_attempts
 from ml_forecast import without_events
-from ml_increment import learned_tree, proposals, without_news
+from ml_cohort import training_sample, proposals, reduced_score
+from ml_increment import without_news
 from ml_prior import contribution, restore_known
 from discovery_runtime import wq_runtime
 from ml_comparison import paired_report
 
 
 def second_reference(spec):
+    if spec["algorithm"]=="cohort_ridge":
+        return reduced_score(spec)
     if spec["algorithm"]=="event_residual":
         return without_news(spec)
     if spec["algorithm"]=="cash_events":
@@ -92,8 +95,8 @@ class PanelTrial(Session):
         if not self.allowed("study"):
             return
         runs = wq_runtime.load()["B"]["history"]
-        origin = learned_tree(self.folder.parent, runs)
-        queued = proposals(self.trial, prior, origin)
+        origin, table = training_sample(self.folder.parent, runs)
+        queued = proposals(self.trial, prior, origin, table)
         cached = {row["priorControl"]:dict(row["request"], regular=row["controlCode"])
                   for row in queued if row.get("priorControl")}
         for candidate in queued:
@@ -108,7 +111,7 @@ class PanelTrial(Session):
         if not (self.folder / "search.json").exists():
             save(self.folder / "search.json", plan)
         elif read(self.folder / "search.json") != plan:
-            raise ValueError("Event learning source or plans changed")
+            raise ValueError("Stock training sample or opening changed")
         for j in self.jobs:
             if j.get("alpha") and j.get("detail"):
                 self.parents[j["alpha"]] = j["detail"]
@@ -136,7 +139,7 @@ class PanelTrial(Session):
 
     def schedule_control(self, job):
         # A paired measurement alone cannot become a product.
-        if (not job.get("measureOnly") or job["ml"].get("fitSingle")) and job["ml"].get("algorithm") in ("event_residual","cash_events"):
+        if (not job.get("measureOnly") or job["ml"].get("fitSingle")) and job["ml"].get("algorithm") in ("cohort_ridge","event_residual","cash_events"):
             self.schedule_omission(job)
         if not job.get("priorControl"):
             self.queue_reference(dict(job["request"], regular=job["controlCode"]), job["id"])
@@ -228,7 +231,7 @@ class PanelTrial(Session):
                 job.update(stage="unverified_learning", due=0)
                 return
             other = self.initial_id
-            if job.get("ml",{}).get("algorithm") in ("event_residual","cash_events"):
+            if job.get("ml",{}).get("algorithm") in ("cohort_ridge","event_residual","cash_events"):
                 extra = second_reference(job["ml"])
                 token = detail_key(extra)
                 other = self.baselines.get(token) or job["ml"]["priorExtra"]
@@ -248,6 +251,8 @@ class PanelTrial(Session):
                     omission["description"] = ("直接跟随修正" if job["ml"]["basis"]=="plain" else "去掉全部现金流修正事件")
                 if job.get("ml",{}).get("algorithm")=="event_residual":
                     omission["description"] = "去掉全部预期修正后仅用逐日拟合的价格信号"
+                if job.get("ml",{}).get("algorithm")=="cohort_ridge":
+                    omission["description"] = job["ml"]["secondName"]
                 job["omission"] = omission
             job["sources"] = [src]
         step = job["stage"]

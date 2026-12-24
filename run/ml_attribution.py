@@ -29,7 +29,26 @@ def learned_note(note, frame, meta):
     name = note["sources"][0]["alpha"]
     target = "成交均价涨幅的行业内排名"
     selected_period = ""
-    if meta.get("algorithm") == "event_residual":
+    if meta.get("algorithm") == "cohort_ridge":
+        target = "收益排名在原行业中的偏离"
+        mode = ("按六组平均和最弱组的效果选择样本权重" if meta["mode"]=="stress"
+                else ("沿用已通过逐股验证的学习项和系数" if meta["bridge"] else "对六组等权估计"))
+        adjustment = "每项先去掉三列共同方向的线性部分。" if meta["adjusted"] else ""
+        coeff = "，".join(f"{k} {v:+.7g}" for k,v in meta["fit"]["terms"].items())
+        logic = (f"用 2014 至 2016 年逐股数据拟合{meta['features']}。{adjustment}"
+                 f"以九日线性衰减后的行业内持有期特征为输入，{mode}。"
+                 f"按逐项居中排名计算，交互项另乘三。展开权重为 {coeff}。"
+                 "早期样本拟合后保持系数不变，")
+        fixed_rule = meta["controlName"]
+        note["comparisonType"] = "cohort_ridge_"+meta["mode"]
+        note["stockStudySplit"] = dict(training=spread_stats(delta.loc[:"2016-12-31"]),
+                                       confirmation=spread_stats(delta.loc["2017-01-01":"2018-12-31"]),
+                                       validation=spread_stats(delta.loc["2019-01-01":]))
+        confirm=note["stockStudySplit"]["confirmation"]["total"]/10000
+        later=note["stockStudySplit"]["validation"]["total"]/10000
+        selected_period = (f"2014 至 2016 年只作样本内说明。2017 至 2018 年差 {confirm:+.2f} 万美元，"
+                           f"2019 至 2022 年差 {later:+.2f} 万美元。")
+    elif meta.get("algorithm") == "event_residual":
         rule = meta["tree"]["fit"]
         leaf = rule["leaves"]
         name_group = "行业" if rule["peer"]=="industry" else "板块"

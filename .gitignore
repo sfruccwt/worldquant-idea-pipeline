@@ -97,6 +97,9 @@
 !/run/ml_revisions.py
 !/run/test_revisions.py
 !/docs/怎样区分预期修正后的延续和反转.md
+!/run/ml_cohort.py
+!/run/test_cohort.py
+!/docs/不同年份与股票池上的联合收益预测.md
 !/run/ml_boost.py
 !/run/ml_boost_verify.py
 !/run/ml_boost_expression.py
