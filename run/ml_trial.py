@@ -7,7 +7,9 @@ import time
 from discovery_book import bank, ev, history, key, read, save
 from discovery_search import detail_key
 from discovery_session import Session, client, connected, epoch, retry, route_attempts
-from ml_within import proposals
+from ml_profile import proposals, profile_request
+from ml_prior import contribution, restore_known
+from discovery_runtime import wq_runtime
 from ml_comparison import paired_report
 
 
@@ -57,6 +59,7 @@ class PanelTrial(Session):
         if self.trial["kind"] != "trial":
             raise ValueError("Trial only")
         self.baselines = {}
+        self.initial_id = None
 
     def run(self):
         super().run()
@@ -80,6 +83,13 @@ class PanelTrial(Session):
         if not self.allowed("study"):
             return
         queued = proposals(self.trial, prior)
+        original = profile_request(None, "base")
+        self.initial_id = prior.get(detail_key(original))
+        cached = {row["priorControl"]:dict(row["request"], regular=row["controlCode"])
+                  for row in queued if row.get("priorControl")}
+        if self.initial_id:
+            cached[self.initial_id] = original
+        restore_known(self.folder, cached, self.parents, wq_runtime.load()["B"]["history"], self.allowed)
         sent = {detail_key(j["request"]) for j in self.jobs if j["state"] != "withdrawn"}
         self.queue = [p for p in queued if detail_key(p["request"]) not in sent]
         if not (self.folder / "search.json").exists():
@@ -187,6 +197,18 @@ class PanelTrial(Session):
             expected = dict(job["request"],regular=job["controlCode"])
             if key(ref) != detail_key(expected) or ref["regular"]["code"] != job["controlCode"]:
                 raise ValueError("Wrong comparator")
+            if not self.allowed("admit"):
+                return
+            fixed = contribution(self.folder, job["alpha"], src)
+            if fixed is None or not fixed["differenceDays"]:
+                job.update(stage="unverified_learning", due=0)
+                return
+            if self.initial_id and (self.folder/"daily-pnl"/(self.initial_id+".json")).exists():
+                initial = contribution(self.folder, job["alpha"], self.initial_id)
+                if initial is None or not initial["differenceDays"]:
+                    job.update(stage="unverified_learning", due=0)
+                    return
+                job["omission"] = initial
             job["sources"] = [src]
         step = job["stage"]
         n = len(job.get("checks", []))

@@ -28,7 +28,24 @@ def learned_note(note, frame, meta):
     note.update(model=meta, fixedComparison=dict(development=dev, validation=val, total=fit))
     name = note["sources"][0]["alpha"]
     target = "成交均价涨幅的行业内排名"
-    if meta.get("algorithm") == "matched_stocks":
+    selected_period = ""
+    if meta.get("algorithm") == "peer_path":
+        group = meta["historyGroup"]
+        cohort = (f"只用该股在各历史日所属的{group}四分位组" if meta["mode"]=="peer" else "用每天的全池股票")
+        logic = ("在价格偏离、期权差和现金流收益率排名之和相近的股票内，"
+                 "给异常放量伴随弱收盘、或高波动伴随看涨相对偏贵的组合较高起始分数。"
+                 "量和波动低于各自中位数时，对应方向反过来。"
+                 f"再以{meta['features']}的居中排名为新列。{cohort}，"
+                 f"先对当日股票等权，再对过去 {meta['window']} 个截面等权。"
+                 f"新列与已兑现预测误差的乘积均值除以新列平方均值加 {meta['penalty']:g}，得到斜率。"
+                 "斜率为正时增持新列排名较高的股票，为负时反向调整。合计分数用于")
+        fixed_rule = f"把同一新列斜率固定为 {meta['controlSlope']:+g}"
+        note["comparisonType"] = "peer_path_"+meta["mode"]
+        earlier = spread_stats(delta.loc[:"2018-12-31"])
+        later = spread_stats(delta.loc["2019-01-01":])
+        note["stockStudySplit"] = dict(selection=earlier,validation=later)
+        selected_period = f"按逐股研究的验证期，2019 至 2022 年差 {later['total']/10000:+.2f} 万美元。"
+    elif meta.get("algorithm") == "matched_stocks":
         target = "期末与期初收盘价比值的百分位" if meta["target"]=="percentile" else "成交均价涨幅的行业内排名"
         signal = (meta["features"]+"与"+meta["state"]+"的居中排名乘积" if meta["mode"]=="interaction"
                   else meta["linear"]+"的居中排名")
@@ -100,8 +117,8 @@ def learned_note(note, frame, meta):
         logic +
         f"预测隔一日起 {meta['horizon']} 天{target}。行业内偏多高预测、偏空低预测。"
         f"相同设置下，{fixed_rule}的对照 {name} 累计 {p['original']/10000:.2f} 万美元，"
-        f"学习版 {note['total']/10000:.2f} 万美元，差 {fit['total']/10000:+.2f} 万美元，"
-        f"其中 2020 至 2022 年差 {val['total']/10000:+.2f} 万美元。"
+        f"学习版 {note['total']/10000:.2f} 万美元，差 {fit['total']/10000:+.2f} 万美元。"
+        f"{selected_period}其中 2020 至 2022 年差 {val['total']/10000:+.2f} 万美元。"
         f"两者日盈亏相关 {tracking['correlation']:.3f}，差额波动占学习版波动的 {tracking['volRatio']:.1%}。"
         f"按日盈亏回归，对照的 {note['beta'][0]:.3f} 倍可复现 {note['amounts'][0]/10000:.2f} 万美元，"
         f"余下 {note['unexplained']/10000:+.2f} 万美元未由该对照解释。"
