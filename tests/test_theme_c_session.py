@@ -226,6 +226,32 @@ class PipelineTests(unittest.TestCase):
     def counted(self):
         return products(self.root, dict(TRIAL, closed=self.session.now()), self.session.jobs, [])
 
+    def test_baseline_history_window_mismatch_stops_before_post(self):
+        self.api.details["old-KOR"]["settings"]["startDate"] = "2015-01-01"
+        write(self.folder / "proposals.json", [proposal("one")])
+        self.until(lambda: self.session.jobs and self.session.jobs[0]["state"] == "rejected")
+        self.assertEqual(self.session.jobs[0]["reason"], "Baseline backtest window differs: startDate")
+        self.assertEqual(self.posts(), [])
+
+    def test_same_round_control_window_mismatch_stops_candidate_post(self):
+        control = proposal("control", role="control")
+        candidate = proposal("one")
+        del candidate["baselineAlpha"]
+        candidate["baselineJob"] = control["id"]
+        candidate["request"]["settings"]["endDate"] = "2022-12-31"
+        write(self.folder / "proposals.json", [control, candidate])
+        self.until(lambda: len(self.session.jobs) == 2 and self.session.jobs[1]["state"] == "rejected")
+        self.assertEqual(self.session.jobs[1]["reason"], "Baseline backtest window differs: endDate")
+        self.assertEqual([row[4]["regular"] for row in self.posts()], ["field_control"])
+
+    def test_unstated_window_can_be_checked_after_readback(self):
+        candidate = proposal("one")
+        del candidate["request"]["settings"]["startDate"]
+        candidate["request"]["settings"]["testPeriod"] = "P1Y0M0D"
+        write(self.folder / "proposals.json", [candidate])
+        self.until(lambda: bool(self.posts()))
+        self.assertEqual(len(self.posts()), 1)
+
     def test_two_slots_regional_admission_and_real_receipts(self):
         write(self.folder / "proposals.json", [proposal("one"), proposal("two", role="control"),
                                                proposal("three", role="control")])

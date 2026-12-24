@@ -16,3 +16,5 @@
 [两路整线启动](START.md) · [执行入口](run/theme_c_session.py) · [账号历史](run/theme_c_inventory.py) · [入库与归因](run/theme_c_book.py) · [浏览器传输](run/theme_c_transport.py)
 
 两路整线每轮 20–60 分钟，同版至少三轮，合格实际新增按总用时平均至少 8 条/小时。达到市场质量标准、逐对共存、去重、真实入库与成品归因之外，每项计数须保留事先读取的账号主题清单原件 `theme-catalog.json`（status、path、at、body）和任务的 `themeId`。以平台 `MATCHES_THEMES` 中目标 ID 的明确通过及当期有效为准。保留用于核验的实际结果、阶段用时和证据。任务数据、私有候选和账号资料留在本地。
+
+[开题与反馈规程](METHOD.md)按当地对照、实际失败项和共存情况安排下一笔模拟。

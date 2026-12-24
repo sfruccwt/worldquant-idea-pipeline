@@ -434,6 +434,12 @@ class Session:
         requested = job["request"]["settings"]
         if any(source.get(k) != requested[k] for k in ("region", "delay", "universe")):
             raise ValueError("Baseline scope differs")
+        baseline_basis = factor.sharpe_basis(dict(settings=source))
+        requested_basis = factor.sharpe_basis(dict(settings=requested))
+        for field in ("startDate", "endDate", "testPeriod"):
+            if source.get(field) is not None and requested.get(field) is not None:
+                if baseline_basis[field] != requested_basis[field]:
+                    raise ValueError("Baseline backtest window differs: " + field)
 
     def settle(self, job):
         running = job["state"] == "running"
