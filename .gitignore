@@ -65,6 +65,9 @@
 !/run/ml_listed.py
 !/run/test_listed.py
 !/docs/在较小股票池学习公司与交易信息.md
+!/run/ml_separate.py
+!/run/test_separate.py
+!/docs/在实际持仓中分离档内预测与基础评分.md
 !/run/ml_innovation.py
 !/run/test_innovation.py
 !/docs/同档内的独立选股收益.md
