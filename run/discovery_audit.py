@@ -38,6 +38,10 @@ def audit(folder):
         np.testing.assert_allclose(amounts,[attribution["unexplained"],*attribution["amounts"]],atol=.01)
         np.testing.assert_allclose(panel[a].sum(),attribution["total"],atol=.01)
         np.testing.assert_allclose(sum(attribution["yearly"].values()),amounts.sum(),atol=.01)
+        paired = attribution["paired"]
+        np.testing.assert_allclose(panel.iloc[:,1].sum(),paired["original"],atol=.01)
+        np.testing.assert_allclose((panel.iloc[:,0]-panel.iloc[:,1]).sum(),paired["difference"],atol=.01)
+        np.testing.assert_allclose(paired["sourceUp"]+paired["sourceDown"],attribution["total"],atol=.01)
         report = read(folder/("admission-"+a+".json"))
         pairs = report["pairs"]
         assert all(p["allowed"] and p["days"] >= 500 for p in pairs)

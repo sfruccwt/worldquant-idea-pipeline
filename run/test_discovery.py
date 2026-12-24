@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from discovery_book import decompose, proof_state, key, overlaps
-from discovery_search import propose
+from discovery_search import propose, detail_key
 from discovery_session import Session
 from brain_consultant import BASIC
 import numpy as np
@@ -23,20 +23,22 @@ class Tests(unittest.TestCase):
         for i in range(23):
             name = str(i)
             curves[name] = pd.Series(rng.normal(.10,1,len(idx)),index=idx)
-            parents[name] = dict(id=name,regular=dict(code=f"v=ts_mean(close,{i+2}); rank(v)",operatorCount=2),
+            parents[name] = dict(id=name,dateCreated="2026-01-01T00:00:00+00:00",regular=dict(code=f"v=ts_mean(close,{i+2}); rank(v)",operatorCount=2),
                                  train=dict(sharpe=1.5,fitness=1.0,turnover=.23),
                                  settings=dict(region="USA",universe="TOP3000",instrumentType="EQUITY",
                                                delay=1,startDate="2014-01-01",endDate="2023-12-31",
-                                               neutralization="INDUSTRY",decay=3,simulationMode="FULL",testPeriod="P1Y"))
+                                               neutralization="INDUSTRY",truncation=.04,decay=3,simulationMode="FULL",testPeriod="P1Y"))
         tools = SimpleNamespace(curve=curves.get, evidence=SimpleNamespace(series=curves.get))
         tools.curve = lambda a: a in curves
-        queue, info = propose(parents, [dict(id="1")], [], dict(ticket="effa"), tools)
+        queue, info = propose(parents, [dict(id="1")], [], dict(ticket="effa",start="2026-01-02T00:00:00+00:00"), tools)
         self.assertGreater(len(queue), 20)
         formulas = {j["request"]["regular"] for j in queue}
         self.assertEqual(len(queue),len(formulas))
-        for code in formulas:
-            self.assertIn("leg0v0=",code)
-            self.assertIn("leg1v0=",code)
+        for j in queue:
+            parent = parents[j["sources"][0]]
+            self.assertEqual(j["request"]["regular"],parent["regular"]["code"])
+            self.assertNotEqual(detail_key(j["request"]),key(parent))
+            self.assertNotIn("startDate",j["request"]["settings"])
         self.assertEqual(info["distinct"],23)
 
     def test_attribution(self):
@@ -104,10 +106,11 @@ class Tests(unittest.TestCase):
             settings = dict(instrumentType="EQUITY",region="USA",delay=1,simulationMode="FULL",
                             startDate="2014-01-01",endDate="2023-12-31")
             early = "2024-01-01T00:00:00+00:00"
-            d = dict(id="new", author="one",type="REGULAR",settings=settings,regular=dict(code="rank(close)"),
+            settings.update(decay=4,truncation=.04,neutralization="MARKET")
+            d = dict(id="new", author="one",type="REGULAR",settings=settings,regular=dict(code="rank(close)"),train=dict(turnover=.14),
                      dateCreated=early, **{"is":dict(sharpe=2,checks=[dict(name=n,result="PASS")
                         for n in [*BASIC,"IS_LADDER_SHARPE","DATA_DIVERSITY","PROD_CORRELATION"]])})
-            other = dict(d,id="other",dateSubmitted=early,regular=dict(code="rank(open)"))
+            other = dict(d,id="other",dateSubmitted=early,settings=dict(settings,decay=1))
             write(target/"submitted-current.json", dict(body=dict(results=[other])))
             write(target/"representatives.json", [])
             write(target/"分类"/CURRENT_IDEA_FILE, [])

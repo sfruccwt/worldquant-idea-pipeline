@@ -118,13 +118,26 @@ def attribution(folder, job, parents):
                for i in ids]
     note = dict(alpha=a, period=period, daily=a + ".csv", method="带截距的同期日盈亏最小二乘，斜率乘参照全期日盈亏之和",
                 expression=job["request"]["regular"], sources=sources, **calc)
+    source = parents[ids[0]]
+    changes = []
+    for field,title in [("decay","衰减天数"),("neutralization","中性化范围"),("truncation","单股权重上限")]:
+        before,after = source["settings"][field],job["detail"]["settings"][field]
+        if before != after:
+            changes.append(f"{title}从 {before} 调为 {after}")
+    old = frame[ids[0]]
+    value = frame[a]
+    paired = dict(original=float(old.sum()), difference=float((value-old).sum()),
+                  originalVol=float(old.std()), realizedVol=float(value.std()),
+                  originalTurnover=source["train"]["turnover"], realizedTurnover=job["detail"]["train"]["turnover"],
+                  sourceUp=float(value[old>0].sum()), sourceDown=float(value[old<=0].sum()),
+                  yearsImproved=int(((value-old).groupby(value.index.year).sum() > 0).sum()))
+    note.update(paired=paired, changes=changes)
     save(folder / (a + ".json"), note)
-    parts = "、".join(f"{i} 约 {v / 10000:.2f} 万" for i,v in zip(ids,calc["amounts"]))
-    replacement = sum(calc["amounts"])
-    summary = (f"对各路信号分别排序，合成后做多高分、做空低分股票。共同样本按平台日盈亏合计赚 "
-               f"{calc['total']/10000:.2f} 万。以各参照原交易的同期日盈亏估算，{parts}，"
-               f"合计 {replacement/10000:.2f} 万，剩余 {calc['unexplained']/10000:.2f} 万未解释。"
-               f"同期拟合只反映收益重合，无法识别逐股持仓贡献。")
+    summary = (f"保留原交易 {ids[0]} 的选股规则，{'，'.join(changes)}。"
+               f"按共同样本的平台日盈亏，原交易合计 {paired['original']/10000:.2f} 万，"
+               f"新交易 {calc['total']/10000:.2f} 万，差额 {paired['difference']/10000:+.2f} 万。"
+               f"按日盈亏的同期回归，持有原交易 {calc['beta'][0]:.3f} 份可复现约 "
+               f"{calc['amounts'][0]/10000:.2f} 万，剩余 {calc['unexplained']/10000:.2f} 万未解释。")
     return dict(period=period, summary=summary, evidence=a + ".json")
 
 
