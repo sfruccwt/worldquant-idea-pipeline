@@ -7,8 +7,7 @@ import time
 from discovery_book import bank, ev, history, key, read, save
 from discovery_search import detail_key
 from discovery_session import Session, client, connected, epoch, retry, route_attempts
-from ml_profile import profile_request
-from ml_liquid import proposals
+from ml_forecast import load_rule, proposals, without_events
 from ml_prior import contribution, restore_known
 from discovery_runtime import wq_runtime
 from ml_comparison import paired_report
@@ -83,18 +82,28 @@ class PanelTrial(Session):
                 raise RuntimeError("Missing reference daily PnL")
         if not self.allowed("study"):
             return
-        queued = proposals(self.trial, prior)
-        original = profile_request(None, "base")
-        self.initial_id = prior.get(detail_key(original))
+        runs = wq_runtime.load()["B"]["history"]
+        origin = load_rule(self.folder.parent, runs)
+        queued = proposals(self.trial, prior, origin)
         cached = {row["priorControl"]:dict(row["request"], regular=row["controlCode"])
                   for row in queued if row.get("priorControl")}
-        if self.initial_id:
-            cached[self.initial_id] = original
-        restore_known(self.folder, cached, self.parents, wq_runtime.load()["B"]["history"], self.allowed)
+        for candidate in queued:
+            comp = without_events(candidate["ml"])
+            previous = prior.get(detail_key(comp))
+            if previous:
+                cached[previous] = comp
+        restore_known(self.folder, cached, self.parents, runs, self.allowed)
         sent = {detail_key(j["request"]) for j in self.jobs if j["state"] != "withdrawn"}
         self.queue = [p for p in queued if detail_key(p["request"]) not in sent]
+        plan = dict(binding=self.binding, origin=origin, plans=queued)
         if not (self.folder / "search.json").exists():
-            save(self.folder / "search.json", dict(binding=self.binding, plans=queued))
+            save(self.folder / "search.json", plan)
+        elif read(self.folder / "search.json") != plan:
+            raise ValueError("Forecast study or opening changed")
+        for candidate in queued:
+            if candidate["ml"]["basis"]=="plain" and candidate["ml"]["pairedStart"]:
+                self.schedule_omission(candidate)
+                break
         for j in self.jobs:
             if j.get("alpha") and j.get("detail"):
                 self.parents[j["alpha"]] = j["detail"]
@@ -108,15 +117,24 @@ class PanelTrial(Session):
             if job.get("ml") and job.get("stage") in ("pnl", "check", "prod", "ready"):
                 self.schedule_control(job)
 
-    def schedule_control(self, job):
-        if job.get("priorControl"):
-            return
-        fixed = dict(job["request"], regular=job["controlCode"])
-        target = detail_key(fixed)
+    def queue_reference(self, request, label):
+        target = detail_key(request)
         if any(item.get("control") and detail_key(item["request"]) == target
-               for item in self.jobs + self.queue):
+                                          for item in self.jobs + self.queue):
             return
-        self.queue.insert(0, dict(control=True, request=fixed, forModel=job["id"]))
+        self.queue.insert(0, dict(control=True, request=request, forModel=label))
+
+    def schedule_omission(self, job):
+        spec = job["ml"]
+        if not spec["priorExtra"]:
+            self.queue_reference(without_events(spec), "without-" + spec["family"])
+
+    def schedule_control(self, job):
+        # A paired measurement alone cannot become a product.
+        if not job.get("measureOnly") and job["ml"].get("algorithm")=="cash_events":
+            self.schedule_omission(job)
+        if not job.get("priorControl"):
+            self.queue_reference(dict(job["request"], regular=job["controlCode"]), job["id"])
 
     def dispatch(self):
         before = len(self.jobs)
@@ -204,12 +222,26 @@ class PanelTrial(Session):
             if fixed is None or not fixed["differenceDays"]:
                 job.update(stage="unverified_learning", due=0)
                 return
-            if self.initial_id and (self.folder/"daily-pnl"/(self.initial_id+".json")).exists():
-                initial = contribution(self.folder, job["alpha"], self.initial_id)
-                if initial is None or not initial["differenceDays"]:
+            other = self.initial_id
+            if job.get("ml",{}).get("algorithm")=="cash_events":
+                extra = without_events(job["ml"])
+                token = detail_key(extra)
+                other = self.baselines.get(token) or job["ml"]["priorExtra"]
+                if not other or not self.get_daily(other):
+                    job.update(due=time.time()+12)
+                    return
+                prior = self.parents[other]
+                if (key(prior)!=token or prior["regular"]["code"]!=extra["regular"] or
+                        prior["author"]!=job["detail"]["author"] or other in (src,job["alpha"])):
+                    raise ValueError("Wrong second comparator")
+            if other:
+                omission = contribution(self.folder, job["alpha"], other)
+                if omission is None or not omission["differenceDays"]:
                     job.update(stage="unverified_learning", due=0)
                     return
-                job["omission"] = initial
+                if job.get("ml",{}).get("algorithm")=="cash_events":
+                    omission["description"] = ("直接跟随修正" if job["ml"]["basis"]=="plain" else "去掉全部现金流修正事件")
+                job["omission"] = omission
             job["sources"] = [src]
         step = job["stage"]
         n = len(job.get("checks", []))

@@ -149,9 +149,10 @@ def attribution(folder, job, parents):
         initial = job.get("omission")
         if initial:
             note["omission"] = initial
-            summary += (f"另去掉新列，参照 {initial['alpha']} 在 {initial['days']} 个共同日中"
+            reference = initial.get("description","去掉新列")
+            summary += (f"另以{reference}为参照，{initial['alpha']} 在 {initial['days']} 个共同日中"
                         f"有 {initial['differenceDays']} 日盈亏与学习版不同，相关 {initial['correlation']:.3f}。"
-                        f"学习版相对去掉新列的增量为 {initial['total']['total']/10000:+.2f} 万美元，"
+                        f"学习版相对该参照的增量为 {initial['total']['total']/10000:+.2f} 万美元，"
                         f"其中 2019 至 2022 年为 {initial['validation']['total']/10000:+.2f} 万美元。")
         save(folder / (a + ".json"), note)
         return dict(period=period, summary=summary, evidence=a + ".json")

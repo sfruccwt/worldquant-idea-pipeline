@@ -72,6 +72,11 @@
 !/run/ml_issuer.py
 !/run/test_issuer.py
 !/docs/借券条件相似时另一批股票的期权报价.md
+!/run/ml_event_signal.py
+!/run/test_event_signal.py
+!/run/ml_forecast.py
+!/run/test_forecast.py
+!/docs/从预期修正的幅度学习股票方向.md
 !/run/ml_liquid.py
 !/run/test_liquid.py
 !/docs/同时学习期权差和活跃股票的收盘偏离.md

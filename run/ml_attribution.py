@@ -29,7 +29,27 @@ def learned_note(note, frame, meta):
     name = note["sources"][0]["alpha"]
     target = "成交均价涨幅的行业内排名"
     selected_period = ""
-    if meta.get("algorithm") == "liquid_condition":
+    if meta.get("algorithm") == "cash_events":
+        estimated = meta["tree"]["fit"]
+        threshold = f"{100*estimated['cut']:.4g}%"
+        group = "行业" if estimated["peer"]=="industry" else "板块"
+        target = f"复合收益减{group}均值后的截面排名"
+        effect = "所在组的收缩均值" if meta["mode"]=="split" else "所在组收缩均值减共同均值的差"
+        feature = ("只交易现金流预期变动。" if meta["basis"]=="plain" else
+                   f"另加入{meta['features']}的当日分数，事件项按早期两组预测值的均方根倒数缩放。")
+        logic = (f"在 2014 至 2016 年的 {estimated['events']} 次修正中，按平方误差选出现金流预期变化占收盘价 {threshold} 的分界。"
+                 "上调用正号、下调用负号。组别按变动绝对值是否超过分界决定。"
+                 f"以过去 {meta['window']} 个历史截面上的已兑现方向收益排名学习两组，按{effect}乘上修正方向交易。"
+                 "系数为正时跟随修正，为负时反向。"+feature+"每次只用当时已经结束的标签，")
+        fixed_rule = "将两组并为同一学习系数"
+        note["comparisonType"] = "cash_events_"+meta["mode"]
+        sections = {"training":delta.loc[:"2016-12-31"],"confirmation":delta.loc["2017-01-01":"2018-12-31"],
+                    "validation":delta.loc["2019-01-01":]}
+        note["stockStudySplit"] = {k:spread_stats(v) for k,v in sections.items()}
+        check, later = (note["stockStudySplit"][k] for k in ("confirmation","validation"))
+        selected_period = (f"早期为拟合期。2017 至 2018 年差 {check['total']/10000:+.2f} 万美元，"
+                           f"2019 至 2022 年差 {later['total']/10000:+.2f} 万美元。")
+    elif meta.get("algorithm") == "liquid_condition":
         group = meta["historyGroup"]
         logic = ("起始分数反映同档内异常成交与收盘偏离、期权差与近期波动的交互。"
                  f"新列为{meta['features']}，两项均用居中排名。"
