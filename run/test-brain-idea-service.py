@@ -247,5 +247,144 @@ class LiveClock(unittest.TestCase):
             self.assertEqual(launch.call_count,1)
 
 
+def routed(batch, model):
+    changes = []
+    clock = 100
+    for _ in range(36):
+        action = svc.schedule(batch,changes,clock,routing=True)
+        if not action:
+            return changes
+        clock = action["due"]+1
+        value = model(action)
+        record = event(action["alpha"], value, clock, action["index"], route=action["route"])
+        changes.append(dict(record,arm=action["arm"],pair=action["pair"]))
+    raise AssertionError("Too many follow-ups")
+
+
+class Follow(unittest.TestCase):
+    def setUp(self):
+        self.raw=[member(k) for k in "abcdef"]
+        self.batch=svc.assign_routes(self.raw,"fixed seed")
+
+    def test_one_each_per_pair(self):
+        self.assertEqual(self.batch,svc.assign_routes(self.raw,"fixed seed"))
+        self.assertEqual([r["alpha"] for r in self.batch],list("abcdef"))
+        for k in range(1,4):
+            self.assertEqual({r["arm"] for r in self.batch if r["pair"]==k},{"refresh","component"})
+        self.assertEqual(len(svc.assign_routes(self.raw[:5],"fixed seed")),5)
+        self.assertTrue(all(m["arm"]=="fresh" for m in self.raw))
+
+    def test_full_results_skip_the_experiment(self):
+        for result in ("FAIL","PASS","ERROR","missing"):
+            log=routed(self.batch,lambda r:result)
+            self.assertEqual(len(log),6)
+            for row in self.batch:
+                stats=svc.route_audit(row,log)
+                self.assertFalse(stats["pending"])
+                self.assertFalse(stats["observed"])
+
+    def test_two_empty_reports_before_usable_table(self):
+        def simulate(r):
+            return .48 if r["route"]==svc.PC else ("empty","empty","PENDING","PASS")[r["index"]]
+        log=routed(self.batch,simulate)
+        for row in self.batch:
+            proof=svc.route_audit(row,log)
+            self.assertTrue(proof["pending"])
+            self.assertGreaterEqual(proof["reportSeconds"],720)
+            self.assertTrue(proof["qualified"])
+            self.assertGreaterEqual(proof["knownSeconds"],90)
+            self.assertEqual(proof["followSuccess"],1)
+            self.assertEqual(proof["explicit"],"PASS" if row["arm"]=="refresh" else None)
+            self.assertEqual(proof["component"],.48 if row["arm"]=="component" else None)
+
+    def test_same_interval_and_no_crossovers(self):
+        def simulate(r):
+            return "PENDING" if r["route"]=="check" and r["index"]==0 else "empty"
+        events=routed(self.batch,simulate)
+        self.assertEqual(len(events),18)
+        for row in self.batch:
+            log=[e for e in events if e["alpha"]==row["alpha"]]
+            self.assertEqual([e["route"] for e in log[1:]], ["check" if row["arm"]=="refresh" else svc.PC]*2)
+            t=[svc.seconds(e["at"]) for e in log]
+            self.assertGreaterEqual(t[1]-t[0],90)
+            self.assertGreaterEqual(t[2]-t[1],425)
+            self.assertLessEqual(t[2]-t[0],900)
+            stats=svc.route_audit(row,events)
+            self.assertTrue(stats["observed"])
+            self.assertIsNone(stats["knownSeconds"])
+        for p,c in zip(events,events[1:]):
+            self.assertGreaterEqual(svc.seconds(c["at"])-svc.seconds(p["at"]),75)
+
+    def test_component_high_is_not_an_explicit_failure(self):
+        log=routed(self.batch,lambda r:.78 if r["route"]==svc.PC else "PENDING" if r["index"]==0 else "FAIL")
+        for row in self.batch:
+            p=svc.route_audit(row,log)
+            self.assertIsNotNone(p["knownSeconds"])
+            self.assertEqual(p["explicit"],None if row["arm"]=="component" else "FAIL")
+            self.assertFalse(p["qualified"])
+            self.assertTrue(p["observed"])
+
+    def test_empty_report_never_becomes_a_pending_case(self):
+        log=routed(self.batch,lambda r:"empty")
+        self.assertEqual(len(log),18)
+        for row in self.batch:
+            p=svc.route_audit(row,log)
+            self.assertFalse(p["pending"])
+            self.assertFalse(p["observed"])
+            self.assertEqual(p["attempts"],3)
+
+    def test_missing_checks_cannot_be_filled_with_zeros(self):
+        for row in self.batch:
+            p=svc.route_audit(row,[])
+            self.assertFalse(p["opened"])
+            self.assertFalse(p["observed"])
+        log=routed(self.batch[:1],lambda r:"PENDING" if r["route"]=="check" and r["index"]==0 else "empty")
+        p=svc.route_audit(self.batch[0],log[:2])
+        self.assertTrue(p["pending"])
+        self.assertFalse(p["observed"])
+        self.assertEqual(p["followSuccess"],1)
+
+    def test_delayed_call_cannot_start_outside_follow_window(self):
+        for row in self.batch[:2]:
+            opening=dict(event(row["alpha"],"PENDING",100),arm=row["arm"],pair=1)
+            self.assertIsNone(svc.schedule([row],[opening],1000,routing=True))
+            log=routed([row],lambda r:"PENDING" if r["route"]=="check" and r["index"]==0 else "empty")
+            log[-1]["at"]=ts(1010)
+            self.assertFalse(svc.route_audit(row,log)["observed"])
+
+    def test_two_throttles_end_reads(self):
+        events=routed(self.batch,lambda r:"throttled")
+        self.assertEqual(len(events),2)
+        self.assertGreaterEqual(svc.seconds(events[1]["at"])-svc.seconds(events[0]["at"]),240)
+
+    def test_gate_other_failures_before_allocation(self):
+        e=dict(event("a","PENDING",20),arm="refresh")
+        rows=e["response"]["body"]["is"]["checks"]
+        next(r for r in rows if r["name"]=="DATA_DIVERSITY")["result"]="FAIL"
+        self.assertIsNone(svc.route_read([e]))
+
+    def test_four_positions_fit_both_initial_delays(self):
+        for first_table in (1,2):
+            ends=set()
+            for seed in range(12):
+                batch=svc.assign_routes(self.raw[:4], seed)
+                events=routed(batch,lambda r:"PENDING" if r["route"]=="check" and r["index"]==first_table else "empty")
+                self.assertTrue(all(svc.route_audit(row,events)["observed"] for row in batch))
+                ends.add(svc.seconds(events[-1]["at"])-100)
+            self.assertEqual(len(ends),1)
+            self.assertLess(max(ends),2700)
+
+    def test_plan_is_locked_before_the_first_check(self):
+        args=NS(folder=Path.cwd(),question="q",prediction="p",reject="r",study="follow")
+        trial=dict(cycle=6,version="fixed",executor="independent",slots=2,ticket="test",drain=ts(3600))
+        with patch.object(svc,"authorize",return_value=trial),patch.object(svc,"open_study") as start:
+            svc.main(args)
+        plan=start.call_args.args[2]
+        self.assertEqual(plan["target"],4)
+        self.assertEqual(plan["report"],(0,420,720))
+        self.assertEqual((plan["followWait"],plan["followGap"],plan["followWindow"]),(90,425,900))
+        self.assertNotIn("direct",plan)
+
+
 if __name__=="__main__":
     unittest.main()

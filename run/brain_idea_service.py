@@ -19,6 +19,11 @@ REPORT = (0, 145, 460, 740)
 DIRECT = (645, 960)
 HORIZON = 1080
 LIMIT = 4
+OPEN = (0, 420, 720)
+FOLLOW_FIRST = 90
+FOLLOW_GAP = 425
+AFTER = 900
+FOLLOW_WINDOW = 1800
 
 
 def result_of(alpha, route, receipt):
@@ -59,7 +64,85 @@ def next_read(log):
     return PC, len(prior), max(start + DIRECT[len(prior)], seconds(latest["at"]) + GAP)
 
 
-def schedule(batch, events, now):
+def assign_routes(batch, seed):
+    """Randomize adjacent intake positions before opening any checks."""
+    from random import Random
+    rng = Random(seed)
+    result = []
+    for i in range(0,len(batch),2):
+        first = rng.randrange(2)
+        for pos,row in enumerate(batch[i:i+2]):
+            result.append(dict(row,pair=i//2+1,arm=("refresh","component")[first^pos]))
+    return result
+
+
+def first_pending(good):
+    """Only the first substantive report can put an ID into the pending comparison."""
+    report = next((e for e in good if e["route"] == "check" and e["result"] != "empty"), None)
+    if not report or report["result"] != "PENDING":
+        return
+    a = report["alpha"]
+    if assess(a, [report["response"]]).get("next") == evidence.path(a,PC):
+        return report
+
+
+def route_read(log):
+    good = [e for e in log if e["response"]["status"] == 200]
+    if not good:
+        return "check", 0, 0
+    opened = seconds(good[0]["at"])
+    if all(e["result"] == "empty" for e in good):
+        if len(good) < len(OPEN):
+            return "check", len(good), opened + OPEN[len(good)]
+        return
+    pending = first_pending(good)
+    if pending is None:
+        return
+    later = good[good.index(pending)+1:]
+    if len(later)>=2 or any(e["result"] in ("PASS","FAIL","measured") for e in later):
+        return
+    if any(assess(e["alpha"],[e["response"]])["state"] == "rejected" for e in later if e["route"]=="check"):
+        return
+    start = seconds(pending["at"])
+    due = seconds(later[0]["at"]) + FOLLOW_GAP if later else start + FOLLOW_FIRST
+    if due >= start+AFTER:
+        return
+    if pending["arm"] == "refresh":
+        return "check", len(OPEN)+len(later), due
+    return PC, len(later), due
+
+
+def route_audit(row, events):
+    alpha = row["alpha"]
+    log = [e for e in events if e["alpha"] == alpha]
+    good = [e for e in log if e["response"].get("status")==200 and e["result"] not in {"unavailable","invalid"}]
+    start = seconds(good[0]["at"]) if good else None
+    full = next((e for e in good if e["route"]=="check" and e["result"]!="empty"),None)
+    pending = first_pending(good)
+    state = dict(row,attempts=len(log),opened=start is not None,initial=full["result"] if full else None,
+                 reportSeconds=seconds(full["at"])-start if full else None,
+                 pending=pending is not None,followAttempts=0,followSuccess=0,observed=False,
+                 explicit=None,component=None,knownSeconds=None,qualified=False,assessment=None)
+    if not pending:
+        return state
+    t = seconds(pending["at"])
+    after = log[log.index(pending)+1:]
+    captured = [e for e in after if e in good and seconds(e["at"])<=min(t+AFTER,start+FOLLOW_WINDOW)]
+    proof = assess(alpha, [pending["response"]] + [e["response"] for e in captured])
+    first = next((e for e in captured if e["result"] in ("PASS","FAIL","measured")),None)
+    state.update(followAttempts=len(after),followSuccess=len(captured),
+                 observed=bool(first or len(captured)==2 or proof["state"]=="rejected"),
+                 qualified=proof["state"]=="passed",assessment=proof["state"])
+    if first:
+        state["knownSeconds"]=seconds(first["at"])-t
+        if first["route"]==PC:
+            state["component"]=evidence.value_of(alpha,PC,first["response"])
+        else:
+            state["explicit"]=first["result"]
+    return state
+
+
+def schedule(batch, events, now, *, routing=False):
     """Reserve the first revisit and finish due work before opening another ID."""
     if sum(e["result"] == "throttled" for e in events) >= 2:
         return
@@ -75,19 +158,24 @@ def schedule(batch, events, now):
     awaiting = 0
     for index, row in enumerate(batch):
         log = [e for e in events if e["alpha"] == row["alpha"]]
-        item = next_read(log)
+        item = route_read(log) if routing else next_read(log)
         if not item:
             continue
         route, n, due = item
         first = next((seconds(e["at"]) for e in log if e["response"]["status"] == 200), None)
         due = max(due, ready if first is not None else starts)
-        if first is not None and due >= first + HORIZON:
-            continue
+        if first is not None:
+            if due >= first + (FOLLOW_WINDOW if routing else HORIZON):
+                continue
+            if routing:
+                pending = first_pending([e for e in log if e["response"]["status"]==200])
+                if pending and due >= seconds(pending["at"]) + AFTER:
+                    continue
         action = dict(row, route=route, index=n, due=due)
         if not log:
             unopened.append(action)
         else:
-            if route == "check":
+            if route == "check" and (not routing or n < len(OPEN)):
                 awaiting += 1
             follow.append((due, 0 if route == "check" and n <= 1 else 1, index, action))
     if not follow:
@@ -130,7 +218,7 @@ def audit(row, events):
     return state
 
 
-def acquire(folder, mod, owner, batch, stop):
+def acquire(folder, mod, owner, batch, stop, *, routing=False):
     events = []
     target = folder / "service-events.json"
     write(target, events)
@@ -139,7 +227,7 @@ def acquire(folder, mod, owner, batch, stop):
         if (folder / "STOP").exists() or time.time() + 45 >= stop:
             return "cutoff", events
         daily = daily_resume_after(OUTPUT, mod.dispatch.retry)
-        item = schedule(batch, events, max(daily, time.time()))
+        item = schedule(batch, events, max(daily, time.time()), routing=routing)
         if not item:
             return "complete", events
         delay = item["due"] - time.time()
@@ -175,10 +263,17 @@ def acquire(folder, mod, owner, batch, stop):
 def run(folder, mod, plan):
     owner, catalog, blocked, _ = ownership(folder, mod)
     batch = screen(folder, mod, plan, plan["target"], catalog, blocked, owner)
+    routing = plan.get("study") == "follow"
+    if routing:
+        batch = assign_routes(batch, plan["seed"])
     write(folder / "service-batch.json", dict(at=mod.research.now(), batch=batch))
     close = seconds(plan["drain"])
-    status, events = acquire(folder, mod, owner, batch, close)
-    measured = [audit(row, events) for row in batch]
+    if routing:
+        status, events = acquire(folder, mod, owner, batch, close, routing=True)
+        measured = [route_audit(row, events) for row in batch]
+    else:
+        status, events = acquire(folder, mod, owner, batch, close)
+        measured = [audit(row, events) for row in batch]
     write(folder / "service-results.json", dict(at=mod.research.now(), outcome=status,
           target=plan["target"], rows=measured))
     snapshot(mod, mod.load("results-state.json", []), "completed" if status == "complete" else "paused")
@@ -197,6 +292,11 @@ def main(args):
                 comparison="对同一批新模拟，分别核对首个成功响应后 180 秒的完整表和 1080 秒内的生产相关性证据。",
                 minSharpe=1.58, minConstrainedReturn=.02, gap=GAP, startGap=START_GAP,
                 cooldown=COOLDOWN, report=REPORT, direct=DIRECT, horizon=HORIZON)
+    if getattr(args, "study", "timing") == "follow":
+        plan.update(study="follow", report=OPEN, horizon=FOLLOW_WINDOW,
+                    followWait=FOLLOW_FIRST, followGap=FOLLOW_GAP, followWindow=AFTER,
+                    comparison="完整表首次生产待定后，比较相同机会下再查完整表与单查生产相关性的证据及资格。")
+        del plan["direct"]
     open_study(folder, t, plan, "service-plan.json", run)
 
 
@@ -206,4 +306,5 @@ if __name__ == "__main__":
     cli.add_argument("question")
     cli.add_argument("prediction")
     cli.add_argument("reject")
+    cli.add_argument("--study", choices=("timing","follow"), default="timing")
     main(cli.parse_args())
