@@ -107,6 +107,9 @@
 !/run/test_cohort.py
 !/docs/不同年份与股票池上的联合收益预测.md
 !/docs/学习逐股收益时约束每日风险和调仓.md
+!/run/ml_limits.py
+!/run/test_limits.py
+!/docs/用持仓风险约束学习四种个股特征.md
 !/run/ml_margin.py
 !/run/ml_margin_panel.py
 !/run/ml_margin_verify.py

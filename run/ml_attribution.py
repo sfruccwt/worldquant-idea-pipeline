@@ -29,7 +29,25 @@ def learned_note(note, frame, meta):
     name = note["sources"][0]["alpha"]
     target = "成交均价涨幅的行业内排名"
     selected_period = ""
-    if meta.get("algorithm") == "cohort_ridge":
+    if meta.get("algorithm") == "holding_limits":
+        target = "个股收益"
+        restrictions = ("另约束逐日共同盈亏的方差和相邻两日的持仓变动"
+                        if meta["mode"]=="guarded" else "只施加对角岭约束")
+        coeff = "，".join(f"{k} {v:+.7g}" for k,v in meta["fit"]["terms"].items())
+        logic = (f"用 2014 至 2016 年的个股数据拟合{meta['features']}。"
+                 "对各项居中排名，交互项另乘三。用十二天线性衰减后的行业内偏离回归两天后个股收益，"
+                 f"全池与活跃池在拟合中各占一半，{restrictions}。学到的列系数为 {coeff}。"
+                 "以 2017 至 2018 年的两池表现确定列组，此后按固定系数排序，")
+        fixed_rule = meta["controlName"]
+        note["comparisonType"] = "holding_limits_"+meta["mode"]
+        note["stockStudySplit"] = dict(training=spread_stats(delta.loc[:"2016-12-31"]),
+                                       confirmation=spread_stats(delta.loc["2017-01-01":"2018-12-31"]),
+                                       validation=spread_stats(delta.loc["2019-01-01":]))
+        confirm=note["stockStudySplit"]["confirmation"]["total"]/10000
+        later=note["stockStudySplit"]["validation"]["total"]/10000
+        selected_period = (f"2014 至 2016 年只作样本内说明。2017 至 2018 年差 {confirm:+.2f} 万美元，"
+                           f"2019 至 2022 年差 {later:+.2f} 万美元。")
+    elif meta.get("algorithm") == "cohort_ridge":
         target = "收益排名在原行业中的偏离"
         mode = ("按六组平均和最弱组的效果选择样本权重" if meta["mode"]=="stress"
                 else ("沿用已通过逐股验证的学习项和系数" if meta["bridge"] else "对六组等权估计"))
