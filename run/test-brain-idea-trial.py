@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pandas as pd
@@ -43,8 +43,8 @@ def blank(t=0, prod=False):
 class Checks(unittest.TestCase):
     def test_first_request_is_always_a_report_with_one_arm_per_pair(self):
         start = checks.queue.seconds(at(0))
-        for cycle, expected in [(8, ["during", "after", "after", "during"]),
-                                (9, ["after", "during", "during", "after"])]:
+        for cycle, expected in [(8, ["report", "direct", "direct", "report"]),
+                                (9, ["direct", "report", "report", "direct"])]:
             jobs = []
             for i, arm in enumerate(expected):
                 alpha = str(i)
@@ -56,7 +56,7 @@ class Checks(unittest.TestCase):
                 self.assertIs(checks.choose(jobs, start + t), row)
                 schedule = row.pop("advisorSchedule")
                 self.assertEqual(schedule["route"], checks.evidence.path(alpha, "check"))
-                self.assertEqual((schedule["pair"], schedule["productionStart"]), (1 + i//2, arm))
+                self.assertEqual((schedule["pair"], schedule["lateRead"]), (1 + i//2, arm))
                 event = dict(blank(t), schedule=schedule)
                 event["response"]["path"] = schedule["route"]
                 row["checkHistory"].append(event)
@@ -70,10 +70,10 @@ class Checks(unittest.TestCase):
     def test_early_direct_after_the_first_accepted_report_request(self):
         prod = checks.evidence.path("example", PC)
         full = checks.evidence.path("example", "check")
-        first = dict(blank(), schedule={"productionStart": "during", "pair": 1})
+        first = dict(blank(), schedule={"lateRead": "report", "pair": 1})
         history = [first]
-        self.assertEqual(self.paths(history, 164), [])
-        self.assertEqual(self.paths(history, 165), [prod])
+        self.assertEqual(self.paths(history, 99), [])
+        self.assertEqual(self.paths(history, 100), [prod])
         first["retryAfter"] = 180
         self.assertEqual(self.paths(history, 179), [])
         self.assertEqual(self.paths(history, 180), [prod])
@@ -95,25 +95,25 @@ class Checks(unittest.TestCase):
         history = [blank(), blank(170, prod=True), blank(202, prod=True)]
         self.assertNotIn(prod, self.paths(history, 900))
         history.append(dict(at=at(520), status=200, response=report(520), verdicts={PC: "PENDING"}))
-        self.assertEqual(self.paths(history, 549), [])
-        self.assertEqual(self.paths(history, 550), [prod])
-        history.append(blank(551, prod=True))
+        self.assertEqual(self.paths(history, 1179), [])
+        self.assertEqual(self.paths(history, 1180), [prod])
+        history.append(blank(1181, prod=True))
         self.assertEqual(self.paths(history, 1499), [])
 
     def test_a_new_report_cannot_hide_an_explicit_fail(self):
         history = [blank(), blank(180, prod=True), blank(300, prod=True),
                    dict(at=at(600), status=200, response=report(600), verdicts={PC: "PENDING"})]
         row = dict(alpha="example", checkHistory=history)
-        now = checks.queue.seconds(at(930))
+        now = checks.queue.seconds(at(1260))
         self.assertEqual([url for _, due, url in checks.routes(row, now) if due <= now],
                          [checks.evidence.path("example", PC)])
-        history.append(blank(930, prod=True))
-        response = report(1280, pc="FAIL")
+        history.append(blank(1260, prod=True))
+        response = report(1310, pc="FAIL")
         row["advisorPath"] = checks.evidence.path("example", "check")
         result, raw = checks.next_review(row, lambda url: response)
         self.assertEqual(result["state"], "rejected")
         self.assertIs(response, raw)
-        history.append(dict(at=at(1280), status=200, response=response))
+        history.append(dict(at=at(1310), status=200, response=response))
         proof = checks.assess("example", [h["response"] for h in history] + [direct(t=1350)])
         self.assertEqual(proof["state"], "rejected")
 
@@ -158,28 +158,58 @@ class Checks(unittest.TestCase):
         self.assertEqual(checks.assess("example", [report(pc="FAIL"), report(t=650), direct(t=700)])["state"],
                          "rejected")
 
-    def test_late_group_waits_for_content_and_skips_approved_singles(self):
-        first = dict(blank(), schedule={"productionStart": "after", "pair": 1})
-        history = [first]
-        full, prod = checks.evidence.path("example", "check"), checks.evidence.path("example", PC)
-        self.assertEqual(self.paths(history, 309), [])
-        self.assertEqual(self.paths(history, 310), [full])
-        history.append(blank(311))
-        self.assertEqual(self.paths(history, 460), [])
-        self.assertEqual(self.paths(history, 461), [full])
-        history.append(dict(at=at(465), status=200, response=report(465), retryAfter=60))
+    def test_direct_retry_when_full_report_was_received_first(self):
+        prod = checks.evidence.path("example", PC)
+        history = [dict(blank(), schedule={"lateRead":"direct","pair":1}),
+                   dict(at=at(465), status=200, response=report(465), retryAfter=60)]
         self.assertEqual(self.paths(history, 524), [])
         self.assertEqual(self.paths(history, 525), [prod])
         history.append(dict(blank(530, prod=True), retryAfter=170))
         self.assertEqual(self.paths(history, 699), [])
         self.assertEqual(self.paths(history, 700), [prod])
         history.append(blank(700, prod=True))
-        self.assertEqual(self.paths(history, 999), [])
-        self.assertEqual(self.paths(history, 1000), [prod])
-        history.append(blank(1000, prod=True))
+        self.assertEqual(self.paths(history, 1124), [])
+        self.assertEqual(self.paths(history, 1125), [prod])
+        history.append(blank(1130, prod=True))
         self.assertEqual(self.paths(history, 1499), [])
         complete = dict(at=at(465), status=200, response=report(465, pc="PASS"))
-        self.assertEqual(self.paths([first, complete], 700), [None])
+        self.assertEqual(self.paths([history[0], complete], 700), [None])
+
+    def test_late_routes_use_the_same_clock_but_only_one_endpoint(self):
+        for name, route in [("direct", PC), ("report", "check")]:
+            history = [dict(blank(), schedule={"lateRead":name,"pair":1}),
+                       blank(100, prod=True), blank(132, prod=True),
+                       dict(at=at(310), status=200, response=report())]
+            self.assertEqual(self.paths(history, 969), [])
+            self.assertEqual(self.paths(history, 970), [checks.evidence.path("example", route)])
+            if name == "report":
+                self.assertEqual(self.paths(history, 970, allow=False), [])
+                history.append(dict(at=at(980), status=200, response=report(980)))
+            else:
+                history.append(blank(980, prod=True))
+            self.assertEqual(self.paths(history, 1499), [])
+
+    def test_late_recheck_can_wait_for_a_fresh_table_even_when_the_queue_is_full(self):
+        full = checks.evidence.path("example", "check")
+        history = [dict(blank(), schedule={"lateRead":"report","pair":1}),
+                   blank(100, prod=True), blank(132, prod=True),
+                   dict(at=at(310), status=200, response=report()), blank(970)]
+        self.assertEqual(self.paths(history, 1279), [])
+        self.assertEqual(self.paths(history, 1280, allow=False), [full])
+        history.append(dict(at=at(1282), status=200, response=report(1282, pc="PASS")))
+        self.assertEqual(self.paths(history, 1350), [None])
+        self.assertTrue(checks.verified("example", checks.assess("example", [h["response"] for h in history])))
+
+    def test_late_throttled_report_is_retried_on_the_same_route(self):
+        limited = dict(blank(971), status=429, retryAfter=108)
+        limited["response"].update(status=429, body={"detail":"THROTTLED"})
+        history = [dict(blank(), schedule={"lateRead":"report","pair":1}),
+                   blank(100, prod=True), blank(132, prod=True),
+                   dict(at=at(310), status=200, response=report()), limited]
+        self.assertEqual(self.paths(history, 1078), [])
+        self.assertEqual(self.paths(history, 1079), [checks.evidence.path("example", "check")])
+        history.append(dict(at=at(1080), status=200, response=report(1080, pc="FAIL")))
+        self.assertEqual(checks.assess("example", [h["response"] for h in history])["state"], "rejected")
 
     def test_final_window_prioritizes_checks_that_can_be_collected(self):
         row = dict(id="one", alpha="example", checkHistory=[],
@@ -207,15 +237,15 @@ class Checks(unittest.TestCase):
         self.assertEqual(passed["direct"], {})
 
     def test_start_group_survives_a_throttled_request(self):
-        event = dict(blank(), status=429, retryAfter=120, schedule={"productionStart":"during", "pair":1})
+        event = dict(blank(), status=429, retryAfter=120, schedule={"lateRead":"report", "pair":1})
         event["response"].update(status=429, body={"detail":"THROTTLED"})
         history = [event]
         prod, full = checks.evidence.path("example", PC), checks.evidence.path("example", "check")
         self.assertEqual(self.paths(history, 119), [])
         self.assertEqual(self.paths(history, 120), [full])
         history.append(blank(130))
-        self.assertEqual(self.paths(history, 294), [])
-        self.assertEqual(self.paths(history, 295), [prod])
+        self.assertEqual(self.paths(history, 229), [])
+        self.assertEqual(self.paths(history, 230), [prod])
         history.append(dict(at=at(300), status=200, response=direct(300)))
         self.assertEqual(self.paths(history, 439), [])
         self.assertEqual(self.paths(history, 440), [full])
@@ -252,8 +282,9 @@ class Checks(unittest.TestCase):
         self.assertEqual(due(150), [checks.evidence.path("example", "check")])
         row["checkHistory"].append(blank(160))
         self.assertEqual(due(189), [])
-        self.assertEqual(due(469), [])
-        self.assertEqual(due(470), [checks.evidence.path("example", "check")])
+        self.assertEqual(due(259), [])
+        self.assertEqual(due(260), [checks.evidence.path("example", PC)])
+        self.assertIn(checks.evidence.path("example", "check"), due(470))
 
     def test_pending_on_another_id_does_not_change_the_first_query(self):
         now = checks.queue.seconds(at(0))
@@ -265,12 +296,12 @@ class Checks(unittest.TestCase):
                      detail={"is":dict(sharpe=2.2, fitness=1.5)})
         self.assertIs(checks.choose([first, other], now + 312), other)
         self.assertEqual(other["advisorPath"], checks.evidence.path("next", "check"))
-        self.assertEqual(other["advisorSchedule"]["productionStart"], "after")
+        self.assertEqual(other["advisorSchedule"]["lateRead"], "direct")
 
     def test_retry_delay_and_priority_apply_on_both_routes(self):
         limited = dict(blank(170, prod=True), retryAfter=90, status=429)
         limited["response"].update(status=429, body={"detail":"THROTTLED"})
-        history = [dict(blank(), schedule={"productionStart":"during"}), limited]
+        history = [dict(blank(), schedule={"lateRead":"report"}), limited]
         self.assertEqual(self.paths(history, 259), [])
         self.assertEqual(self.paths(history, 260), [checks.evidence.path("example", PC)])
         row = dict(id="one", alpha="example", checkHistory=history,
@@ -351,6 +382,275 @@ class Checks(unittest.TestCase):
         self.assertIs(checks.choose(rows, checks.queue.seconds(at(400))), rows[3])
 
 
+class Overlap(unittest.TestCase):
+    def setUp(self):
+        from brain_idea_opening import write
+        self.directory = TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.folder = Path(self.directory.name)
+        self.universe = {"prior": "submitted", "held": "reserve"}
+        write(self.folder / "development.json", dict(comparisonUniverse=self.universe))
+
+    def row(self, index, predicted, actual, size=2):
+        from brain_idea_opening import write
+        job = dict(id=f"T{index:04d}", role="candidate", binding={"cycle":1},
+                   alpha=f"alpha{index}", state="complete", benchmarks=list(range(size)),
+                   forecast=dict(maximumCorrelationProxy=predicted))
+        if actual is not None:
+            rows = [dict(group=group, against=name, days=1000, r=value)
+                    for group, name, value in [("submitted","prior",actual),("reserve","held",-.80),
+                                               ("reserve","new",.95)]]
+            write(self.folder / f"coexistence-{job['alpha']}.json",
+                  dict(job=job["id"], alpha=job["alpha"], binding=job["binding"], pairs=rows))
+        return job
+
+    def test_pair_order_is_frozen_and_new_reserve_ids_cannot_change_the_maximum(self):
+        import brain_idea_overlap as overlap
+        from brain_idea_opening import read
+        rows = [self.row(1,.52,.63), self.row(2,.42,.61,3), self.row(3,.43,.47),
+                self.row(4,.48,.56,3), self.row(5,.55,.31)]
+        summary = overlap.reconcile(self.folder, list(reversed(rows)))
+        report = read(self.folder / "overlap-comparison.json")
+        self.assertEqual(summary["counts"], {"correct":1,"reversed":1})
+        self.assertEqual(summary["bounds"], [.5,.5])
+        self.assertEqual(report["unpaired"], ["T0005"])
+        a, b = report["pairs"]
+        self.assertEqual(a["registered"], ["T0001","T0003"])
+        self.assertEqual(a["low"]["nearest"], "prior")
+        self.assertAlmostEqual(a["realizedGap"], .16)
+        self.assertEqual(b["size"], 3)
+
+    def test_missing_measurements_keep_their_places_and_widen_the_bounds(self):
+        import brain_idea_overlap as overlap
+        rows = [self.row(1,.43,None), self.row(2,.50,.63), self.row(3,.20,.15),
+                self.row(4,.60,.64), self.row(5,.32,.22), self.row(6,.41,None)]
+        rows[-1]["state"] = "superseded"
+        report = overlap.compare(self.folder, rows, self.universe)
+        self.assertEqual(report["summary"]["counts"], {"correct":1,"unknown":2})
+        self.assertEqual(report["summary"]["bounds"], [1/3,1])
+        self.assertEqual(report["pairs"][0]["low"]["missing"], "no_comparison")
+        self.assertEqual(report["pairs"][-1]["high"]["missing"], "not_completed")
+
+    def test_tied_forecasts_do_not_vote_and_tied_results_do_not_win(self):
+        import brain_idea_overlap as overlap
+        rows = [self.row(1,.52,.57), self.row(2,.52,.64), self.row(3,.41,.44), self.row(4,.51,.44)]
+        outcome = overlap.compare(self.folder, rows, self.universe)["summary"]
+        self.assertEqual(outcome["counts"], {"forecast_tie":1, "tie":1})
+        self.assertEqual(outcome["directional"], 1)
+        self.assertEqual(outcome["bounds"], [0,0])
+        self.assertIsNone(overlap.compare(self.folder, rows[:2], self.universe)["summary"]["bounds"])
+
+    def test_reference_changes_and_mismatched_bindings(self):
+        import brain_idea_overlap as overlap
+        from brain_idea_opening import read, write
+        rows = [self.row(1,.42,.62),self.row(2,.62,.70)]
+        path = self.folder / "coexistence-alpha1.json"
+        sample = read(path)
+        sample["pairs"][0]["group"] = "reserve"
+        write(path, sample)
+        r = overlap.compare(self.folder, rows, self.universe)["pairs"][0]
+        self.assertEqual(r["low"]["uncovered"],1)
+        self.assertEqual(r["direction"],"unknown")
+        sample["binding"] = {"cycle": 2}
+        write(path, sample)
+        with self.assertRaises(ValueError):
+            overlap.compare(self.folder, rows, self.universe)
+
+
+class Settlement(unittest.TestCase):
+    def setUp(self):
+        import brain_v5_session
+        self.session = brain_v5_session
+        root = TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.folder = Path(root.name)
+        self.binding = dict(cycle=1, version='pinned', executor='original')
+        self.job = dict(id='job', state='running', simulation='one', binding=self.binding,
+                        dispatch=dict(status=201, headers=dict(location='/simulations/one')))
+        self.previous = dict(closed=True, remaining=0, at=at(120))
+        self.store = {'binding.json': self.binding, 'browser-cleanup.json': self.previous,
+                      'worker.json': dict(binding=self.binding), 'trial-start.json': dict(binding=self.binding),
+                      'results-state.json': [self.job], 'consultant-history.json': dict(account='owner'),
+                      'baseline.json': dict(reserve=[], submitted=[])}
+        self.port = Mock()
+        self.port.ACTIVE = {'running','awaiting_detail','uncertain','sending','unresolved'}
+        self.port.load.side_effect = self.store.get
+        self.port.save.side_effect = self.store.__setitem__
+        self.port.research.get.return_value = {'body':dict(id='owner')}
+        self.port.research.brain.simulation_poll_wait.return_value = 0
+        self.port.reserve.reference.return_value = ([],[])
+        self.port.progress.side_effect = lambda jobs, base, slots: dict(
+            slots=slots, inflight=[j['id'] for j in jobs if j['state'] in self.port.ACTIVE])
+
+    def test_recovery_requires_an_accepted_simulation_under_the_same_binding(self):
+        for change in (dict(state='uncertain'), dict(state='sending'), dict(state='unresolved'),
+                       dict(binding={}), dict(simulation='other'), dict(simulation=None),
+                       dict(dispatch=dict(status=401)), dict(dispatch=dict(status=201))):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.session.accepted_flight(self.port, [dict(self.job, **change)], self.binding)
+        with self.assertRaises(ValueError):
+            self.session.accepted_flight(self.port, [dict(state='complete')], self.binding)
+
+    def test_reads_only_accepted_ids_and_preserves_original_poll_delay(self):
+        other = dict(self.job, id='job2', simulation='two', state='awaiting_detail', alpha='result',
+                     dispatch=dict(status=201, headers=dict(location='https://example.org/simulations/two/')))
+        ready = dict(id='queued', state='planned')
+        jobs = self.store['results-state.json']
+        jobs.extend([other, ready])
+        def receive(job, all_rows):
+            self.assertIs(all_rows, jobs)
+            if job is other:
+                job.update(state='complete', role='candidate',detail=dict(author='owner'))
+            else:
+                job.update(state='failed')
+        self.port.dispatch.receive.side_effect = receive
+        self.port.research.brain.simulation_poll_wait.side_effect = [1, 0]
+        def connected(folder, mod, *, on_ready):
+            self.assertFalse(self.store['browser-cleanup.json']['closed'])
+            on_ready()
+            self.store['browser-cleanup.json'] = dict(closed=True, remaining=0, at=at(420))
+        with patch.object(self.session,'worker',return_value=self.port), \
+                patch.object(self.session,'settlement_access',return_value=self.binding), \
+                patch.object(self.session,'connected',side_effect=connected), patch('time.sleep'):
+            self.session.settle(self.folder)
+        self.assertEqual([e.args[0]['id'] for e in self.port.dispatch.receive.call_args_list], ['job2','job'])
+        self.assertEqual(ready['state'], 'superseded')
+        self.assertEqual(self.store['checkpoint.json']['inflight'], [])
+        self.assertEqual(self.store['checkpoint.json']['slots'], 0)
+        self.assertTrue(any(v.get('cleanup')==self.previous for k,v in self.store.items() if k.startswith('settle-start-')))
+        self.port.research.get.assert_called_once_with('/users/self')
+        self.port.run.assert_not_called()
+        self.port.dispatch.send.assert_not_called()
+        self.port.evaluate_admission.assert_not_called()
+
+    def test_saved_201_is_polled_without_another_dispatch_and_late_alpha_stays_out(self):
+        from brain_idea_opening import write
+        write(self.folder / 'slot-allocation.json', dict(slots=3, pipeline='V5'))
+        mod = self.session.worker(self.folder)
+        self.port.dispatch = mod.dispatch
+        self.job.update(requestStartedAt=at(0), request=dict(code='same'), role='candidate',
+                        attempts=[dict(start=at(0))])
+        self.job['dispatch']['at'] = at(1)
+        last = dict(at=at(300), path='/simulations/one', status=200, body=dict(progress=.1))
+        self.job.update(progress=last, pollReceipts=[last])
+        complete = dict(at=at(500), path='/simulations/one', status=200, body=dict(alpha='new'))
+        info = dict(id='new', author='owner', dateCreated=at(499), type='REGULAR', grade='EXCELLENT',
+                    settings=dict(instrumentType='EQUITY', region='USA', delay=1, simulationMode='FULL',
+                                  **checks.rules.WINDOW), **{'is':dict(sharpe=2., fitness=1.1)})
+        with patch.object(self.session,'settlement_access',return_value=self.binding), \
+                patch.object(mod.dispatch.research,'api',return_value=complete) as call, \
+                patch.object(mod.dispatch,'get',return_value=dict(status=200,body=info)) as detail, \
+                patch.object(mod.dispatch.research,'actual_key',return_value='same'), \
+                patch.object(mod.dispatch.research,'request_key',return_value='same'), \
+                patch.object(mod.dispatch,'send',side_effect=AssertionError('new dispatch')), \
+                patch('builtins.print'):
+            self.session.drain_receipts(self.folder,self.port,[self.job],[self.job],self.binding)
+        call.assert_called_once_with('/simulations/one')
+        detail.assert_called_once_with('/alphas/new',attempts=2)
+        self.assertEqual(self.job['state'],'complete')
+        self.assertEqual(self.job['admission']['status'],'window_pending')
+        self.assertEqual(self.job['pollReceipts'],[last, complete])
+        self.assertEqual(len(self.job['attempts']),1)
+        self.assertEqual(self.store['checkpoint.json']['inflight'],[])
+
+    def test_failed_close_keeps_its_original_outcome_when_the_host_has_exited(self):
+        import json
+        close = dict(closed=False, error='timeout')
+        status = Mock(stdout=b'{"running":false}')
+        old = dict(pid=410)
+        for live in ('worker', 'profile', 'transport', None):
+            counts = dict(worker=0, profile=0, transport=0)
+            if live:
+                counts[live] = 1
+            with self.subTest(live=live), patch.object(self.session.subprocess,'run',
+                    side_effect=[status, Mock(stdout=json.dumps(counts))]) as inspect:
+                if live:
+                    with self.assertRaises(RuntimeError):
+                        self.session.verify_previous_exit(self.folder,old,close)
+                else:
+                    checked = self.session.verify_previous_exit(self.folder,old,close)
+                    self.assertFalse(checked['sharedRunning'])
+                    self.assertFalse(close['closed'])
+                    self.assertEqual(checked['counts'],counts)
+                self.assertEqual(inspect.call_args_list[0].args[0][-1],'status')
+        with patch.object(self.session.subprocess,'run',return_value=Mock(stdout=b'{"running":true}')):
+            with self.assertRaises(RuntimeError):
+                self.session.verify_previous_exit(self.folder,old,close)
+
+    def test_original_and_new_cleanup_must_both_be_verified(self):
+        with patch.object(self.session,'worker',return_value=self.port), \
+                patch.object(self.session,'settlement_access',return_value=self.binding), \
+                patch.object(self.session,'connected') as connect:
+            self.store['browser-cleanup.json'] = dict(closed=False)
+            with self.assertRaises(RuntimeError):
+                self.session.settle(self.folder)
+            connect.assert_not_called()
+            self.store['browser-cleanup.json'] = self.previous
+            with self.assertRaises(RuntimeError):
+                self.session.settle(self.folder)
+            connect.assert_called_once()
+
+    def test_original_owner_and_settlement_authorization_before_receiving(self):
+        with patch.object(self.session,'settlement_access',return_value=self.binding):
+            self.port.research.get.return_value = {'body':dict(id='different')}
+            with self.assertRaises(PermissionError):
+                self.session.drain_receipts(self.folder,self.port,[self.job],[self.job],self.binding)
+            self.port.dispatch.receive.assert_not_called()
+
+    def test_disconnect_and_stop_keep_outstanding_record(self):
+        with patch.object(self.session,'settlement_access',return_value=self.binding):
+            self.port.dispatch.receive.side_effect = RuntimeError('connection lost')
+            with self.assertRaisesRegex(RuntimeError, 'connection lost'):
+                self.session.drain_receipts(self.folder,self.port,[self.job],[self.job],self.binding)
+            self.assertEqual(self.store['checkpoint.json']['inflight'], ['job'])
+            (self.folder/'STOP').touch()
+            self.port.research.brain.simulation_poll_wait.return_value = 200
+            self.session.drain_receipts(self.folder,self.port,[self.job],[self.job],self.binding)
+        self.port.dispatch.receive.assert_called_once()
+        self.assertEqual(self.job['state'],'running')
+        self.assertEqual(self.store['checkpoint.json']['inflight'], ['job'])
+
+    def test_cutoff_and_stop_signal_are_read_from_the_active_task(self):
+        task = dict(self.binding, kind='trial', end=at(100))
+        runtime = Mock()
+        runtime.load.return_value = {'A':{}}
+        with patch('brain_v5_runtime.current_trial',return_value=task) as access, \
+                patch.dict('sys.modules', wq_runtime=runtime), patch('time.time',return_value=1700000000):
+            with self.assertRaises(PermissionError):
+                self.session.settlement_access(self.folder)
+            task['end'] = at(-1)
+            self.assertEqual(self.session.settlement_access(self.folder),self.binding)
+            access.assert_called_with(self.folder,'settle')
+            runtime.quota.assert_called_once_with('A')
+            runtime.load.return_value = {'A':dict(hold='pause')}
+            with self.assertRaises(PermissionError):
+                self.session.settlement_access(self.folder)
+            runtime.load.return_value = {'A':{}}
+            (self.folder/'STOP').touch()
+            with self.assertRaises(PermissionError):
+                self.session.settlement_access(self.folder)
+
+
+class Stop(unittest.TestCase):
+    def test_only_hard_stop_limits_recovery_and_keeps_the_original_flight(self):
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            saved = {}
+            view = dict(inflight=["accepted"], queued=["waiting"])
+            now = 2_000_000_000
+            self.assertFalse(trial.pause_inflight(folder, view, saved.__setitem__, now))
+            stop = folder / "STOP"
+            stop.touch()
+            when = stop.stat().st_mtime
+            self.assertFalse(trial.pause_inflight(folder, view, saved.__setitem__, when + 89))
+            self.assertFalse(trial.pause_inflight(folder, dict(inflight=[]), saved.__setitem__, when + 90))
+            self.assertFalse(saved)
+            self.assertTrue(trial.pause_inflight(folder, view, saved.__setitem__, when + 90))
+            self.assertEqual(saved, {"checkpoint.json": dict(view, phase="paused", pauseReason="stop")})
+            self.assertEqual(view, dict(inflight=["accepted"], queued=["waiting"]))
+            self.assertTrue(stop.is_file())
+
+
 class Measurement(unittest.TestCase):
     def test_forecasts_and_frozen_conditions(self):
         rule = dict(minSharpe=1.6, minConstrainedReturn=.035)
@@ -389,6 +689,31 @@ class Measurement(unittest.TestCase):
         self.assertFalse(d["components"])
         self.assertIn("2021", trial.account_text("按相对价格排序", {}, d))
 
+    def test_summary_sensitivity_keeps_daily_reference_amounts(self):
+        idx = pd.date_range("2020-01-01", periods=600)
+        x = pd.Series(np.arange(600) % 7, index=idx)
+        _, d = trial.attribution(2*x + 1, {"a": x})
+        original = d["reproduced"]
+        pnl = original - 10
+        d["totals"] = trial.compare_platform(d, pnl)
+        self.assertAlmostEqual(d["totals"]["dailyMinusIS"], 610)
+        self.assertAlmostEqual(d["totals"]["residualAtIS"], -10)
+        self.assertTrue(d["totals"]["signChanged"])
+        self.assertIn("方向随口径改变", trial.account_text("多高空低", {"a": "交易甲"}, d))
+        self.assertEqual(d["reproduced"], original)
+        self.assertFalse(trial.compare_platform(d, d["total"])["signChanged"])
+        self.assertIsNone(trial.compare_platform(d, None))
+        self.assertIsNone(trial.compare_platform(d, float("nan")))
+
+    def test_period_decomposition_does_not_imply_fitted_residual(self):
+        x = pd.Series(np.arange(20), index=pd.date_range("2020-01-01", periods=20))
+        _, d = trial.attribution(x, {})
+        d["totals"] = trial.compare_platform(d, 0)
+        self.assertEqual(d["totals"], {"platformIS": 0, "dailyMinusIS": 190})
+        note = trial.account_text("多高空低", {}, d)
+        self.assertIn("平台 IS 汇总 0", note)
+        self.assertNotIn("余差", note)
+
     def test_close_preserves_real_inflight_and_uncertain_state(self):
         jobs = [dict(state="planned"), dict(state="running", simulation="live"),
                 dict(state="uncertain"), dict(state="complete", alpha="pending",
@@ -402,6 +727,77 @@ class Measurement(unittest.TestCase):
 
 
 class TrialIntegration(unittest.TestCase):
+    def test_three_slot_trial_counts_outstanding_work_before_refilling(self):
+        from brain_v5_session import worker
+        from brain_idea_opening import write
+        with TemporaryDirectory(prefix="alpha-idea-v5-r2-A-") as tmp:
+            folder = Path(tmp)
+            write(folder / "slot-allocation.json", {"slots":3, "pipeline":"V5"})
+            api = worker(folder)
+            jobs = [dict(id=str(i), state="planned") for i in range(6)]
+            jobs[0]["state"] = "running"
+            jobs[1]["state"] = "awaiting_detail"
+
+            def accept(job, batch):
+                job["state"] = "running"
+
+            with patch.object(api.dispatch, "send", side_effect=accept) as send, \
+                    patch.object(api, "check_health", return_value={"pauseSimulations":False}):
+                api.fill_slots(jobs, None, None, 4, float("inf"))
+                self.assertEqual(send.call_count, 1)
+                api.fill_slots(jobs, None, None, 3, float("inf"))
+                self.assertEqual(send.call_count, 1)
+                jobs[0]["state"] = "complete"
+                jobs[1]["state"] = "unresolved"
+                api.fill_slots(jobs, None, None, 3, float("inf"))
+                self.assertEqual(send.call_count, 2)
+                self.assertEqual(sum(j["state"] in api.ACTIVE for j in jobs), 3)
+
+    def test_reconcile_pages_in_the_account_timezone_and_match_in_absolute_time(self):
+        from brain_v5_session import worker
+        for month, hour, zone in [(1, 7, "-05:00"), (7, 8, "-04:00")]:
+            with self.subTest(month=month), TemporaryDirectory(prefix="alpha-idea-v5-r2-A-") as tmp:
+                api = worker(Path(tmp))
+                day = f"2026-{month:02d}-10T"
+                local = day + f"{hour:02d}:"
+                job = dict(id="one", state="running", dispatchCommand="sample", request={"key":"new"},
+                           requestStartedAt=day + "12:01:02.100000+00:00")
+                first = [dict(id=f"other{i}", key="other", dateCreated=local+"05:05"+zone)
+                         for i in range(100)]
+                pages = [dict(body=dict(results=first, next=True)),
+                         dict(body=dict(results=[dict(id="match", key="new", dateCreated=local+"01:05"+zone),
+                                                 dict(id="prior", key="new", dateCreated=local+"01:01"+zone)],
+                                        next=True))]
+                with patch.object(api.research,"get", side_effect=pages) as get, \
+                        patch.object(api.research,"request_key",side_effect=lambda x:x["key"]), \
+                        patch.object(api.research,"actual_key",side_effect=lambda x:x["key"]):
+                    api.dispatch.reconcile(job,[job])
+                self.assertEqual(get.call_count, 2)
+                self.assertIn("offset=100", get.call_args.args[0])
+                window = job["reconciliation"]
+                self.assertEqual(window["matches"], ["match"])
+                self.assertEqual(window["rows"], 102)
+                self.assertEqual(window["cutoff"], local+"01:02"+zone)
+                self.assertEqual(window["earliest"], local+"01:01"+zone)
+                self.assertEqual(window["latest"], local+"05:05"+zone)
+                self.assertEqual((job["state"],job["alpha"]), ("awaiting_detail","match"))
+
+    def test_whole_second_match_is_evidence_only(self):
+        from brain_v5_session import worker
+        with TemporaryDirectory(prefix="alpha-idea-v5-r2-A-") as tmp:
+            api = worker(Path(tmp))
+            job = dict(id="one", state="running", dispatchCommand="sample", request={},
+                       requestStartedAt="2026-07-10T12:01:02.100000+00:00")
+            visible = {"possible": dict(id="possible", dateCreated="2026-07-10T08:01:02-04:00")}
+            with patch.object(api.research, "account", return_value=visible), \
+                    patch.object(api.research, "request_key", return_value="key"), \
+                    patch.object(api.research, "actual_key", return_value="key"):
+                api.dispatch.reconcile(job,[job])
+            self.assertEqual(job["reconciliation"]["sameSecond"], ["possible"])
+            self.assertEqual(job["reconciliation"]["matches"], [])
+            self.assertEqual(job["state"], "running")
+            self.assertNotIn("alpha", job)
+
     def test_preview_saves_both_reference_groups_without_admission(self):
         from types import SimpleNamespace
         from brain_idea_opening import read, write
@@ -534,7 +930,7 @@ class TrialIntegration(unittest.TestCase):
                         thesis=dict(mode="predictive", comparison="zero", rejectIf="negative"))
         with TemporaryDirectory(prefix="alpha-idea-v5-r2-") as tmp:
             folder = Path(tmp)
-            write(folder / "slot-allocation.json", {"slots":4, "pipeline":"V5"})
+            write(folder / "slot-allocation.json", {"slots":3, "pipeline":"V5"})
             api = worker(folder)
             register([proposal])
             batch = folder / "batch-example.json"
@@ -580,6 +976,43 @@ class TrialIntegration(unittest.TestCase):
 
 
 class Selection(unittest.TestCase):
+    def test_reconnect_keeps_forecast_universe_and_checks_new_names_for_duplicates(self):
+        from types import SimpleNamespace
+        import brain_idea_search as search
+        from brain_idea_opening import read
+        dates = pd.bdate_range("2020-01-01", "2023-01-06").strftime("%Y-%m-%d")
+        rng = np.random.default_rng(17)
+        curves = {k:pd.Series(rng.normal(size=len(dates)), index=dates) for k in "abcd"}
+        sources = [dict(alpha=k, ops=2, turnover=.08, sr=2., series=curves[k].loc[:"2022-12-30"])
+                   for k in "ab"]
+        data = SimpleNamespace(series=curves.__getitem__)
+        api = SimpleNamespace(actual_key=lambda item:item["id"], BASE_SETTINGS={})
+        policy = SimpleNamespace(tools=SimpleNamespace(evidence=data))
+        trial = dict(cycle=2, version="v", executor="owner", ticket="87654321")
+        current = [dict(id="c")]
+        with TemporaryDirectory() as tmp, patch.object(search, "current_trial", return_value=trial), \
+                patch.object(search,"curve",side_effect=curves.__contains__), \
+                patch.object(search,"policy",return_value=policy), \
+                patch.object(search,"reference",return_value=(current, [])), \
+                patch.object(search,"controls",return_value=sources) as controls:
+            folder = Path(tmp)
+            history = {k:dict(id=k) for k in "ab"}
+            plan = dict(dimensions=[2])
+            before = search.Search(folder, api, history, plan)
+            opening = read(folder / "development.json")
+            self.assertEqual(opening["comparisonUniverse"], {"c":"submitted"})
+            self.assertTrue(before.pool)
+            current.append(dict(id="d"))
+            after = search.Search(folder, api, history, plan)
+            self.assertEqual(controls.call_count, 1)
+            self.assertEqual(before.pool, after.pool)
+            self.assertNotIn("d", before.seen)
+            self.assertIn("d", after.seen)
+            self.assertEqual(read(folder / "development.json"), opening)
+            curves.pop("c")
+            with self.assertRaisesRegex(ValueError, "Missing original comparison"):
+                search.Search(folder, api, history, plan)
+
     def test_source_rejects_inherited_unit_conflicts_only(self):
         from brain_idea_search import source_code
         settings = dict(universe="TOP3000", instrumentType="EQUITY", region="USA", delay=1,

@@ -123,12 +123,27 @@ def reconcile(job, jobs):
         if 'status' in receipt and job.get('dispatch') != receipt:
             recognize(job, receipt)
     if job['state'] in {'sending', 'uncertain', 'running', 'unresolved'}:
-        records = research.account(full=False, cutoff=job['requestStartedAt'])
+        from brain_consultant import ET
         started = datetime.fromisoformat(job['requestStartedAt'])
-        matches = [a['id'] for a in records.values()
-                   if datetime.fromisoformat(a['dateCreated']) >= started
-                   and research.actual_key(a) == research.request_key(job['request'])]
-        job['reconciliation'] = {'at': research.now(), 'matches': matches}
+        # Account pages are ordered by Eastern time and expose whole seconds.
+        cutoff = started.astimezone(ET).isoformat(timespec='seconds')
+        records = research.account(full=False, cutoff=cutoff)
+        matches, same_second = [], []
+        visible = []
+        for row in records.values():
+            created = datetime.fromisoformat(row['dateCreated'])
+            visible.append(created)
+            if created < started.replace(microsecond=0):
+                continue
+            if research.actual_key(row) == research.request_key(job['request']):
+                # Whole-second timestamps cannot establish which request came first.
+                (matches if created >= started else same_second).append(row['id'])
+        job['reconciliation'] = {
+            'at': research.now(), 'matches': matches, 'sameSecond': same_second,
+            'cutoff': cutoff, 'rows': len(visible),
+            'earliest': min(visible).isoformat() if visible else None,
+            'latest': max(visible).isoformat() if visible else None,
+        }
         if len(matches) == 1:
             job.update(state='awaiting_detail', alpha=matches[0])
         elif job['state'] == 'unresolved' and job.get('simulation') and not matches:

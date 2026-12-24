@@ -1,5 +1,6 @@
 """Run a single V5 research session using the consultant admission policy."""
 import argparse
+from datetime import datetime, timezone
 import importlib.util
 import json
 import msvcrt
@@ -8,6 +9,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import time
+from urllib.parse import urlparse
 
 from brain_data import CODE, OUTPUT, ROOT
 
@@ -39,7 +41,8 @@ def released(cleanup):
     return state.get('taskSessions') == 0 and state.get('ownedPages') == 0
 
 
-def connected(folder, mod):
+def connected(folder, mod, *, on_ready=None):
+    initial = mod.load('command.json', {}).get('id')
     log = folder / f'transport-{time.time_ns()}.log'
     with log.open('w', encoding='utf-8') as stream:
         transport = subprocess.Popen([str(NODE), str(ROOT / 'run/brain-factor-library-runner.mjs'),
@@ -55,10 +58,11 @@ def connected(folder, mod):
             else:
                 raise TimeoutError('Transport startup')
             print('BRAIN ready', mod.research.now(), flush=True)
-            mod.run()
+            (on_ready or mod.run)()
         finally:
             if transport.poll() is None:
-                if mod.load('command.json', {}).get('action') != 'finish':
+                last = mod.load('command.json', {})
+                if last.get('id') == initial or last.get('action') != 'finish':
                     mod.save('command.json', {'id': f'close-{time.time_ns()}', 'action': 'finish'})
                 transport.wait(timeout=100)
             print('Browser cleanup', mod.load('browser-cleanup.json', {}), flush=True)
@@ -79,6 +83,125 @@ def supervise(folder, mod):
             raise
         print('Reconnecting from saved receipts', mod.research.now(), flush=True)
         connected(folder, worker(folder))
+
+
+def settlement_access(folder):
+    """Only the original independent executor may read back an expired trial."""
+    from brain_v5_runtime import current_trial
+    task = current_trial(folder, 'settle')
+    if not task or task['kind'] != 'trial' or time.time() < datetime.fromisoformat(task['end']).timestamp():
+        raise PermissionError('Settlement requires a trial past its admission cutoff')
+    import wq_runtime
+    wq_runtime.quota('A')
+    if (folder / 'STOP').exists() or wq_runtime.load()['A'].get('hold'):
+        raise PermissionError('Settlement connection paused')
+    return {k: task[k] for k in ('cycle', 'version', 'executor')}
+
+
+def accepted_flight(mod, jobs, binding):
+    pending = [job for job in jobs if job['state'] in mod.ACTIVE]
+    if not pending:
+        raise ValueError('No outstanding simulations')
+    for job in pending:
+        receipt = job.get('dispatch') or {}
+        location = (receipt.get('headers') or {}).get('location') or ''
+        if (job['state'] not in {'running', 'awaiting_detail'} or job.get('binding') != binding
+                or receipt.get('status') != 201 or not job.get('simulation')
+                or urlparse(location).path.rstrip('/').split('/')[-1] != job['simulation']):
+            raise ValueError('Review outstanding dispatch receipts before continuing')
+    return pending
+
+
+def drain_receipts(folder, mod, jobs, pending, binding):
+    from brain_idea_trial import deferred
+    account = mod.load('consultant-history.json', {})['account']
+    if settlement_access(folder) != binding or mod.research.get('/users/self')['body']['id'] != account:
+        raise PermissionError('Settlement identity differs from the original trial')
+    baseline = mod.load('baseline.json', None)
+    while pending:
+        for job in pending[:]:
+            if job['state'] == 'running' and mod.research.brain.simulation_poll_wait(job):
+                continue
+            if settlement_access(folder) != binding:
+                raise PermissionError('Settlement identity changed')
+            try:
+                mod.dispatch.receive(job, jobs)
+            finally:
+                mod.save('checkpoint.json', dict(mod.progress(jobs, baseline, 0), phase='draining'))
+            if job['state'] in {'running', 'awaiting_detail'}:
+                continue
+            if job['state'] == 'complete' and job['detail']['author'] != account:
+                raise PermissionError('Recovered Alpha account differs')
+            if job['state'] not in {'complete', 'failed', 'platform_reused', 'receipt_mismatch'}:
+                raise RuntimeError('Settlement needs further reconciliation')
+            pending.remove(job)
+        if pending:
+            if (folder / 'STOP').exists():
+                return
+            time.sleep(2)
+    deferred(jobs, mod.save)
+    mod.dispatch.save(jobs)
+    mod.save('reserve-readback.json', mod.snapshot(*mod.reserve.reference()))
+    mod.save('checkpoint.json', dict(mod.progress(jobs, baseline, 0), phase='paused', pauseReason='shutdown'))
+    mod.record_usage(folder, mod.research)
+
+
+def verify_previous_exit(folder, original, prior):
+    """Keep a failed close receipt separate from a later observation of browser exit."""
+    if prior.get('closed') and prior.get('remaining') == 0:
+        return None
+    if prior.get('closed') is not False or not prior.get('error'):
+        raise RuntimeError('Verify closure of the previous session first')
+    control = subprocess.run([str(NODE), str(CONTROL), 'status'], check=True, timeout=20,
+                             capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+    if json.loads(control.stdout).get('running') is not False:
+        raise RuntimeError('A failed page close needs independent reconciliation')
+    inspect = """
+$ErrorActionPreference = 'Stop'
+$worker = [int]$env:WQ_PREVIOUS_WORKER
+$filter = "Name='chrome.exe' OR Name='node.exe' OR ProcessId=$worker"
+$rows = Get-CimInstance -ClassName Win32_Process -Filter $filter
+$chrome = @($rows | Where-Object { $_.Name -eq 'chrome.exe' -and $_.CommandLine -like '*chrome-login-profile*' })
+$owners = @($rows | Where-Object { $_.ProcessId -eq $worker })
+$nodes = @($rows | Where-Object {
+    $_.Name -eq 'node.exe' -and $_.CommandLine -like '*brain-factor-library-runner.mjs*' -and
+    $_.CommandLine -like "*$env:WQ_PREVIOUS_FOLDER*"
+})
+[pscustomobject]@{worker=$owners.Count; profile=$chrome.Count; transport=$nodes.Count} | ConvertTo-Json -Compress
+"""
+    observed = subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-Command',inspect],
+                              env=dict(os.environ, WQ_PREVIOUS_WORKER=str(original['pid']),
+                                       WQ_PREVIOUS_FOLDER=folder.name), check=True, timeout=20,
+                              capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+    counts = json.loads(observed.stdout)
+    if counts != dict(worker=0, profile=0, transport=0):
+        raise RuntimeError('Previous browser, worker or transport is still present')
+    return dict(at=datetime.now(timezone.utc).isoformat(), sharedRunning=False, counts=counts)
+
+
+def settle(folder):
+    binding = settlement_access(folder)
+    with (folder / 'campaign.lock').open('a+b') as lock:
+        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        mod = worker(folder)
+        original = mod.load('worker.json', {})
+        if (mod.load('binding.json', {}) != binding or original.get('binding') != binding
+                or mod.load('trial-start.json', {}).get('binding') != binding):
+            raise PermissionError('Trial binding differs')
+        prior = mod.load('browser-cleanup.json', {})
+        exit_check = verify_previous_exit(folder, original, prior)
+        jobs = mod.load('results-state.json', [])
+        pending = accepted_flight(mod, jobs, binding)
+        start = dict(pid=os.getpid(), startedAt=mod.research.now(), binding=binding, action='settle')
+        mod.save(f"settle-start-{time.time_ns()}.json", dict(previous=original, cleanup=prior,
+                                                            exitCheck=exit_check, start=start,
+                                                            jobs=[r['id'] for r in pending]))
+        mod.save('worker.json', start)
+        mod.save('browser-cleanup.json', dict(closed=False, startedAt=start['startedAt']))
+        connected(folder, mod, on_ready=lambda: drain_receipts(folder, mod, jobs, pending, binding))
+        last = mod.load('browser-cleanup.json', {})
+        if not last.get('closed') or last.get('remaining') != 0 or last == prior:
+            raise RuntimeError('Settlement page closure not confirmed')
 
 
 def recovered_queue(jobs):
@@ -150,5 +273,11 @@ if __name__ == '__main__':
     parser.add_argument('workdir', type=Path)
     parser.add_argument('--history', type=Path)
     parser.add_argument('--review-timeouts', action='store_true')
+    parser.add_argument('--settle', action='store_true')
     args = parser.parse_args()
-    run(args.workdir.resolve(), args.history, args.review_timeouts)
+    if args.settle:
+        if args.history or args.review_timeouts:
+            parser.error('Settlement reads only the original directory')
+        settle(args.workdir.resolve())
+    else:
+        run(args.workdir.resolve(), args.history, args.review_timeouts)

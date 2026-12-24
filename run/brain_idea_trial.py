@@ -98,6 +98,15 @@ def forecast_reviews(jobs):
     return decisions
 
 
+def pause_inflight(folder, view, save, now):
+    """Leave time to close the browser before a STOP interrupts the executor."""
+    stop = folder / "STOP"
+    if not view["inflight"] or not stop.exists() or now < stop.stat().st_mtime + 90:
+        return False
+    save("checkpoint.json", dict(view, phase="paused", pauseReason="stop"))
+    return True
+
+
 def deferred(jobs, save):
     """Freeze each undecided observation at its actual state. Never roll it forward."""
     for row in jobs:
@@ -149,10 +158,21 @@ def attribution(target, references):
                        components=contributions, byYear=years.to_dict(orient="index"))
 
 
+def compare_platform(result, pnl):
+    """Compare totals while keeping the daily benchmark estimate fixed."""
+    if pnl is None or not isfinite(pnl):
+        return None
+    check = dict(platformIS=pnl, dailyMinusIS=result["total"] - pnl)
+    if result["components"]:
+        residual = pnl - result["reproduced"]
+        check.update(residualAtIS=residual, signChanged=residual * result["residual"] < 0)
+    return check
+
+
 def account_text(trade, labels, result):
     total = result["total"]
     period = f"{result['first']} 至 {result['last']}"
-    text = f"{trade.rstrip('。')}。{period}累计模拟盈亏 {total:,.0f}。"
+    text = f"{trade.rstrip('。')}。{period}逐日模拟盈亏合计 {total:,.0f}。"
     if result["components"]:
         terms = "、".join(f"{labels[k]} {value:+,.0f}" for k, value in result["components"].items())
         pct = f"（占 {result['fraction']:.1%}）" if result["fraction"] is not None else ""
@@ -165,6 +185,11 @@ def account_text(trade, labels, result):
         text += (f"按实际模拟盈亏分年，贡献最大的是 {best} 年（{part:+,.0f}），"
                  f"其余年份合计 {total-part:+,.0f}，共 {sum(v['actual'] > 0 for v in years.values())}"
                  f" 个盈利年份。分年仅定位收益集中期。")
+    check = result.get("totals")
+    if check and check["dailyMinusIS"]:
+        text += f"平台 IS 汇总 {check['platformIS']:,.0f}，逐日合计与之相差 {check['dailyMinusIS']:+,.0f}。"
+        if check.get("signChanged"):
+            text += f"保持参照估算不变，改用 IS 汇总后余差为 {check['residualAtIS']:+,.0f}，方向随口径改变。"
     return text
 
 
@@ -179,9 +204,12 @@ def reconcile_attribution(folder, jobs):
             continue
         alpha = job["alpha"]
         labels = {k: descriptions.get(k) or v for k, v in (job.get("benchmarks") or {}).items()}
+        pnl = (job["detail"].get("is") or {}).get("pnl")
         if alpha in previous:
             file = folder / previous[alpha]["evidence"]
-            if file.is_file() and read(file).get("benchmarks") == labels:
+            saved = read(file, {})
+            if (saved.get("benchmarks") == labels and (folder / saved["daily"]).is_file()
+                    and "totals" in saved and saved["totals"] == compare_platform(saved, pnl)):
                 result[alpha] = previous[alpha]
                 continue
         if not curve(alpha):
@@ -191,6 +219,7 @@ def reconcile_attribution(folder, jobs):
         settings = job["detail"]["settings"]
         target = series(alpha).loc[settings["startDate"]:settings["endDate"]]
         daily, detail = attribution(target, references)
+        detail["totals"] = compare_platform(detail, pnl)
         trade = job.get("trade") or job.get("title") or job["prediction"]
         if labels:
             trade = "按" + "、".join(labels.values()) + "各自的横截面标准分加总，做多高分股、做空低分股"
@@ -220,3 +249,7 @@ if __name__ == "__main__":
     jobs = read(folder / "results-state.json")
     for key, note in reconcile_attribution(folder, jobs).items():
         print(key, note["summary"])
+    from brain_idea_overlap import reconcile
+    result = reconcile(folder, jobs)
+    if result is not None:
+        print("Overlap", result)

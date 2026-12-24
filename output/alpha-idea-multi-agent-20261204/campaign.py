@@ -621,7 +621,8 @@ def run(batch=None):
 
     jobs = load('results-state.json', [])
     if independent:
-        from brain_idea_trial import check_settlements, deferred, forecast_reviews, reconcile_attribution
+        from brain_idea_trial import (check_settlements, deferred, forecast_reviews, pause_inflight,
+                                      reconcile_attribution)
         if not (HERE / 'results-state.json').exists():
             dispatch.save(jobs)
         reconcile_attribution(HERE, jobs)
@@ -711,6 +712,8 @@ def run(batch=None):
             can_open = False
         view = progress(jobs, baseline, slots, active_idea)
         enough = view['targetReached']
+        if independent and pause_inflight(HERE, view, save, time.time()):
+            return
         if OPENING_STATE is not None and last_opening != active_idea and not draining:
             last_opening = active_idea
             closed = {x.get('family') for x in scheduler.read(OPENING_STATE, scheduler.empty_state())['openings']

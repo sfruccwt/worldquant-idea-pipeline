@@ -69,7 +69,8 @@ def record(alpha, proof, pairs):
 
 
 FIRST_REPORT = 310
-DURING_DELAY = 165
+DIRECT_DELAY = 100
+REVISIT = 660
 
 
 def routes(row, now, *, allow_refresh=True):
@@ -98,25 +99,26 @@ def routes(row, now, *, allow_refresh=True):
         return
     first = accepted[0]
     start = queue.seconds(first["at"])
-    full = next((e for e in reports if evidence.rows_of(alpha, e["response"])), None)
+    completed = [e for e in accepted if evidence.rows_of(alpha, e["response"])]
+    full = completed[0] if completed else None
     measured = next((e for e in singles if evidence.value_of(alpha, PC, e["response"]) is not None), None)
-    if proof["next"] == report:
+    collecting = queue.blank(accepted[-1])
+    if proof["next"] == report or (full and collecting):
         if last["status"] == 429:
             delay = 60
         elif full or len(accepted) == 1:
             delay = FIRST_REPORT
         else:
             delay = 150 if len(accepted) == 2 else 300
-        if not full or allow_refresh:
+        if collecting or allow_refresh:
             yield -2, prior + max(delay, last.get("retryAfter") or 0), report
         if measured or full or not queue.blank(last):
             return
-    arm = (reports[0].get("schedule") or {}).get("productionStart")
     if not singles:
         if full:
             yield -1, prior + max(GAP, last.get("retryAfter") or 0), prod
-        elif arm == "during":
-            yield 0, start + max(DURING_DELAY, first.get("retryAfter") or 0), prod
+        else:
+            yield 0, start + max(DIRECT_DELAY, first.get("retryAfter") or 0), prod
         return
     direct = singles[-1]
     then = queue.seconds(direct["at"])
@@ -127,9 +129,16 @@ def routes(row, now, *, allow_refresh=True):
     blanks = [e for e in singles if queue.blank(e)]
     if len(blanks) <= 1:
         yield -1, then + retry, prod
-    elif full and len(blanks) == 2:
-        after = max(then + max(retry, 300), queue.seconds(full["at"]) + GAP)
-        yield 2, after, prod
+    elif len(completed) == 1 and len(blanks) == 2:
+        # The two routes share a clock even when the first two direct responses arrive before the report.
+        due = max(then + retry, queue.seconds(full["at"]) + REVISIT)
+        if (reports[0].get("schedule") or {}).get("lateRead") == "report":
+            if last["status"] == 429:
+                due = max(due, prior + max(60, last.get("retryAfter") or 0))
+            if allow_refresh:
+                yield 0, due, report
+        else:
+            yield 0, due, prod
 
 
 def check_health(jobs, now):
@@ -186,8 +195,8 @@ def choose(jobs, now, deadline=float("inf")):
         if not row.get("checkHistory") and url:
             index = sum(bool(j.get("checkHistory")) for j in jobs)
             cycle = (row.get("binding") or {}).get("cycle", 0)
-            during = (index + index // 2 + cycle) % 2 == 0
-            row["advisorSchedule"].update(productionStart="during" if during else "after",
+            refresh = (index + index // 2 + cycle) % 2 == 0
+            row["advisorSchedule"].update(lateRead="report" if refresh else "direct",
                                           pair=index // 2 + 1)
         return row
 

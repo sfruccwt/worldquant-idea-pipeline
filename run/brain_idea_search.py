@@ -8,7 +8,7 @@ import pandas as pd
 
 from brain_consultant import scope
 from brain_formula_preflight import LIMIT, TOKEN, input_names, inspect_request, operator_count
-from brain_idea_opening import write
+from brain_idea_opening import read, write
 from brain_parallel_reserve import policy, reference, curve
 from brain_v5_research import precheck
 from brain_v5_runtime import current_trial, require_executor
@@ -207,7 +207,15 @@ class Search:
         self.rng = np.random.default_rng(int(trial["ticket"][:8], 16))
         sub, reserve = reference(current_idea=True)
         refs = {r["id"]: "submitted" for r in sub} | {r["alpha"]: "reserve" for r in reserve}
-        all_ids = set(refs) | set(history)
+        path = folder / "development.json"
+        opening = read(path, None)
+        if opening:
+            if opening["seed"] != trial["ticket"][:8]:
+                raise ValueError("Opening belongs to another trial")
+            refs = opening["comparisonUniverse"]
+            all_ids = set(refs) | {r["alpha"] for r in opening["catalog"]} | {opening["calendar"]}
+        else:
+            all_ids = set(refs) | set(history)
         paths = {}
         data = policy().tools.evidence
         for k in sorted(all_ids):
@@ -216,23 +224,33 @@ class Search:
                     paths[k] = data.series(k)
                 except (KeyError, ValueError, TypeError):
                     continue
-        cutoff = "2022-12-30"
-        rows = controls(history.values(), paths, research.BASE_SETTINGS, cutoff)
-        if len(rows) < 2:
-            raise ValueError("Need at least two development controls with daily PnL")
-        dates = max((r["series"].index for r in rows), key=len)
-        self.sources = representatives(rows, dates)
+        if opening:
+            if all_ids - paths.keys():
+                raise ValueError("Missing original comparison or control series")
+            cutoff = opening["cutoff"]
+            dates = paths[opening["calendar"]].loc[:cutoff].index
+            self.sources = [dict(r, series=paths[r["alpha"]].loc[:cutoff]) for r in opening["catalog"]]
+        else:
+            cutoff = "2022-12-30"
+            rows = controls(history.values(), paths, research.BASE_SETTINGS, cutoff)
+            if len(rows) < 2:
+                raise ValueError("Need at least two development controls with daily PnL")
+            calendar = max(rows, key=lambda r: len(r["series"]))
+            dates = calendar["series"].index
+            self.sources = representatives(rows, dates)
         comparisons = exposure_matrix(paths, dates, refs)
         self.pool, self.cov = proposals(self.sources, dates, comparisons, plan["dimensions"])
         self.index = {r["alpha"]: i for i, r in enumerate(self.sources)}
         self.seen = {research.actual_key(row) for row in history.values()}
         self.seen.update(research.actual_key(row) for row in sub)
         self.seen.update(research.actual_key(row["detail"]) for row in reserve)
-        write(folder / "development.json", dict(cutoff=cutoff, seed=trial["ticket"][:8],
-              controls=len(rows), distinct=len(self.sources), forecasts=len(self.pool),
-              forecastsBySize=dict(Counter(len(ids) for _, ids, _, _ in self.pool)),
-              references=len(refs), available=sum(k in paths for k in refs),
-              catalog=[source_summary(r) for r in self.sources]))
+        if not opening:
+            write(path, dict(cutoff=cutoff, seed=trial["ticket"][:8], calendar=calendar["alpha"],
+                  controls=len(rows), distinct=len(self.sources), forecasts=len(self.pool),
+                  forecastsBySize=dict(Counter(len(ids) for _, ids, _, _ in self.pool)),
+                  references=len(refs), available=sum(k in paths for k in refs),
+                  comparisonUniverse={k:group for k,group in refs.items() if k in paths},
+                  catalog=[source_summary(r) for r in self.sources]))
         self.scanned = set()
         self.exclusions = Counter()
         self.retry_after = 0
