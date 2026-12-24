@@ -2,6 +2,7 @@
 from datetime import datetime, timezone, timedelta
 from copy import deepcopy
 import json
+import time
 from urllib.parse import quote
 
 from discovery_runtime import ROOT, authorize
@@ -20,7 +21,15 @@ def now():
 
 
 def read(path, default=None):
-    return json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else default
+    for attempt in range(15):
+        try:
+            return json.loads(path.read_text(encoding="utf-8-sig"))
+        except FileNotFoundError:
+            return default
+        except PermissionError:
+            if attempt == 14:
+                raise
+            time.sleep(.1)
 
 
 def save(path, obj):

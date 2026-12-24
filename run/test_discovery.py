@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from discovery_book import decompose, proof_state, key, overlaps
 from discovery_search import propose, detail_key
-from discovery_session import Session
+from discovery_session import Session, next_review, epoch
 from brain_consultant import BASIC
 import numpy as np
 import pandas as pd
@@ -74,6 +74,27 @@ class Tests(unittest.TestCase):
         self.assertNotEqual(key(x),key(y))
         self.assertTrue(overlaps([dict(days=499,r=.2,allowed=True)]))
         self.assertTrue(overlaps([dict(days=800,r=.79,allowed=False)]))
+
+    def test_review_pacing(self):
+        at = "2026-01-01T00:00:00+00:00"
+        first = dict(stage="check",nearest=[dict(r=.58)],detail=dict(train=dict(sharpe=2,fitness=1.3)),
+                     completedAt=at,checks=[dict(at=at,path="/alphas/foo/check",status=200)])
+        other = dict(first,checks=[],nearest=[dict(r=.33)])
+        jobs = [first,other]
+        self.assertIsNone(next_review(jobs,epoch(at)+29))
+        self.assertIs(next_review(jobs,epoch(at)+30),first)
+        first["checks"][0].update(status=429)
+        self.assertIsNone(next_review(jobs,epoch(at)+59))
+        self.assertIs(next_review(jobs,epoch(at)+60),other)
+        first["checks"][0].update(headers={"retry-after":"91"})
+        self.assertIsNone(next_review(jobs,epoch(at)+90))
+        self.assertIs(next_review(jobs,epoch(at)+91),other)
+        self.assertEqual(next_review([*jobs,dict(stage="pnl")],epoch(at))["stage"],"pnl")
+
+    def test_read_while_renaming(self):
+        from discovery_book import read
+        with patch.object(Path,"read_text",side_effect=[PermissionError(), '{"status":200}']):
+            self.assertEqual(read(Path("reply.json")),{"status":200})
 
     def test_transport(self):
         s = Session.__new__(Session)

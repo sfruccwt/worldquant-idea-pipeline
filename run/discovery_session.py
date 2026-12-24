@@ -20,6 +20,7 @@ from brain_formula_preflight import local_rejection
 spec = importlib.util.spec_from_file_location("factor_client", ROOT / "run/brain-factor-library.py")
 client = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(client)
+client.read = read
 NODE = ROOT.parent / "research-reach/runtime/node/node.exe"
 LIVE = {"running", "sending", "awaiting_detail", "uncertain"}
 PENDING = {"pnl", "check", "prod", "ready"}
@@ -56,6 +57,39 @@ def connected(folder, binding):
                 save(folder / "command.json", dict(id=f"close-{time.time_ns()}", action="finish"))
                 proc.wait(timeout=100)
             print("cleanup", read(folder / "browser-cleanup.json"), flush=True)
+
+
+def next_review(jobs, stamp):
+    """Apply cooldowns across candidates, including replies received before a restart."""
+    candidates = [j for j in jobs if j.get("stage") in PENDING and j.get("due",0) <= stamp]
+    ready = [j for j in candidates if j["stage"] == "ready"]
+    if ready:
+        return ready[0]
+    due = {"check":0, "prod":0}
+    for j in jobs:
+        for r in j.get("checks",[]):
+            path = r["path"].split("/")[-1]
+            delay = 60 if r["status"] == 429 else 30
+            due[path] = max(due[path],epoch(r["at"]) + max(delay,retry(r)))
+    for route in ("prod","check"):
+        if due[route] > stamp:
+            continue
+        current = [j for j in candidates if j["stage"] == route]
+        if not current:
+            continue
+
+        def ordering(j):
+            checks = j.get("checks",[])
+            attempts = [r for r in checks if r["status"] == 200 and r["path"].endswith("/"+route)]
+            nearest = j["nearest"][0]["r"]
+            metrics = j["detail"]["train"]
+            quality = min(metrics["sharpe"],3.5) + .25*min(metrics["fitness"],3) - 4*max(0,nearest-.48)
+            return (0 if len(attempts)==1 else 1 if not attempts else 2,
+                    len(attempts), -quality, j["completedAt"])
+
+        # Revisit the first accepted query before opening another. Retain slow jobs for later.
+        return min(current, key=ordering)
+    return next((j for j in candidates if j["stage"] == "pnl"),None)
 
 
 class Session:
@@ -246,9 +280,10 @@ class Session:
         logs = job.setdefault("checks", [])
         logs.append(reply)
         stage = proof_state(job)
-        if stage == "prod" and len(logs) % 6 == 0:
+        accepted = sum(r["status"] == 200 and r["path"] == reply["path"] for r in logs)
+        if step == "prod" and stage == "prod" and accepted and accepted % 4 == 0:
             stage = "check"
-        delay = 0 if stage == "ready" else (2 if step != stage else min(55, 5 + 3*len(logs)))
+        delay = 0 if step != stage else 30 if accepted < 2 else 90
         job.update(stage=stage, due=time.time() + max(delay, retry(reply)))
 
     def run(self):
@@ -276,7 +311,7 @@ class Session:
             live = self.live()
             due = [j for j in live if (j["state"] == "running" and client.simulation_poll_wait(j) <= 0)
                    or (j["state"] == "awaiting_detail" and j.get("due",0) <= stamp)]
-            waiting = [j for j in self.pending() if j.get("due",0) <= stamp]
+            waiting = next_review(self.jobs,stamp)
             if not live and not self.pending() and (self.paused or stamp >= self.drain):
                 break
             if max(client.cooldown_until, client.last_request_at+1) > time.monotonic():
@@ -287,7 +322,7 @@ class Session:
             elif stamp < self.drain - 1 and self.queue and len(live) < slots and stamp >= self.dispatch_after:
                 self.dispatch()
             elif waiting:
-                self.review(min(waiting, key=lambda j: (j["stage"]!="ready",j.get("due",0))))
+                self.review(waiting)
             elif not any(j["state"] not in ("sending","uncertain") for j in live) and not self.pending() and (
                     self.paused or stamp >= self.drain):
                 break
