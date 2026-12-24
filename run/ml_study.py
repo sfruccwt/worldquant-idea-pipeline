@@ -7,10 +7,11 @@ import time
 import numpy as np
 import pandas as pd
 
-from discovery_runtime import authorize
-from discovery_book import history, key, now, read, save
+from discovery_runtime import authorize, wq_runtime
+from discovery_book import ev, history, key, now, read, save
 from discovery_search import detail_key
 from discovery_session import Session, client, connected, epoch, retry
+from ml_between import arms as between_arms, contrasts as between_contrasts
 from ml_models import arms as python_arms
 from ml_panel import arms as panel_arms
 from ml_shape import arms as shape_arms, contrasts, direction_arms, direction_contrasts
@@ -52,7 +53,7 @@ def compare(curves):
                      ("conditional", "additive"), ("fixedConditional", "fixedAdditive"),
                      ("interaction", "linear"), ("interaction", "reversal"),
                      ("interaction", "dislocation"), ("linear", "reversal"), ("linear", "dislocation"),
-                     *contrasts(section.columns), *direction_contrasts(section.columns)]:
+                     *between_contrasts(section.columns), *contrasts(section.columns), *direction_contrasts(section.columns)]:
             if a in section and b in section:
                 delta = section[a] - section[b]
                 weeks = delta.resample("W-FRI").sum(min_count=1).dropna()
@@ -64,14 +65,51 @@ def compare(curves):
 
 
 class Study(Session):
-    def __init__(self, folder, method):
+    def __init__(self, folder, method, observe_cycle=None):
         super().__init__(folder)
         self.method = method
-        if method not in ("python", "panel", "shape", "direction"):
+        self.observe_cycle = observe_cycle
+        self.followup = []
+        self.next_observation = 0
+        if method not in ("python", "panel", "shape", "direction", "between"):
             raise ValueError("Unknown study")
         prior = read(folder / "design.json")
         if prior and prior.get("method", "python") != method:
             raise ValueError("Study already registered under another method")
+
+    def prepare_followup(self, owner):
+        """Observe delayed response availability. No qualification or admission for an earlier run."""
+        trials = wq_runtime.load()["B"]["history"]
+        earlier = next(t for t in trials if str(t["cycle"])==self.observe_cycle and t["kind"]=="trial")
+        closed = self.folder.parent / earlier["folder"]
+        source = read(closed / "results-state.json")
+        for j in source:
+            if j.get("stage")!="expired" or j.get("detail",{}).get("author")!=owner:
+                continue
+            path = ev.path(j["alpha"],ev.PROD)
+            initial = next((a["at"] for a in j.get("checks",[]) if a["path"]==path and a["status"]==200),None)
+            if initial and time.time() - epoch(initial) > 1800:
+                self.followup.append(dict(alpha=j["alpha"],initial=initial,path=path,cycle=earlier["cycle"]))
+        self.followup = self.followup[:2]
+        last = read(self.folder / "later-observation.json", [])
+        done = {v["alpha"] for v in last}
+        self.followup = [x for x in self.followup if x["alpha"] not in done]
+        if last:
+            if last[-1]["reply"]["status"] != 200:
+                self.followup.clear()
+            wait = max(120,retry(last[-1]["reply"]))
+            self.next_observation = epoch(last[-1]["reply"]["at"]) + wait
+
+    def observe(self):
+        if not self.allowed("study"):
+            return
+        point = self.followup.pop(0)
+        response = client.api(point["path"])
+        file = self.folder / "later-observation.json"
+        save(file, [*read(file,[]), dict(point,binding=self.binding,reply=response)])
+        self.next_observation = time.time() + max(120,retry(response))
+        if response["status"] != 200:
+            self.followup.clear()
 
     def prepare(self):
         owner = self.startup_get("/users/self")["body"]["id"]
@@ -79,8 +117,10 @@ class Study(Session):
         known = {key(d) for d in self.record["rows"]}
         done = {detail_key(j["request"]) for j in self.jobs if j["state"] != "withdrawn"}
         prior = {}
-        if self.method == "direction":
-            batch = direction_arms()
+        if self.method in ("direction","between"):
+            batch = direction_arms() if self.method == "direction" else between_arms()
+            if self.method == "between" and self.observe_cycle:
+                self.prepare_followup(owner)
             existing = {key(d):d for d in self.record["rows"]
                         if epoch(d["dateCreated"]) < epoch(self.trial["start"])}
             for item in batch:
@@ -163,6 +203,8 @@ class Study(Session):
                     self.queue.append(dict(request=j["request"], arm=j["arm"], retryCount=j.get("retryCount", 0)+1))
             elif research and ready:
                 self.measure(ready)
+            elif research and self.followup and stamp>=self.next_observation:
+                self.observe()
             else:
                 time.sleep(.5)
                 continue
@@ -185,10 +227,10 @@ class Study(Session):
                 save(self.folder / "development.json", dict(binding=self.binding, **compare(curves)))
 
 
-def main(folder, method="python"):
+def main(folder, method="python", observe_cycle=None):
     with (folder / "session.lock").open("a+b") as lock:
         msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-        session = Study(folder, method)
+        session = Study(folder, method, observe_cycle)
         if session.trial["kind"] != "study":
             raise ValueError("Study only")
         with connected(folder, session.binding):

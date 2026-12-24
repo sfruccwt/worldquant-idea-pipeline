@@ -22,6 +22,9 @@
 !/run/ml_panel.py
 !/run/test_panel.py
 !/run/ml_candidates.py
+!/run/ml_between.py
+!/run/test_between.py
+!/docs/期权报价的组内与组间学习.md
 !/run/ml_slopes.py
 !/run/test_slopes.py
 !/docs/股票状态与价格偏离.md
