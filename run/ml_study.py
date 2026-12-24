@@ -13,6 +13,8 @@ from discovery_search import detail_key
 from discovery_session import Session, client, connected, epoch, retry
 from ml_models import arms as python_arms
 from ml_panel import arms as panel_arms
+from ml_shape import arms as shape_arms, contrasts
+from ml_attribution import spread_stats
 
 
 def development(reply):
@@ -29,7 +31,7 @@ def development(reply):
 def stats(s):
     sd = float(s.std())
     annual = s.groupby(s.index.year).sum()
-    return dict(days=len(s), total=float(s.sum()), dailyVol=sd,
+    return dict(days=len(s), nonzeroDays=int(s.ne(0).sum()), total=float(s.sum()), dailyVol=sd,
                 meanOverVol252=float(s.mean()/sd*np.sqrt(252)) if sd > 0 else None,
                 positiveYears=int((annual > 0).sum()),
                 yearly={str(k): float(v) for k, v in annual.items()})
@@ -49,11 +51,13 @@ def compare(curves):
         for a, b in [("conditional", "fixedConditional"), ("additive", "fixedAdditive"),
                      ("conditional", "additive"), ("fixedConditional", "fixedAdditive"),
                      ("interaction", "linear"), ("interaction", "reversal"),
-                     ("interaction", "dislocation"), ("linear", "reversal"), ("linear", "dislocation")]:
+                     ("interaction", "dislocation"), ("linear", "reversal"), ("linear", "dislocation"),
+                     *contrasts(section.columns)]:
             if a in section and b in section:
                 delta = section[a] - section[b]
-                weeks = delta.resample("W-FRI").sum()
-                diffs[a+"-"+b] = dict(**stats(delta), weeks=len(weeks), positiveWeeks=int((weeks > 0).sum()))
+                weeks = delta.resample("W-FRI").sum(min_count=1).dropna()
+                diffs[a+"-"+b] = dict(**stats(delta), weeks=len(weeks), positiveWeeks=int((weeks > 0).sum()),
+                                       lagAdjusted=spread_stats(delta))
         report[part] = dict(start=section.index.min().date().isoformat(),
                             through=section.index.max().date().isoformat(), levels=levels, paired=diffs)
     return report
@@ -63,7 +67,7 @@ class Study(Session):
     def __init__(self, folder, method):
         super().__init__(folder)
         self.method = method
-        if method not in ("python", "panel"):
+        if method not in ("python", "panel", "shape"):
             raise ValueError("Unknown study")
         prior = read(folder / "design.json")
         if prior and prior.get("method", "python") != method:
@@ -74,7 +78,10 @@ class Study(Session):
         self.record = history(self.folder, self.startup_get, owner)
         known = {key(d) for d in self.record["rows"]}
         done = {detail_key(j["request"]) for j in self.jobs if j["state"] != "withdrawn"}
-        batch = panel_arms() if self.method == "panel" else python_arms()
+        if self.method == "shape":
+            batch = shape_arms(self.trial)
+        else:
+            batch = panel_arms() if self.method == "panel" else python_arms()
         self.queue = [item for item in batch if detail_key(item["request"]) not in known | done]
         if not (self.folder / "design.json").exists():
             save(self.folder / "design.json", dict(binding=self.binding, method=self.method, arms=batch,

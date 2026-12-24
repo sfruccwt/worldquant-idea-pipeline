@@ -2,6 +2,10 @@
 
 现行路线自 2026 年 12 月 24 日 B4 结清后启用。每个信号都须说明模型从当时可用的逐股数据中学到了什么，如何改变买卖排序，在哪些时期与股票池内有证据支持。按[研究目标](docs/机器学习研究目标.md)和[接续说明](docs/接续.md)执行。运行记录与成品归因保存在本机。
 
+## ML7 · 逐股特征的方向和形状
+
+比较[固定方向、逐日学习的直线与折线](docs/逐股特征的方向和形状.md)。新领单后在主项目根目录运行 `python -B -X utf8 pipelines/discovery/run/ml_study.py output/<folder> shape`。
+
 ## ML6 · 用历史股票的相似度预测未来收益
 
 [四维股票排名模型](docs/相似股票与未来收益.md)用已兑现收益标签估计打分方向。每类首个学习版在模拟前就指定固定对照。整线新领单后在主项目根目录运行 `python -B -X utf8 pipelines/discovery/run/ml_trial.py output/<folder>`。
