@@ -559,7 +559,8 @@ class Session:
                 jobs, hold = c.ready(self.folder, self.jobs, [], self.field, self.now())
                 for job in self.jobs:
                     reason = hold.get(job["id"], "")
-                    if reason.startswith(("unknown_field:", "outside_coverage:", "refresh_theme")):
+                    if reason.startswith(("unknown_field:", "outside_coverage:", "refresh_theme",
+                                          "reserved_assignment:", "vector_requires_reduction:")):
                         job.update(state="rejected", reason=reason)
                         self.checkpoint()
                 if jobs:

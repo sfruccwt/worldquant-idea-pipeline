@@ -32,6 +32,8 @@ python -B -X utf8 pipelines/theme/run/theme_c_session.py $round
 
 先测原始假设或对照，再依据已回读的覆盖、质量和稳定性结果改动候选。用新 `id` 登记每个变体。及时查看 `results-state.json`、`registration.json` 和 `checkpoint.json`。可从首份清单覆盖的有效主题中换题。仅出现在刷新清单中的主题由新派发建立首份清单。
 
+发起模拟前，执行器复用当前市场、延迟和股票池的字段覆盖回执。若返回 `vector_requires_reduction`，先根据经济含义把 VECTOR 字段聚合成单值，再用于 `ts_backfill`。若返回 `reserved_assignment`，请给局部变量换名。被拒绝的提案保留原因，执行器继续检查后续提案。
+
 模拟质量和目标通过后，[顾问检查](run/theme_c_queued_review.py)和对照读取分别按[平台退避](run/theme_c_review_reads.py)推进。核查 `review-reads.json` 中的操作时点和 `review-blockers.json` 中的缺口。按同一候选的 `completedAt`、`firstAdvisorAt`、`platformReadyAt`、`allCurvesReadAt` 和 `admission.at` 记录实际耗时。
 
 到 drain 停发。已结清模拟和待入库时关闭工作页。end 后剩余的明确受理模拟继续按原路径对账。遇到 STOP 立即进入收尾，断点中的未知受理继续以原命令回执核对。确认 `checkpoint.json` 的在途为空、`browser-cleanup.json` 已关闭和 `products-preview.json` 已核账后交回。

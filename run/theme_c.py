@@ -49,6 +49,29 @@ def register(folder, proposal, catalog, choices, theme_id, at):
                 registeredAt=at, state="queued")
 
 
+def scoped_issue(request, field_types):
+    """Reject only confirmed local name and direct VECTOR input errors."""
+    tokens = [token[0] for token in theme.tokens(request["regular"])]
+    assignments = {
+        name for i, name in enumerate(tokens[:-1])
+        if (i == 0 or tokens[i - 1] == ";") and tokens[i + 1] == "="
+    }
+    if "sales" in assignments:
+        return "reserved_assignment:sales"
+    for i, name in enumerate(tokens):
+        if name != "ts_backfill" or tokens[i + 1:i + 2] != ["("]:
+            continue
+        arg = i + 2
+        if tokens[arg:arg + 2] == ["x", "="]:
+            arg += 2
+        if arg + 1 >= len(tokens) or tokens[arg + 1] not in {",", ")"}:
+            continue
+        field = tokens[arg]
+        if field not in assignments and field_types.get(field) == "VECTOR":
+            return "vector_requires_reduction:" + field
+    return None
+
+
 def ready(folder, jobs, measured, get, at):
     """Use historical coverage logic and the current C allocation."""
     binding = authorize(folder, "study")
@@ -63,7 +86,7 @@ def ready(folder, jobs, measured, get, at):
     projected = [dict(id=j["id"], request=j["request"], binding=j["themeMarket"])
                  for j in queued]
     selected, hold = theme.select(projected, live, measured, get, min(2, slots),
-                                  catalog_body(catalog), at)
+                                  catalog_body(catalog), at, preflight=scoped_issue)
     selected_ids = {j["id"] for j in selected}
     return [j for j in queued if j["id"] in selected_ids], hold
 

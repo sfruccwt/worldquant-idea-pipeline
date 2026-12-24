@@ -128,6 +128,38 @@ class ThemeTests(unittest.TestCase):
         self.assertFalse(chosen)
         self.assertEqual(hold, {job["id"]: "outside_coverage:fixture_field"})
 
+    def test_scoped_preflight_rejects_only_direct_vector_input(self):
+        fields = {"event_value": "VECTOR", "sample_value": "MATRIX"}
+        for argument in ("event_value", "x=event_value"):
+            with self.subTest(argument=argument):
+                self.assertEqual(c.scoped_issue(dict(regular=f"ts_backfill({argument}, 12)"), fields),
+                                 "vector_requires_reduction:event_value")
+        for expression in ("ts_backfill(vec_avg(event_value), 12)",
+                           "ts_backfill(sample_value, 12)", "ts_backfill(unknown, 12)",
+                           "vec_sum(event_value)", "event_value=sample_value;ts_backfill(event_value,12)"):
+            with self.subTest(expression=expression):
+                self.assertIsNone(c.scoped_issue(dict(regular=expression), fields))
+
+    def test_reserved_name_applies_to_assignment_only(self):
+        for expression in ("sales=sample_value;sales", "local=sample_value;sales=local;sales"):
+            self.assertEqual(c.scoped_issue(dict(regular=expression), {}), "reserved_assignment:sales")
+        for expression in ("rank(sales)", "other(sales=sample_value)", "sales==sample_value"):
+            self.assertIsNone(c.scoped_issue(dict(regular=expression), {}))
+
+    def test_ready_skips_invalid_proposals_without_consuming_slots_or_extra_reads(self):
+        vector, reserved, first, second = (self.job(f"job-{n}") for n in range(4))
+        vector["request"]["regular"] = "ts_backfill(fixture_field,12)"
+        reserved["request"]["regular"] = "sales=vec_sum(fixture_field);sales"
+        first["request"]["regular"] = "ts_backfill(vec_avg(fixture_field),12)"
+        second["request"]["regular"] = "vec_sum(fixture_field)"
+        get = Mock(return_value=dict(status=200, body=dict(id="fixture_field", type="VECTOR",
+                   data=[dict(region="KOR", delay=1, universe="TOP600")])))
+        chosen, hold = c.ready(self.folder, [vector, reserved, first, second], [], get, START)
+        self.assertEqual(chosen, [first, second])
+        self.assertEqual(hold, {vector["id"]: "vector_requires_reduction:fixture_field",
+                                reserved["id"]: "reserved_assignment:sales"})
+        get.assert_called_once()
+
     def test_dispatch_rechecks_slots_and_gate(self):
         a = dict(self.job(), state="sending", requestStartedAt=START)
         b = dict(self.job("job-2"), state="running")

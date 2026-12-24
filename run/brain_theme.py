@@ -111,7 +111,7 @@ def field_keys(request):
     return {(s["region"], s["delay"], s["universe"], f) for f in inputs(request)}
 
 
-def select(registered, running, measured, get, slots, themes, when):
+def select(registered, running, measured, get, slots, themes, when, *, preflight=None):
     """Fill free lanes once. Reuse verified inputs within their original market."""
     live = active(themes, when)
     proven = {k for req in measured for k in field_keys(req)}
@@ -128,6 +128,7 @@ def select(registered, running, measured, get, slots, themes, when):
             hold[pid] = "refresh_theme"
             continue
         unknown = field_keys(proposal["request"]) - proven
+        field_types = {}
         for key in sorted(unknown):
             region, delay, universe, field = key
             if key not in catalog:
@@ -148,7 +149,11 @@ def select(registered, running, measured, get, slots, themes, when):
                        for row in body["data"]):
                 hold[pid] = "outside_coverage:" + field
                 break
+            field_types[field] = body.get("type")
         else:
+            if preflight and (reason := preflight(proposal["request"], field_types)):
+                hold[pid] = reason
+                continue
             send.append(proposal)
     return send, hold
 
