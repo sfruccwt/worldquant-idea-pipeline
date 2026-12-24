@@ -103,6 +103,12 @@
 !/run/ml_cohort.py
 !/run/test_cohort.py
 !/docs/不同年份与股票池上的联合收益预测.md
+!/docs/学习逐股收益时约束每日风险和调仓.md
+!/run/ml_margin.py
+!/run/ml_margin_panel.py
+!/run/ml_margin_verify.py
+!/run/ml_margin_expression.py
+!/run/test_margin.py
 !/run/ml_boost.py
 !/run/ml_boost_verify.py
 !/run/ml_boost_expression.py
