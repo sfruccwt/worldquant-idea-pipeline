@@ -51,6 +51,9 @@
 !/run/ml_news.py
 !/run/test_news.py
 !/docs/公司信息与未来十日强弱股.md
+!/run/ml_lag.py
+!/run/test_lag.py
+!/docs/不同消息的预测持续多久.md
 !/run/ml_matched.py
 !/run/test_matched.py
 !/docs/相似评分内的逐股学习.md
