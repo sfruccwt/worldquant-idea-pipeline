@@ -1,0 +1,160 @@
+"""Claimed B study. Keep the test period out of all research summaries."""
+from pathlib import Path
+import msvcrt
+import sys
+import time
+
+import numpy as np
+import pandas as pd
+
+from discovery_runtime import authorize
+from discovery_book import history, key, now, read, save
+from discovery_search import detail_key
+from discovery_session import Session, client, connected, epoch, retry
+from ml_models import arms
+
+
+def development(reply):
+    data = reply["body"]
+    if reply["status"] != 200 or data["schema"]["name"] != "daily-pnl":
+        raise ValueError("Invalid daily PnL")
+    rows = [(d, p) for d, p in data["records"] if "2014-01-01" <= d < "2023-01-01"]
+    s = pd.Series([p for d, p in rows], index=pd.to_datetime([d for d, p in rows]), dtype=float)
+    if s.empty or not s.index.is_unique or s.isna().any():
+        raise ValueError("Incomplete development series")
+    return s.sort_index()
+
+
+def stats(s):
+    sd = float(s.std())
+    annual = s.groupby(s.index.year).sum()
+    return dict(days=len(s), total=float(s.sum()), dailyVol=sd,
+                meanOverVol252=float(s.mean()/sd*np.sqrt(252)) if sd > 0 else None,
+                positiveYears=int((annual > 0).sum()),
+                yearly={str(k): float(v) for k, v in annual.items()})
+
+
+def compare(curves):
+    frame = pd.concat(curves, axis=1, join="inner").dropna()
+    if frame.empty:
+        raise ValueError("No common observations")
+    report = {}
+    for part, section in [("development", frame.loc[:"2019-12-31"]),
+                          ("validation", frame.loc["2020-01-01":"2022-12-31"])]:
+        if len(section) < 250:
+            raise ValueError("Incomplete period " + part)
+        levels = {a: stats(s) for a, s in section.items()}
+        diffs = {}
+        for a, b in [("interaction", "linear"), ("interaction", "reversal"),
+                     ("interaction", "dislocation"), ("linear", "reversal"), ("linear", "dislocation")]:
+            if a in section and b in section:
+                delta = section[a] - section[b]
+                weeks = delta.resample("W-FRI").sum()
+                diffs[a+"-"+b] = dict(**stats(delta), weeks=len(weeks), positiveWeeks=int((weeks > 0).sum()))
+        report[part] = dict(start=section.index.min().date().isoformat(),
+                            through=section.index.max().date().isoformat(), levels=levels, paired=diffs)
+    return report
+
+
+class Study(Session):
+    def prepare(self):
+        owner = self.startup_get("/users/self")["body"]["id"]
+        self.record = history(self.folder, self.startup_get, owner)
+        known = {key(d) for d in self.record["rows"]}
+        done = {detail_key(j["request"]) for j in self.jobs if j["state"] != "withdrawn"}
+        batch = arms()
+        self.queue = [item for item in batch if detail_key(item["request"]) not in known | done]
+        save(self.folder / "design.json", dict(binding=self.binding, arms=batch, testFrom="2023-01-01",
+                                                validationFrom="2020-01-01", start=now()))
+
+    def settle(self, job):
+        if job["state"] == "running":
+            super().settle(job)
+            return
+        authorize(self.folder, "settle")
+        reply = client.api("/alphas/" + job["alpha"])
+        d = reply.get("body")
+        if reply["status"] == 200 and isinstance(d, dict) and d.get("is"):
+            exact = (d["id"] == job["alpha"] and d["author"] == self.record["account"]
+                     and key(d) == detail_key(job["request"]) and not d.get("dateSubmitted")
+                     and epoch(d["dateCreated"]) >= epoch(self.trial["start"]))
+            job.update(state="complete", detail=d, completedAt=now(), due=0,
+                       stage="curve" if exact else "identity")
+        else:
+            job["due"] = time.time() + max(8, retry(reply))
+
+    def measure(self, job):
+        if not self.allowed("study"):
+            return
+        a = job["alpha"]
+        reply = client.api(f"/alphas/{a}/recordsets/daily-pnl")
+        body = reply.get("body")
+        if reply["status"] == 200 and isinstance(body, dict) and body.get("records"):
+            path = self.folder / "daily-pnl" / (a + ".json")
+            path.parent.mkdir(exist_ok=True)
+            save(path, reply)
+            job.update(stage="measured", measuredAt=now())
+        else:
+            job.update(due=time.time() + max(10, retry(reply)))
+
+    def run(self):
+        if self.trial["kind"] != "study":
+            raise ValueError("Study only")
+        self.record = read(self.folder / "consultant-history.json", {})
+        for j in self.live():
+            if j["state"] in ("sending", "uncertain"):
+                self.accept(j, read(self.folder / (j["dispatchCommand"] + ".json")))
+        self.checkpoint()
+        if self.guard() and self.allowed("study"):
+            self.prepare()
+        while True:
+            slots = self.guard()
+            stamp = time.time()
+            live = self.live()
+            due = [j for j in live if (j["state"] == "running" and client.simulation_poll_wait(j) <= 0)
+                   or (j["state"] == "awaiting_detail" and j.get("due", 0) <= stamp)]
+            curves = [j for j in self.jobs if j.get("stage") == "curve"]
+            ready = next((j for j in curves if j.get("due", 0) <= stamp), None)
+            research = not self.paused and stamp < self.drain - 1
+            if not any(j["state"] in ("running", "awaiting_detail") for j in live) and (
+                    not research or (not curves and not self.queue)):
+                break
+            if max(client.cooldown_until, client.last_request_at + 1) > time.monotonic():
+                time.sleep(.25)
+                continue
+            if due:
+                self.settle(due[0])
+            elif research and self.queue and len(live) < slots and stamp >= self.dispatch_after:
+                before = len(self.jobs)
+                self.dispatch()
+                if len(self.jobs) == before:
+                    continue
+                j = self.jobs[-1]
+                if (j.get("dispatch") or {}).get("status") == 429 and j.get("retryCount", 0) < 2:
+                    self.queue.append(dict(request=j["request"], arm=j["arm"], retryCount=j.get("retryCount", 0)+1))
+            elif research and ready:
+                self.measure(ready)
+            else:
+                time.sleep(.5)
+                continue
+            self.checkpoint()
+        self.checkpoint("paused" if self.paused else "closed")
+        if not self.paused and self.allowed("study"):
+            curves = {j["arm"]: development(read(self.folder / "daily-pnl" / (j["alpha"] + ".json")))
+                      for j in self.jobs if j.get("stage") == "measured"}
+            if curves:
+                save(self.folder / "development.json", dict(binding=self.binding, **compare(curves)))
+
+
+def main(folder):
+    with (folder / "session.lock").open("a+b") as lock:
+        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        session = Study(folder)
+        if session.trial["kind"] != "study":
+            raise ValueError("Study only")
+        with connected(folder, session.binding):
+            session.run()
+
+
+if __name__ == "__main__":
+    main(Path(sys.argv[1]).resolve())

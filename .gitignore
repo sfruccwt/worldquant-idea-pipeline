@@ -1,17 +1,23 @@
 /*
 !/README.md
+!/AGENTS.md
 !/.gitignore
 !/docs/
 !/run/
 !/output/
 
 /docs/*
+!/docs/机器学习研究目标.md
+!/docs/接续.md
 !/docs/README.md
 !/docs/2026-12-01-第二轮-字段与经济想法起步的Idea增强.md
 !/docs/2026-12-01-独立Idea增强流程图.mmd
 !/docs/Idea管线v2设计.md
 
 /run/*
+!/run/ml_models.py
+!/run/ml_study.py
+!/run/test_ml.py
 !/run/discovery_runtime.py
 !/run/discovery_book.py
 !/run/discovery_search.py
