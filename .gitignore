@@ -25,6 +25,10 @@
 !/run/ml_labs.py
 !/run/test_labs.py
 !/docs/逐股分组专项.md
+!/run/ml_comparison.py
+!/run/ml_component.py
+!/run/test_component.py
+!/docs/相似股票与未来收益.md
 !/run/ml_groups.py
 !/run/test_groups.py
 !/docs/分组逐股学习.md

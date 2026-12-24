@@ -72,7 +72,48 @@ class ProductionTests(unittest.TestCase):
         self.assertEqual(j["due"],stamp+120)
         j["checks"].append(dict(status=200,at=at,path="/alphas/Q/correlations/prod",body=None))
         pace_check(j,"prod",stamp+120)
-        self.assertEqual((j["stage"],j["due"]),("check",stamp+315))
+        self.assertEqual((j["stage"],j["due"]),("check",stamp+150))
+
+    def test_failed_paired_model_only_collects_pnl(self):
+        t = PanelTrial.__new__(PanelTrial)
+        item = dict(proposals(dict(ticket="sample"),{},1)[0],id="X",alpha="Q",stage="simulation",
+                    role="candidate",state="complete")
+        item["ml"]["pairedStart"] = True
+        t.queue,t.jobs,t.baselines,t.parents=[],[item],{},{}
+        with patch("discovery_session.Session.settle"):
+            t.settle(item)
+        self.assertTrue(item["measureOnly"])
+        self.assertTrue(t.queue[0]["control"])
+        with patch.object(t,"get_daily",return_value=True), patch("discovery_session.admit") as admit:
+            t.review(item)
+            self.assertEqual(item["stage"],"simulation")
+            admit.assert_not_called()
+
+    def test_declared_comparisons_are_bound_and_test_is_excluded(self):
+        from pathlib import Path
+        from ml_comparison import paired_report
+        from ml_component import proposals as component_proposals
+        row=component_proposals({"ticket":"synth"},{},1)[0]
+        def detail(code):
+            settings=dict(row["request"]["settings"],startDate="2014-01-01",endDate="2023-12-31")
+            return dict(regular=dict(code=code),settings=settings)
+        row.update(id="x",stage="simulation",state="complete",alpha="A",priorControl="B",
+                   detail=detail(row["request"]["regular"]))
+        parents={"B":detail(row["controlCode"])}
+        dates=pd.bdate_range("2018-01-01","2023-01-31")
+        def fake(path):
+            a=path.stem
+            body=dict(schema=dict(name="daily-pnl"),records=[
+                [str(d.date()),(2 if a=="A" else 1) if d.year<2023 else -1e8] for d in dates])
+            return dict(path="/alphas/"+a+"/recordsets/daily-pnl",body=body,status=200)
+        with patch("ml_comparison.read",side_effect=fake):
+            report=paired_report(Path("."),[row],parents,{"cycle":1})["comparisons"][0]
+            self.assertTrue(report["beforeResults"] and report["available"])
+            self.assertEqual(report["difference"],(dates.year<2023).sum())
+            self.assertLess(report["validation"]["end"],"2023")
+            parents["B"]["settings"]["decay"]+=1
+            rejected=paired_report(Path("."),[row],parents,{})["comparisons"][0]
+            self.assertEqual(rejected["reason"],"unmatched simulation")
 
     def test_fixed_contribution_and_time_split(self):
         dates = pd.bdate_range("2014-01-01","2022-12-30")

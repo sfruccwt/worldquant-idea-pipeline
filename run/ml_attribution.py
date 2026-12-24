@@ -27,7 +27,14 @@ def learned_note(note, frame, meta):
     p = note["paired"]
     note.update(model=meta, fixedComparison=dict(development=dev, validation=val, total=fit))
     name = note["sources"][0]["alpha"]
-    if "strata" in meta:
+    target = "成交均价涨幅的行业内排名"
+    if meta.get("algorithm") == "supervised_component":
+        base = "复合收益" if meta["target"] == "close" else "成交均价涨幅"
+        target = base + ("能否超过同行中位数" if meta["label"] == "class" else "的行业内排名")
+        logic = (f"输入为{meta['features']}的当日排名。按过去 {meta['window']} 日的已兑现标签，"
+                 "用特征相似度给历史股票的后续表现加权，")
+        fixed_rule = "四项排名直接等权相加"
+    elif "strata" in meta:
         term = "前两项之和与第三项的交互" if meta["style"] == "cross" else "前两项之和与第三项的差"
         logic = (f"使用{meta['features']}。按历史{meta['strata']}分两组，"
                  f"用过去 {meta['window']} 日的已兑现标签拟合三项总分和{term}的系数，")
@@ -38,8 +45,8 @@ def learned_note(note, frame, meta):
         fixed_rule = "两列相加"
     summary = (
         logic +
-        f"预测隔一日起 {meta['horizon']} 天成交均价涨幅的行业内排名。行业内偏多高预测、偏空低预测。"
-        f"相同设置下，固定{fixed_rule}的对照 {name} 累计 {p['original']/10000:.2f} 万美元，"
+        f"预测隔一日起 {meta['horizon']} 天{target}。行业内偏多高预测、偏空低预测。"
+        f"相同设置下，{fixed_rule}的对照 {name} 累计 {p['original']/10000:.2f} 万美元，"
         f"学习版 {note['total']/10000:.2f} 万美元，差 {fit['total']/10000:+.2f} 万美元，"
         f"其中 2020 至 2022 年差 {val['total']/10000:+.2f} 万美元。"
         f"按日盈亏回归，对照的 {note['beta'][0]:.3f} 倍可复现 {note['amounts'][0]/10000:.2f} 万美元，"

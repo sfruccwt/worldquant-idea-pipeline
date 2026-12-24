@@ -7,7 +7,8 @@ import time
 from discovery_book import bank, ev, history, key, read, save
 from discovery_search import detail_key
 from discovery_session import Session, client, connected, epoch, retry, route_attempts
-from ml_groups import proposals
+from ml_component import proposals
+from ml_comparison import paired_report
 
 
 def pace_check(job, step, stamp):
@@ -28,7 +29,7 @@ def pace_check(job, step, stamp):
         job.update(stage="prod", due=stamp+max(30,retry(last)))
     elif not complete:
         first = epoch(checks[0]["at"])
-        target = first+315 if len(checks) == 1 else stamp+150
+        target = first+150 if len(checks) == 1 else stamp+180
         job.update(stage="check", due=max(target, stamp+max(30,retry(last))))
     elif stage == "prod" and direct:
         first = epoch(direct[0]["at"])
@@ -43,6 +44,12 @@ class PanelTrial(Session):
         if self.trial["kind"] != "trial":
             raise ValueError("Trial only")
         self.baselines = {}
+
+    def run(self):
+        super().run()
+        if not self.paused and self.allowed("settle"):
+            report = paired_report(self.folder,self.jobs,self.parents,self.binding)
+            save(self.folder / "paired.json", report)
 
     def prepare(self):
         owner = self.startup_get("/users/self")["body"]["id"]
@@ -103,8 +110,11 @@ class PanelTrial(Session):
 
     def settle(self, job):
         super().settle(job)
-        if job["state"] == "complete" and job.get("ml") and job["stage"] == "pnl":
-            self.schedule_control(job)
+        if job["state"] == "complete" and job.get("ml"):
+            if job["stage"] == "simulation" and job["ml"].get("pairedStart"):
+                job.update(measureOnly=True, stage="pnl", due=0)
+            if job["stage"] == "pnl":
+                self.schedule_control(job)
         if job["state"] == "complete" and job.get("control"):
             job["role"] = "control"
             if job.get("stage") in ("pnl","simulation"):
@@ -139,6 +149,15 @@ class PanelTrial(Session):
         return True
 
     def review(self, job):
+        if job.get("measureOnly"):
+            if job.get("stage") != "pnl" or job["role"] != "candidate":
+                raise ValueError("Inconsistent measurement task")
+            source = job.get("priorControl")
+            if self.get_daily(job["alpha"]) and (not source or self.get_daily(source)):
+                job.update(stage="simulation", due=0)
+            else:
+                job.update(due=time.time()+20)
+            return
         if job.get("control"):
             if self.get_daily(job["alpha"]):
                 self.baselines[detail_key(job["request"])] = job["alpha"]
