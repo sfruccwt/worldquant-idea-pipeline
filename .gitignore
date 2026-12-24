@@ -9,6 +9,7 @@
 /docs/*
 !/docs/机器学习研究目标.md
 !/docs/接续.md
+!/docs/逐股面板回归.md
 !/docs/README.md
 !/docs/2026-12-01-第二轮-字段与经济想法起步的Idea增强.md
 !/docs/2026-12-01-独立Idea增强流程图.mmd
@@ -18,6 +19,8 @@
 !/run/ml_models.py
 !/run/ml_study.py
 !/run/test_ml.py
+!/run/ml_panel.py
+!/run/test_panel.py
 !/run/discovery_runtime.py
 !/run/discovery_book.py
 !/run/discovery_search.py

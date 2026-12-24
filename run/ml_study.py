@@ -11,7 +11,8 @@ from discovery_runtime import authorize
 from discovery_book import history, key, now, read, save
 from discovery_search import detail_key
 from discovery_session import Session, client, connected, epoch, retry
-from ml_models import arms
+from ml_models import arms as python_arms
+from ml_panel import arms as panel_arms
 
 
 def development(reply):
@@ -45,7 +46,9 @@ def compare(curves):
             raise ValueError("Incomplete period " + part)
         levels = {a: stats(s) for a, s in section.items()}
         diffs = {}
-        for a, b in [("interaction", "linear"), ("interaction", "reversal"),
+        for a, b in [("conditional", "fixedConditional"), ("additive", "fixedAdditive"),
+                     ("conditional", "additive"), ("fixedConditional", "fixedAdditive"),
+                     ("interaction", "linear"), ("interaction", "reversal"),
                      ("interaction", "dislocation"), ("linear", "reversal"), ("linear", "dislocation")]:
             if a in section and b in section:
                 delta = section[a] - section[b]
@@ -57,15 +60,25 @@ def compare(curves):
 
 
 class Study(Session):
+    def __init__(self, folder, method):
+        super().__init__(folder)
+        self.method = method
+        if method not in ("python", "panel"):
+            raise ValueError("Unknown study")
+        prior = read(folder / "design.json")
+        if prior and prior.get("method", "python") != method:
+            raise ValueError("Study already registered under another method")
+
     def prepare(self):
         owner = self.startup_get("/users/self")["body"]["id"]
         self.record = history(self.folder, self.startup_get, owner)
         known = {key(d) for d in self.record["rows"]}
         done = {detail_key(j["request"]) for j in self.jobs if j["state"] != "withdrawn"}
-        batch = arms()
+        batch = panel_arms() if self.method == "panel" else python_arms()
         self.queue = [item for item in batch if detail_key(item["request"]) not in known | done]
-        save(self.folder / "design.json", dict(binding=self.binding, arms=batch, testFrom="2023-01-01",
-                                                validationFrom="2020-01-01", start=now()))
+        if not (self.folder / "design.json").exists():
+            save(self.folder / "design.json", dict(binding=self.binding, method=self.method, arms=batch,
+                                                    testFrom="2023-01-01", validationFrom="2020-01-01", start=now()))
 
     def settle(self, job):
         if job["state"] == "running":
@@ -146,10 +159,10 @@ class Study(Session):
                 save(self.folder / "development.json", dict(binding=self.binding, **compare(curves)))
 
 
-def main(folder):
+def main(folder, method="python"):
     with (folder / "session.lock").open("a+b") as lock:
         msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-        session = Study(folder)
+        session = Study(folder, method)
         if session.trial["kind"] != "study":
             raise ValueError("Study only")
         with connected(folder, session.binding):
@@ -157,4 +170,4 @@ def main(folder):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]).resolve())
+    main(Path(sys.argv[1]).resolve(), *sys.argv[2:])

@@ -2,6 +2,10 @@
 
 现行路线自 2026 年 12 月 24 日 B4 结清后启用。每个信号都须说明模型从当时可用的逐股数据中学到了什么，如何改变买卖排序，在哪些时期与股票池内有证据支持。按[研究目标](docs/机器学习研究目标.md)和[接续说明](docs/接续.md)执行。运行记录与成品归因保存在本机。
 
+## ML2 · 期权分歧与收盘压力
+
+把滚动岭回归的五个截面统计量放进单条 Fast Expression，在两套逐股特征上分别比较固定系数和按日期更新的系数。详见[逐股面板回归](docs/逐股面板回归.md)。本轮领单后用 `python -B -X utf8 pipelines/discovery/run/ml_study.py output/<folder> panel`，数值测试用 `python -B -X utf8 pipelines/discovery/run/test_panel.py`。
+
 ## ML1 · 价格压力与后续相对收益
 
 首项实验检验成交量异常是否改变短期价格压力与随后相对收益的关系。逐日训练岭回归，以固定反转、固定收盘偏离和仅主效应的回归作对照。每个模型直接生成一条独立的 Python REGULAR。执行者领取专项后，在 WorldQuant 主项目根运行 `python -B -X utf8 pipelines/discovery/run/ml_study.py output/<folder>`。本机合成测试入口为 `python -B -X utf8 pipelines/discovery/run/test_ml.py`。
