@@ -22,6 +22,9 @@
 !/run/ml_panel.py
 !/run/test_panel.py
 !/run/ml_candidates.py
+!/run/ml_contrast.py
+!/run/test_contrast.py
+!/docs/价格和另一项信息分歧时的逐股预测.md
 !/run/ml_lending.py
 !/run/test_lending.py
 !/docs/借券条件与期权预测.md

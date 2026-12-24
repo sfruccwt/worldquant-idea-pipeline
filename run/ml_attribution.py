@@ -28,7 +28,14 @@ def learned_note(note, frame, meta):
     note.update(model=meta, fixedComparison=dict(development=dev, validation=val, total=fit))
     name = note["sources"][0]["alpha"]
     target = "成交均价涨幅的行业内排名"
-    if meta.get("algorithm") == "loan_groups":
+    if meta.get("algorithm") == "conditional_contrast":
+        conditional = meta["mode"]=="adaptive"
+        adjustment = f"再按{meta['exposure']}排名连续调整" if conditional else "对所有股票使用同一调整"
+        logic = (f"以成交均价相对收盘价的 {meta['priceDays']} 日均值排名和{meta['features']}排名等权作起点，"
+                 f"用过去 {meta['window']} 行的历史个股预测误差学习两项分歧应偏向哪一边，{adjustment}，")
+        fixed_rule = "价格与另一项排名直接等权相加"
+        note["comparisonType"] = "learned_contrast" if conditional else "pooled_contrast"
+    elif meta.get("algorithm") == "loan_groups":
         components = "组内偏离与组间均值两项" if meta["mode"]=="split" else "组间均值一项"
         logic = (f"以{meta['pressure']}作初始预测，按{meta['splitBy']}分十档。"
                  f"将{meta['features']}的排名拆成档内偏离和档内均值。"
