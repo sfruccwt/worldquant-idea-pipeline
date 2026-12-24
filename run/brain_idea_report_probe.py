@@ -267,7 +267,7 @@ def monitor_accepted(folder, research, account):
             raise RuntimeError("Check the original receipt and service backoff before continuing")
 
 
-def run(folder, mod, plan):
+def ownership(folder, mod):
     authorize(folder)
     research = mod.research
     account = research.get("/users/self")["body"]["id"]
@@ -279,6 +279,12 @@ def run(folder, mod, plan):
     blocked = check_settlements(folder, research, details)
     catalog = {k: v for k,v in details.items() if research.actual_key(v) not in blocked}
     excluded = {r["id"] for r in submitted} | {r["alpha"] for r in reserve}
+    return account, catalog, blocked, excluded
+
+
+def run(folder, mod, plan):
+    research = mod.research
+    account, catalog, blocked, excluded = ownership(folder, mod)
     trials = read(OUTPUT / "research-runtime-v2/state.json")["A"]["history"]
     for t in trials:
         if t["kind"] == "study":
@@ -309,19 +315,24 @@ def main(args):
                 comparison="对比完整检查中生产相关性在 180 秒内的终判与各次回执。新模拟要求夏普不低于 1.58，可投资年化收益高于 2%。",
                 minSharpe=1.58, minConstrainedReturn=.02, dimensions=[args.size],
                 drain=t["drain"], looks=LOOKS, seed=t["ticket"], pairs=args.pairs)
+    open_study(folder, t, plan, "report-plan.json", run)
+
+
+def open_study(folder, t, plan, name, execute):
+    """Start one study on its own ticket and close the page on every exit."""
     with (folder / "campaign.lock").open("a+b") as lock:
         msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-        if any((folder / key).exists() for key in ("report-plan.json", "results-state.json", "worker.json")):
+        if any((folder / key).exists() for key in (name, "trial-start.json", "results-state.json", "worker.json")):
             raise PermissionError("Use a new study. Reconcile existing work separately.")
         cache = max((p for p in OUTPUT.glob("alpha-idea-v5-r2-A-*/consultant-history.json")
                      if p.parent != folder), key=lambda p:p.stat().st_mtime)
         shutil.copyfile(cache, folder / cache.name)
         mod = worker(folder)
-        start = dict(pid=os.getpid(), binding=binding, startedAt=mod.research.now())
-        mod.save("report-plan.json", plan)
+        start = dict(pid=os.getpid(), binding=plan["binding"], startedAt=mod.research.now())
+        mod.save(name, plan)
         mod.save("trial-start.json", dict(start, startedAt=t["start"]))
         mod.save("worker.json", start)
-        mod.run = lambda: run(folder, mod, plan)
+        mod.run = lambda: execute(folder, mod, plan)
         connected(folder, mod)
 
 

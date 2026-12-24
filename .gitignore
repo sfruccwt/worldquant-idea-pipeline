@@ -84,6 +84,8 @@
 !/run/brain_idea_coverage.py
 !/run/test-brain-idea-coverage.py
 !/run/brain_idea_availability.py
+!/run/brain_idea_extension.py
+!/run/test-brain-idea-extension.py
 !/run/brain_idea_report_probe.py
 !/run/test-brain-idea-report-probe.py
 !/run/brain_idea_overlap.py
