@@ -173,10 +173,21 @@ def trading(legs):
     return common
 
 
-def estimate_correlation(ids, others, cov):
-    n = np.sqrt(cov[np.ix_(ids, ids)].sum())
-    return max((cov[np.ix_(ids, prior)].sum() / (n*np.sqrt(cov[np.ix_(prior, prior)].sum()))
-                for prior in others), default=0.)
+def maximum_overlap(groups, previous, cov):
+    """Maximum signed correlation of standardized sums, batched across group sizes."""
+    result = np.zeros(len(groups))
+    if not previous or not groups:
+        return result
+    exposure = np.array([cov[:, ids].sum(axis=1) / np.sqrt(cov[np.ix_(ids, ids)].sum())
+                         for ids in previous])
+    for n in {len(ids) for ids in groups}:
+        index = [i for i, ids in enumerate(groups) if len(ids) == n]
+        for begin in range(0, len(index), 3000):
+            positions = index[begin:begin + 3000]
+            ids = np.asarray([groups[i] for i in positions])
+            norm = np.sqrt(cov[ids[:, :, None], ids[:, None, :]].sum(axis=(1, 2)))
+            result[positions] = exposure[:, ids].sum(axis=2).max(axis=0) / norm
+    return result
 
 
 def source_summary(item):
@@ -251,23 +262,26 @@ class Search:
             penalty = sum(.13*used[k] + .32*failures[k] for k in ids)/len(ids)
             ranked.append((score - penalty + self.rng.normal(scale=.11), ids, expected, worst))
         ranked.sort(reverse=True)
+        groups = [item[1] for item in ranked]
+        overlaps = maximum_overlap(groups, tried, self.cov)
+        protected = maximum_overlap(groups, cleared, self.cov)
         output = []
         blocked = Counter()
         # Include an eligible first observation of each requested size before repeating one.
         represented = {len(t) for t in tried}
         for opening, tolerance in ((True, .64), (False, .64), (False, .72), (False, .84)):
-            for _, ids, expected, worst in ranked[:3000]:
+            for at, (_, ids, expected, worst) in enumerate(ranked):
                 if len(output) >= count:
                     return output
                 if opening and len(ids) in represented:
                     continue
                 if ids in self.scanned:
                     continue
-                if estimate_correlation(ids, tried, self.cov) >= tolerance:
+                if overlaps[at] >= tolerance:
                     if tolerance == .84:
                         blocked["similarToTested"] += 1
                     continue
-                if cleared and estimate_correlation(ids, cleared, self.cov) >= .7:
+                if protected[at] >= .7:
                     if tolerance == .84:
                         blocked["similarToCleared"] += 1
                     continue
@@ -285,6 +299,8 @@ class Search:
                     continue
                 occupied.add(key)
                 tried.append(ids)
+                if len(output) + 1 < count:
+                    np.maximum(overlaps, maximum_overlap(groups, [ids], self.cov), out=overlaps)
                 represented.add(len(ids))
                 labels = {r["alpha"]: r["alpha"] for r in legs}
                 version = f"A{self.cycle:03d}T{len(jobs)+len(output)+1:04d}"
@@ -308,7 +324,7 @@ class Search:
                 break
         if not output:
             self.shortfall = dict(pool=len(self.pool), registered=len(jobs),
-                                  outsideRanking=max(0, len(ranked) - 3000),
+                                  outsideRanking=0,
                                   **self.exclusions, **blocked)
         return output
 

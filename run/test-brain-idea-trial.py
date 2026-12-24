@@ -169,6 +169,69 @@ class Checks(unittest.TestCase):
         self.assertEqual(due(189), [])
         self.assertEqual(due(190), [checks.evidence.path("example", PC)])
 
+    def test_prefer_a_direct_measurement_after_an_unresolved_report(self):
+        def candidate(alpha, history):
+            return dict(id=alpha, alpha=alpha, checkHistory=history,
+                        economicReview={"reviewedAt": at(0)},
+                        admission=dict(status="pending", coexistenceChecked=True),
+                        detail={"is": dict(sharpe=2.2, fitness=1.5)})
+        now = checks.queue.seconds(at(0))
+        cold = dict(at=at(310), status=200, kind="advisor", response=report(),
+                    verdicts={PC: "PENDING"})
+        first = candidate("example", [blank(), cold])
+        first["admission"]["status"] = "advisor_deferred"
+        other = candidate("next", [])
+        jobs = [first, other]
+        self.assertIs(checks.choose(jobs, now + 311, now + 1800), other)
+        self.assertEqual(other["advisorPath"], checks.evidence.path("next", PC))
+        self.assertIs(checks.choose(jobs, now + 311, now + 780), other)
+        self.assertEqual(other["advisorPath"], checks.evidence.path("next", "check"))
+        start = blank(311, prod=True)
+        start["response"]["path"] = checks.evidence.path("next", PC)
+        other["checkHistory"].append(start)
+        self.assertIsNone(checks.choose(jobs, now + 850, now + 1800))
+        self.assertIs(checks.choose(jobs, now + 851, now + 1800), other)
+        self.assertEqual(other["advisorPath"], checks.evidence.path("next", PC))
+        self.assertIs(checks.choose(jobs, now + 700, now + 1050), other)
+        self.assertEqual(other["advisorPath"], checks.evidence.path("next", "check"))
+        measured = dict(direct(t=851, value=.78), id="next", path=checks.evidence.path("next", PC))
+        measured["body"]["id"] = "next"
+        other["checkHistory"].append(dict(at=at(851), status=200, response=measured, values={PC: .78}))
+        self.assertIsNone(checks.choose(jobs, now + 880, now + 1800))
+        self.assertIs(checks.choose(jobs, now + 881, now + 1800), other)
+        self.assertEqual(other["advisorPath"], checks.evidence.path("next", "check"))
+        self.assertEqual(checks.assess("next", [measured])["state"], "pending")
+        full = report(1200, pc="PASS")
+        full["path"] = checks.evidence.path("next", "check")
+        full["body"]["id"] = "next"
+        self.assertTrue(checks.verified("next", checks.assess("next", [measured, full])))
+        other["checkHistory"].append(dict(at=at(1200), status=200, response=full, verdicts={PC:"PASS"}))
+        self.assertEqual(checks.check_health(jobs, now + 1200)["latestReport"], "PENDING")
+
+    def test_first_production_observation_respects_retry_and_throttle(self):
+        now = checks.queue.seconds(at(0))
+        row = dict(id="one", alpha="example", checkHistory=[dict(blank(0, prod=True), retryAfter=170)])
+        def routes(t):
+            return [url for _, when, url in checks.first_measurement(
+                row, {"latestReport":None}, now + t, now + 1800) if when <= now + t]
+        self.assertEqual(routes(169), [])
+        self.assertEqual(routes(170), [checks.evidence.path("example", PC)])
+        limited = dict(blank(170, prod=True), retryAfter=90, status=429)
+        limited["response"]["status"] = 429
+        row["checkHistory"].append(limited)
+        self.assertEqual(routes(259), [])
+        self.assertEqual(routes(260), [checks.evidence.path("example", "check")])
+
+    def test_switch_to_complete_report_after_slow_blank_production(self):
+        now = checks.queue.seconds(at(0))
+        row = dict(id="one", alpha="example", checkHistory=[blank(0, prod=True), blank(540, prod=True)],
+                   economicReview={"reviewedAt": at(0)},
+                   admission=dict(status="pending", coexistenceChecked=True),
+                   detail={"is": dict(sharpe=2.2, fitness=1.5)})
+        self.assertIsNone(checks.choose([row], now + 569, now + 1800))
+        self.assertIs(checks.choose([row], now + 570, now + 1800), row)
+        self.assertEqual(row["advisorPath"], checks.evidence.path("example", "check"))
+
     def test_first_success_needs_time_for_recovery(self):
         now = checks.queue.seconds(at(0))
         retry = dict(blank(0), status=429)
@@ -273,6 +336,45 @@ class Measurement(unittest.TestCase):
 
 
 class TrialIntegration(unittest.TestCase):
+    def test_late_history_reloads_the_original_second_across_time_zones(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from brain_idea_opening import read, write
+        with TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "alpha-idea-v5-r2-A-old"
+            folder = Path(tmp) / "alpha-idea-v5-r2-A-new"
+            start = "2022-01-07T01:30:25.813838+00:00"
+            grant = dict(job="past", ticket="example", requestStartedAt=start, replayAllowed=False,
+                         countsTowardAdditions=False, requestCopy={"file":"original.json"})
+            write(archive / "original.json", {"key":"test"})
+            write(archive / "manual-settlement-example.json", grant)
+            def event(key, stamp):
+                return dict(key="test", id=key, dateCreated=stamp, author="current")
+            earlier = event("before", "2022-01-06T20:30:24-05:00")
+            delayed = event("same_second", "2022-01-06T20:30:25-05:00")
+            other = dict(event("other", "2022-01-06T20:32:00-05:00"), key="different")
+            fresh = {v["id"]:v for v in (earlier, delayed, other)}
+            transport = SimpleNamespace(account=Mock(return_value=fresh), now=lambda:start,
+                                        actual_key=lambda d:d["key"], request_key=lambda r:r["key"])
+            trial.refresh_history(folder, transport, "current", "2022-01-07T18:50:00-05:00")
+            transport.account.assert_called_once_with(full=False, cutoff="2022-01-06T20:30:25-05:00")
+            window = read(folder / "settlement-window.json")
+            self.assertEqual(window["liveRows"], 3)
+            self.assertEqual(window["visibleIds"], ["other", "same_second"])
+            self.assertEqual(window["matchedRecords"], [delayed])
+            # Check both a new record without results and a record already present in the cache.
+            for data in ({}, fresh):
+                self.assertEqual(trial.check_settlements(folder, transport, data), {"test": "past"})
+                check = read(folder / "settlement-readback.json")["checks"][0]
+                self.assertEqual(check["matches"], ["same_second"])
+                self.assertFalse(check["countsTowardAdditions"] or check["replayAllowed"])
+            trial.refresh_history(folder, transport, "current", earlier["dateCreated"])
+            transport.account.assert_called_with(full=False, cutoff=earlier["dateCreated"])
+            trial.refresh_history(folder, transport, "current", None)
+            transport.account.assert_called_with(full=True, cutoff=None)
+            with self.assertRaises(RuntimeError):
+                trial.refresh_history(folder, transport, "unrelated", start)
+
     def test_manual_settlement_excludes_replay_and_only_records_late_matches(self):
         from types import SimpleNamespace
         from unittest.mock import Mock
@@ -419,6 +521,44 @@ class Selection(unittest.TestCase):
         self.assertTrue(pool)
         self.assertTrue(all(item[-1] < .8 for item in pool))
         self.assertEqual(cov.shape, (6,6))
+
+    def test_batched_overlap_matches_signed_correlations(self):
+        from brain_idea_search import maximum_overlap, normalized
+        rng = np.random.default_rng(934)
+        data = normalized(rng.normal(size=(14, 600)))
+        groups = [(4, 5), (0, 1, 12), (1, 3, 6, 10), (8, 11)]
+        prior = [(7, 13), (9, 11, 12), (1, 4, 5, 6)]
+        actual = maximum_overlap(groups, prior, data @ data.T)
+        expected = [max(np.corrcoef(data[list(a)].sum(axis=0),
+                                   data[list(b)].sum(axis=0))[0,1] for b in prior) for a in groups]
+        np.testing.assert_allclose(actual, expected, atol=1.e-12)
+        np.testing.assert_array_equal(maximum_overlap(groups, [], data @ data.T), np.zeros(len(groups)))
+        self.assertEqual(maximum_overlap([], prior, data @ data.T).size, 0)
+
+    def test_lower_ranked_sources_remain_available_after_overlap_filter(self):
+        from brain_idea_search import Search
+        from itertools import combinations, islice
+        from types import SimpleNamespace
+        selector = Search.__new__(Search)
+        selector.cycle, selector.binding = 1, {"cycle": 1}
+        selector.api = SimpleNamespace(BASE_SETTINGS={"language":"FASTEXPR"}, request_key=lambda r:r["regular"])
+        selector.plan = dict(question="mix", prediction="positive", comparison="threshold",
+                             minSharpe=1.65, minConstrainedReturn=.02)
+        selector.sources = [dict(alpha=str(i), code=f"ts_mean(close,{5+i})",
+                                 settings={"neutralization":"MARKET","decay":2,"truncation":.08})
+                            for i in range(84)]
+        selector.index = {str(i):i for i in range(84)}
+        selector.cov = np.eye(84)
+        selector.cov[:82, :82] = .60 + .40*np.eye(82)
+        selector.rng = np.random.default_rng(33)
+        selector.pool = [(4., ids, 2., .6) for ids in islice(combinations(range(2, 82), 2), 3000)]
+        selector.pool.append((.1, (82, 83), 1.9, .4))
+        selector.scanned, selector.seen, selector.exclusions = set(), set(), Counter()
+        prev = dict(id="old", state="complete", benchmarks={"0": "a", "1": "b"},
+                    admission=dict(status="pending", coexistenceChecked=True))
+        result = selector.wave([prev], 1)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(set(result[0]["benchmarks"]), {"82", "83"})
 
     def test_dynamic_wave_reacts_to_failures_and_excludes_known_formula(self):
         from brain_idea_search import Search, combine

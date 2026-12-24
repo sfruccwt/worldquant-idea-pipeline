@@ -140,8 +140,43 @@ def check_health(jobs, now):
     for _, key, event, _ in events:
         if PC in (event.get("verdicts") or {}):
             first_reports.setdefault(key, event["verdicts"][PC])
-    health["latestReport"] = next(reversed(first_reports.values()), None)
+    # A report obtained after production was measured cannot establish how quickly a cold report returns.
+    early = {r["alpha"] for r in jobs if r.get("alpha") and r.get("checkHistory")
+             and r["checkHistory"][0]["response"].get("path") == evidence.path(r["alpha"], PC)}
+    health["latestReport"] = next((first_reports[k] for k in reversed(first_reports) if k not in early), None)
     return health
+
+
+def first_measurement(row, health, now, deadline):
+    """When the report stalls, give production a head start before requesting a report."""
+    alpha = row["alpha"]
+    prod = evidence.path(alpha, PC)
+    report = evidence.path(alpha, "check")
+    history = row.get("checkHistory", [])
+    if any(h["response"].get("path") == report for h in history):
+        return
+    latest = health["latestReport"]
+    started = [h for h in history if h["status"] == 200]
+    if not history:
+        if ((latest in ("PENDING", "ERROR") or latest is None and health["recentStarts"] > 0)
+                and now + 540 + 310 + 2 * GAP < deadline):
+            return [(1, queue.seconds(row["economicReview"]["reviewedAt"]), prod)]
+        return
+    last = history[-1]
+    prior = queue.seconds(last["at"])
+    retry = max(GAP, last.get("retryAfter") or 0)
+    if not started or last["status"] == 429:
+        return [(0, prior + max(60, retry), report)]
+    ready = evidence.value_of(alpha, PC, last["response"]) is not None
+    first = queue.seconds(started[0]["at"])
+    if (ready or now + 310 + 2 * GAP >= deadline or latest in ("PASS", "FAIL")
+            or prior - first >= 540):
+        return [(-2, prior + retry, report)]
+    waits = [90, 310, 540]
+    if latest in ("PENDING", "ERROR"):
+        waits = waits[2:]
+    target = next(age for age in waits if age > prior - first)
+    return [(-1, max(first + target, prior + retry), prod)]
 
 
 def choose(jobs, now, deadline=float("inf")):
@@ -156,7 +191,7 @@ def choose(jobs, now, deadline=float("inf")):
                        if h.get("status") == 200 and h["response"].get("path") == report), None)
         if latest and queue.blank(latest):
             waiting.add(row["id"])
-    limit = len(waiting) >= 3 or health["recentStarts"] >= health["newLimit"]
+    limit = len(waiting) >= health["newLimit"] or health["recentStarts"] >= health["newLimit"]
     limit = limit or (health["consecutiveThrottles"] > 0 and bool(waiting))
     # Reserve the time to read a new report before the trial closes.
     first_wait = 310 if health["latestReport"] in ("PENDING", "ERROR") else 120
@@ -167,7 +202,15 @@ def choose(jobs, now, deadline=float("inf")):
             continue
         if limit and row["id"] not in waiting and queue.fresh(row, now):
             continue
-        for order, due, url in routes(row, now, health["latestReport"]):
+        choices = first_measurement(row, health, now, deadline)
+        if choices is None:
+            choices = routes(row, now, health["latestReport"])
+        for order, due, url in choices:
+            if (url and url.endswith("/check") and row["id"] not in waiting
+                    and (len(waiting) >= health["newLimit"] or waiting and health["consecutiveThrottles"])
+                    and not any(h.get("status") == 200 and h["response"].get("path") == url
+                                for h in row.get("checkHistory", []))):
+                continue
             if due <= now:
                 quality = queue.score(row)[:2] if not row.get("checkHistory") else (0, 0)
                 options.append((order, quality, due, row["id"], url, row))

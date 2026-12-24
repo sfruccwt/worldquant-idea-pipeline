@@ -578,7 +578,11 @@ def simulation_history(account):
                 break
     if any(row['author'] != account for row in past):
         raise RuntimeError('BRAIN account differs from the simulation history')
-    recent = research.account(full=cutoff is None, cutoff=cutoff)
+    if HERE.name.startswith('alpha-idea-v5-r2-A-'):
+        from brain_idea_trial import refresh_history
+        recent = refresh_history(HERE, research, account, cutoff)
+    else:
+        recent = research.account(full=cutoff is None, cutoff=cutoff)
     if any(row['author'] != account for row in recent.values()):
         raise RuntimeError('BRAIN account differs from the simulation history')
     details = {}
@@ -629,12 +633,13 @@ def run(batch=None):
                 for name in input_names(r['regular']['code'])}
     history = {research.actual_key(row): row['id'] for row in account_details.values()}
     if independent:
-        for key, job_id in check_settlements(HERE, research, account_details).items():
-            history[key] = job_id
+        settled = check_settlements(HERE, research, account_details)
+        history.update(settled)
     search = None
     if independent and (HERE / 'research-plan.json').is_file():
         from brain_idea_search import Search
-        search = Search(HERE, research, account_details, load('research-plan.json', {}))
+        sources = {k: r for k, r in account_details.items() if research.actual_key(r) not in settled}
+        search = Search(HERE, research, sources, load('research-plan.json', {}))
         search.seen.update(history)
     waiting_parents = load('checkpoint.json', {}).get('waitingParents', [])
     global PREVIOUS_REVIEWS

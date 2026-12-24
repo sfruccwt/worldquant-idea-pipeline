@@ -23,16 +23,47 @@ def settled_requests(folder, research):
     return blocked
 
 
+def request_second(entry):
+    # Account creation times have second precision. Include the original partial second.
+    return datetime.fromisoformat(entry["requestStartedAt"]).replace(microsecond=0)
+
+
+def refresh_history(folder, research, account, cutoff):
+    """Refresh from the original request in case a record appears with an older timestamp."""
+    from brain_consultant import ET
+    blocked = settled_requests(folder, research)
+    if not blocked:
+        return research.account(full=cutoff is None, cutoff=cutoff)
+    start = min(request_second(entry) for entry in blocked.values())
+    if cutoff:
+        prior = datetime.fromisoformat(cutoff)
+        cutoff = min(start, prior).astimezone(ET).isoformat(timespec="seconds")
+    recent = research.account(full=cutoff is None, cutoff=cutoff)
+    if any(row["author"] != account for row in recent.values()):
+        raise RuntimeError("Account mismatch in settlement review")
+    dates = {k: datetime.fromisoformat(r["dateCreated"]) for k, r in recent.items()}
+    visible = sorted(k for k, stamp in dates.items() if stamp >= start)
+    # A visible match may still lack IS results and so be absent from simulation_history.
+    matching = [recent[k] for k in visible if research.actual_key(recent[k]) in blocked]
+    write(folder / "settlement-window.json", dict(at=research.now(), requestedFrom=cutoff,
+          start=start.isoformat(), liveRows=len(dates), visibleIds=visible, matchedRecords=matching,
+          earliest=min(dates.values()).isoformat() if dates else None,
+          latest=max(dates.values()).isoformat() if dates else None))
+    return recent
+
+
 def check_settlements(folder, research, details):
     """Read late arrivals against the refreshed account. They stay with their original trial."""
     blocked = settled_requests(folder, research)
     if not blocked:
         return {}
     matches = {k: [] for k in blocked}
-    for item in details.values():
+    rows = dict(details)
+    window = read(folder / "settlement-window.json", {})
+    rows.update({r["id"]: r for r in window.get("matchedRecords", [])})
+    for item in rows.values():
         key = research.actual_key(item)
-        if key in blocked and datetime.fromisoformat(item["dateCreated"]) >= datetime.fromisoformat(
-                blocked[key]["requestStartedAt"]):
+        if key in blocked and datetime.fromisoformat(item["dateCreated"]) >= request_second(blocked[key]):
             matches[key].append(item["id"])
     report = [dict(ticket=entry["ticket"], job=entry["job"], matches=sorted(matches[key]),
                    replayAllowed=False, countsTowardAdditions=False) for key, entry in blocked.items()]
