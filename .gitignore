@@ -83,6 +83,9 @@
 !/run/ml_innovation.py
 !/run/test_innovation.py
 !/docs/同档内的独立选股收益.md
+!/run/ml_revisions.py
+!/run/test_revisions.py
+!/docs/怎样区分预期修正后的延续和反转.md
 !/run/ml_path.py
 !/run/test_path.py
 !/docs/学习持有期内哪几天的收益.md
