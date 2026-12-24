@@ -28,7 +28,15 @@ def learned_note(note, frame, meta):
     note.update(model=meta, fixedComparison=dict(development=dev, validation=val, total=fit))
     name = note["sources"][0]["alpha"]
     target = "成交均价涨幅的行业内排名"
-    if meta.get("algorithm") == "size_tail":
+    if meta.get("algorithm") == "matched_stocks":
+        target = "期末与期初收盘价比值的百分位" if meta["target"]=="percentile" else "成交均价涨幅的行业内排名"
+        signal = (meta["features"]+"与"+meta["state"]+"的居中排名乘积" if meta["mode"]=="interaction"
+                  else meta["linear"]+"的居中排名")
+        logic = ("先按三日收盘偏离、期权隐含波动率差和经营现金流收益率的居中排名之和分十档。"
+                 f"用{signal}相对档内均值的差，按最近 {meta['window']} 行的历史个股预测误差估计斜率，修正起始分数，")
+        fixed_rule = "三项排名等权直接相加"
+        note["comparisonType"] = "matched_stocks"
+    elif meta.get("algorithm") == "size_tail":
         is_tail = meta["mode"]=="tails"
         target = "复合收益进入市值档前后各两成的方向" if is_tail else "复合收益在市值档内的排名"
         if meta.get("fit")=="gradient":

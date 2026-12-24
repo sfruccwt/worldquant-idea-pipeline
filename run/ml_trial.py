@@ -7,13 +7,25 @@ import time
 from discovery_book import bank, ev, history, key, read, save
 from discovery_search import detail_key
 from discovery_session import Session, client, connected, epoch, retry, route_attempts
-from ml_tail import proposals
+from ml_within import proposals
 from ml_comparison import paired_report
 
 
-def pace_check(job, step, stamp):
+def pace_check(job, step, stamp, deadline=None):
     """Collect both asynchronous receipts as soon as they can be evaluated together."""
     stage = job.get("stage")
+    if stage == "prod_overlap" and step in ("prod","check") and "confirmProd" not in job:
+        # Only a full, explicitly passing check can clear an excessive direct value.
+        last = job["checks"][-1]
+        direct = next((r for r in reversed(job["checks"]) if ev.value_of(job["alpha"], ev.PROD, r) is not None), None)
+        if last["status"] == 200 and direct:
+            due = max(stamp+30, epoch(direct["at"])+210)
+            if deadline is not None:
+                due = min(due, deadline-25)
+            due = max(due, stamp+max(30, retry(last)), epoch(direct["at"])+retry(direct))
+            if deadline is None or due < deadline-2:
+                job.update(stage="check", confirmProd=direct["at"], due=due)
+        return
     if step not in ("check","prod") or stage not in ("check","prod"):
         return
     last = job["checks"][-1]
@@ -180,7 +192,7 @@ class PanelTrial(Session):
         n = len(job.get("checks", []))
         super().review(job)
         if len(job.get("checks", [])) > n:
-            pace_check(job, step, time.time())
+            pace_check(job, step, time.time(), self.end)
 
 
 def main(folder):
