@@ -65,6 +65,7 @@
 !/run/ml_listed.py
 !/run/test_listed.py
 !/docs/在较小股票池学习公司与交易信息.md
+!/docs/逐项核对异组报价的覆盖和分母.md
 !/run/ml_issuer.py
 !/run/test_issuer.py
 !/docs/借券条件相似时另一批股票的期权报价.md

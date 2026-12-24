@@ -11,21 +11,33 @@ def borrowing_inputs():
     }
 
 
-def cross_issuer_code(field,mode,h=5,w=378,tenor=30,length=10):
-    if mode not in ("other","fixed","direct","own","start"):
+def cross_issuer_code(field,mode,h=5,w=378,tenor=30,length=10,observed=False):
+    if mode not in ("other","fixed","direct","own","start","coverage"):
         raise ValueError(mode)
     rows=[f"locationval = rank(ts_mean(vec_avg({field}), {length}))",
-          'bucketval = bucket(locationval, buckets="0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9")',
-          "sideval = group_rank(cap, bucketval) > 0.5",
-          f"ownquote = rank(ts_backfill(implied_volatility_call_{tenor} - implied_volatility_put_{tenor}, 5)) - 0.5",
-          "upperval = group_mean(if_else(sideval, ownquote, NaN), 1, bucketval)",
-          "lowerval = group_mean(if_else(sideval, NaN, ownquote), 1, bucketval)",
-          "oppositeval = if_else(sideval, lowerval, upperval)",
-          "pressval = rank(ts_mean(vwap / close, 3)) - 0.5",
-          "revisedval = add(rank(ts_delta(anl4_afv4_eps_mean, 63) / close) - 0.5, 0, filter=true)",
-          "supplymask = 0 * add(locationval, ownquote, oppositeval, pressval, rank(cap))",
-          "startval = 0.008 * (pressval + 0.5 * revisedval) + supplymask"]
-    if mode=="start":
+          f"ownquote = rank(ts_backfill(implied_volatility_call_{tenor} - implied_volatility_put_{tenor}, 5)) - 0.5"]
+    if mode=="coverage":
+        mask="0 * add(locationval, ownquote, pressval, rank(cap))"
+    else:
+        rows[1:1]=['bucketval = bucket(locationval, buckets="0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9")',
+                     "sideval = group_rank(cap, bucketval) > 0.5"]
+        if observed:
+            rows.extend(["quotefill = add(ownquote, 0, filter=true)",
+                         "hasquote = if_else(is_nan(ownquote), 0, 1)",
+                         "largemask = if_else(sideval, hasquote, 0)",
+                         "smallmask = hasquote - largemask",
+                         "upperval = group_mean(largemask * quotefill, 1, bucketval) / group_mean(largemask, 1, bucketval)",
+                         "lowerval = group_mean(smallmask * quotefill, 1, bucketval) / group_mean(smallmask, 1, bucketval)"])
+        else:
+            rows.extend(["upperval = group_mean(if_else(sideval, ownquote, NaN), 1, bucketval)",
+                         "lowerval = group_mean(if_else(sideval, NaN, ownquote), 1, bucketval)"])
+        rows.append("oppositeval = if_else(sideval, lowerval, upperval)")
+        mask="0 * add(locationval, ownquote, oppositeval, pressval, rank(cap))"
+    rows.extend(["pressval = rank(ts_mean(vwap / close, 3)) - 0.5",
+                 "revisedval = add(rank(ts_delta(anl4_afv4_eps_mean, 63) / close) - 0.5, 0, filter=true)",
+                 f"supplymask = {mask}",
+                 "startval = 0.008 * (pressval + 0.5 * revisedval) + supplymask"])
+    if mode in ("start","coverage"):
         return ";\n".join(rows+["startval"])
     if mode=="direct":
         term="0.5 - locationval"
@@ -66,3 +78,23 @@ def issuer_contrasts(columns):
             a,b=k+"_other",k+"_"+suffix
             if a in columns and b in columns:
                 yield a,b
+
+
+def observed_inputs():
+    data=borrowing_inputs()
+    return {"feepeer":data["rate"],"usepeer":data["use"]}
+
+
+def observed_arms():
+    return [dict(arm=k+"_"+mode,characteristic=name,request=cross_request(field,mode,observed=True))
+            for k,(field,name) in observed_inputs().items()
+            for mode in ("coverage","start","other","fixed","direct","own")]
+
+
+def observed_contrasts(columns):
+    for k in observed_inputs():
+        for a,b in (("start","coverage"),("other","fixed"),("other","direct"),
+                    ("other","own"),("other","start")):
+            x,y=k+"_"+a,k+"_"+b
+            if x in columns and y in columns:
+                yield x,y

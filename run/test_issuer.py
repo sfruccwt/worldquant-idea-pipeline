@@ -5,7 +5,8 @@ import pandas as pd
 
 from brain_formula_preflight import operator_count
 from discovery_search import detail_key
-from ml_issuer import borrowing_inputs, cross_issuer_code, issuer_arms, issuer_contrasts
+from ml_issuer import (borrowing_inputs, cross_issuer_code, issuer_arms, issuer_contrasts,
+                       observed_arms, observed_contrasts)
 from test_slopes import rank
 
 
@@ -20,11 +21,12 @@ def simulated():
     return d
 
 
-def parse(code,d):
+def parse(code,d,exclude_missing=False):
     def mean(x,w,g):
         if type(g) is int:
             return x.fillna(0).mul(0).add(x.mean(axis=1),axis=0)
-        return pd.DataFrame([x.iloc[i].groupby(g.iloc[i]).transform("mean") for i in range(len(x))])
+        values=pd.DataFrame([x.iloc[i].groupby(g.iloc[i]).transform("mean") for i in range(len(x))])
+        return values.where(x.notna()) if exclude_missing else values
     def by_group(x,g):
         def calc(i):
             local=x.iloc[i].groupby(g.iloc[i])
@@ -32,7 +34,7 @@ def parse(code,d):
         return pd.DataFrame([calc(i) for i in range(len(x))])
     def add(*xs,filter=False):
         return sum(x.fillna(0) if filter and hasattr(x,"fillna") else x for x in xs)
-    env=dict(d,market=0,vec_avg=lambda x:x,group_mean=mean,rank=rank,NaN=np.nan,true=True,
+    env=dict(d,market=0,is_nan=np.isnan,vec_avg=lambda x:x,group_mean=mean,rank=rank,NaN=np.nan,true=True,
              bucket=lambda x,buckets:sum((x>=float(t)).astype(float) for t in buckets.split(",")).where(x.notna()),
              group_rank=by_group,add=add,ts_delta=lambda x,h:x.diff(h),
              ts_mean=lambda x,h:x.rolling(h,min_periods=1).mean(),ts_delay=lambda x,h:x.shift(h),
@@ -102,3 +104,52 @@ class IssuerTests(unittest.TestCase):
         for j in batch:
             self.assertLessEqual(operator_count(j["request"]["regular"]),64)
             self.assertEqual(j["request"]["settings"],batch[0]["request"]["settings"])
+
+    def test_nonmissing_counts(self):
+        d=simulated()
+        t,h,w=99,5,22
+        field="mean_loan_rate"
+        old,env=parse(cross_issuer_code(field,"other",w=w),d)
+        actual,new=parse(cross_issuer_code(field,"other",w=w,observed=True),d)
+        np.testing.assert_allclose(new["oppositeval"],env["oppositeval"],atol=1.e-12)
+        self.assertTrue((new["hasquote"]==0).any().any())
+        np.testing.assert_allclose(actual.iloc[t],old.iloc[t],atol=1.e-12)
+        clean,_=parse(cross_issuer_code(field,"coverage",observed=True),d)
+        np.testing.assert_allclose(clean.iloc[t],env["startval"].iloc[t],atol=1.e-12)
+        other,x,_,_=reference(d,t,h)
+        np.testing.assert_allclose(other,new["oppositeval"].iloc[t],atol=1.e-12)
+        np.testing.assert_allclose(x,new["sourceval"].iloc[t],atol=1.e-12)
+
+    def test_empty_half(self):
+        d=simulated()
+        k="implied_volatility_put_30"
+        d[k]=d[k].mask(d["cap"].rank(axis=1,pct=True)>.3)
+        d["cap"]=pd.DataFrame(np.tile(np.arange(d[k].shape[1])+1,(len(d[k]),1)))
+        d[k].iloc[:,45:]=np.nan
+        _,env=parse(cross_issuer_code("mean_loan_rate","start",observed=True),d)
+        self.assertTrue(env["oppositeval"].iloc[-1].isna().any())
+        self.assertTrue(env["startval"].iloc[-1][env["oppositeval"].iloc[-1].isna()].isna().all())
+
+    def test_diagnostic_arms(self):
+        rows=observed_arms()
+        self.assertEqual(len({detail_key(x["request"]) for x in rows}),12)
+        self.assertEqual(len(list(observed_contrasts([x["arm"] for x in rows]))),10)
+        for x in rows:
+            code=x["request"]["regular"]
+            self.assertLessEqual(operator_count(code),64)
+            self.assertNotIn("NaN",code)
+            if x["arm"].endswith("_coverage"):
+                self.assertNotIn("oppositeval",code)
+            else:
+                self.assertIn("group_mean(smallmask, 1, bucketval)",code)
+                self.assertIn("group_mean(largemask, 1, bucketval)",code)
+
+    def test_missing_input_and_missing_output(self):
+        d=simulated()
+        field="mean_loan_rate"
+        old,_=parse(cross_issuer_code(field,"start"),d,exclude_missing=True)
+        corrected,_=parse(cross_issuer_code(field,"start",observed=True),d,exclude_missing=True)
+        reference,_=parse(cross_issuer_code(field,"start"),d)
+        self.assertTrue(old.isna().all().all())
+        self.assertGreater(int(corrected.notna().sum().sum()),100)
+        np.testing.assert_allclose(corrected,reference,atol=1.e-12)

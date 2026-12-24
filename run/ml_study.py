@@ -20,7 +20,7 @@ from ml_panel import arms as panel_arms
 from ml_shape import arms as shape_arms, contrasts, direction_arms, direction_contrasts
 from ml_attribution import spread_stats
 from ml_separate import separate_arms, separate_contrasts
-from ml_issuer import issuer_arms, issuer_contrasts
+from ml_issuer import issuer_arms, issuer_contrasts, observed_arms, observed_contrasts
 
 
 def development(reply):
@@ -58,7 +58,8 @@ def compare(curves):
                      ("conditional", "additive"), ("fixedConditional", "fixedAdditive"),
                      ("interaction", "linear"), ("interaction", "reversal"),
                      ("interaction", "dislocation"), ("linear", "reversal"), ("linear", "dislocation"),
-                     *issuer_contrasts(section.columns), *separate_contrasts(section.columns),
+                     *observed_contrasts(section.columns), *issuer_contrasts(section.columns),
+                     *separate_contrasts(section.columns),
                      *replicate_contrasts(section.columns), *branch_contrasts(section.columns), *between_contrasts(section.columns),
                      *contrasts(section.columns), *direction_contrasts(section.columns)]:
             if a in section and b in section:
@@ -78,7 +79,7 @@ class Study(Session):
         self.observe_cycle = observe_cycle
         self.followup = []
         self.next_observation = 0
-        if method not in ("python", "panel", "shape", "direction", "between", "branch", "replication", "separate", "issuer"):
+        if method not in ("python", "panel", "shape", "direction", "between", "branch", "replication", "separate", "issuer", "observed"):
             raise ValueError("Unknown study")
         prior = read(folder / "design.json")
         if prior and prior.get("method", "python") != method:
@@ -138,7 +139,8 @@ class Study(Session):
         done = {detail_key(j["request"]) for j in self.jobs if j["state"] != "withdrawn"}
         prior = {}
         paired = {"direction":direction_arms, "between":between_arms, "branch":branch_arms,
-                  "separate":separate_arms, "issuer":issuer_arms}
+                  "separate":separate_arms, "issuer":issuer_arms,
+                  "observed":observed_arms}
         if self.method == "replication":
             paired[self.method] = lambda: replicate_arms(regions)
         if self.method in paired:
