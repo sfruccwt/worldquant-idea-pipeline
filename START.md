@@ -7,6 +7,7 @@ python -B -X utf8 pipelines/theme/tests/test_theme_c.py
 python -B -X utf8 pipelines/theme/tests/test_theme_c_session.py
 python -B -X utf8 pipelines/theme/tests/test_queued_review.py
 python -B -X utf8 pipelines/theme/tests/test_c_local_review.py
+python -B -X utf8 pipelines/theme/tests/test_c_held_queue.py
 ```
 
 主管线发布时开始计时。
@@ -38,6 +39,8 @@ python -B -X utf8 pipelines/theme/run/theme_c_session.py $round
 模拟质量和目标通过后，[顾问检查](run/theme_c_queued_review.py)和对照读取分别按[平台退避](run/theme_c_review_reads.py)推进。核查 `review-reads.json` 中的操作时点和 `review-blockers.json` 中的缺口。按同一候选的 `completedAt`、`firstAdvisorAt`、`platformReadyAt`、`allCurvesReadAt` 和 `admission.at` 记录实际耗时。
 
 若 `review-blockers.json` 中出现 `coexistence`，本地已有共同日盈亏和当期名单足以确认冲突。该候选暂缓后续顾问查询，保留当前阶段、对照 ID、共同日数、相关系数与例外判据。名单变化后重新判断，冲突解除时按已有退避继续。缺曲线、共同日不足或证据不完整时沿用原核查。实际入库仍在共用锁内按当期全名单逐对复算。
+
+待核候选全部暂缓、没有顾问或曲线任务需要推进时，停发前仍可读取字段和账号历史来准备候补。重启后先核验当前账号，再按当期名单恢复本地曲线和冲突判断。
 
 到 drain 停发。已结清模拟和待入库时关闭工作页。end 后剩余的明确受理模拟继续按原路径对账。遇到 STOP 立即进入收尾，断点中的未知受理继续以原命令回执核对。确认 `checkpoint.json` 的在途为空、`browser-cleanup.json` 已关闭和 `products-preview.json` 已核账后交回。
 

@@ -569,7 +569,12 @@ class Session:
                     return True
             if not self.pending():
                 self.research_request()
-        self.queued_review.work()
+        reviewed = self.queued_review.work()
+        if not reviewed and self.clock() < self.drain:
+            pending = self.pending()
+            if pending and all(self.queued_review.waiting.get(j["alpha"], {}).get("coexistence")
+                               for j in pending):
+                self.research_request()
         return True
 
     def run(self):

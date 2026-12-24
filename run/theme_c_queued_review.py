@@ -52,7 +52,7 @@ class QueuedReview:
         manifest = read(session.reserve.root / config["manifest"]) if config.get("manifest") else {}
         self.archive = ReferenceArchive(session.reserve.root, (manifest or {}).get("entries", {}))
 
-    def curve(self, alpha):
+    def curve(self, alpha, *, current_reference=False):
         if alpha not in self.curves:
             job = next((job for job in self.session.jobs if job.get("alpha") == alpha), None)
             paths = [self.folder / "daily-pnl" / f"{alpha}.json"]
@@ -66,7 +66,8 @@ class QueuedReview:
                 if job is None or instant(metadata["receiptAt"]) >= instant(job["completedAt"]):
                     self.curves[alpha] = curve
                     break
-            if alpha not in self.curves and job is None and alpha in self.reference_ids:
+            if (alpha not in self.curves and job is None
+                    and (current_reference or alpha in self.reference_ids)):
                 curve = self.archive.load(alpha)
                 if curve:
                     self.curves[alpha] = curve
@@ -141,7 +142,8 @@ class QueuedReview:
                 published = (r for r in submitted
                              if r.get("dateSubmitted") and instant(r["dateSubmitted"]) <= roster_at)
                 self.screened[alpha] = known_conflict(
-                    detail, (("reserve", reserve), ("submitted", published)), self.curve)
+                    detail, (("reserve", reserve), ("submitted", published)),
+                    lambda a: self.curve(a, current_reference=True))
             if self.screened[alpha]:
                 result[alpha] = self.screened[alpha]
         return result
@@ -239,16 +241,20 @@ class QueuedReview:
     def work(self):
         s = self.session
         pending = s.pending()
+        live = [j for j in s.live() if j["role"] == "candidate"]
+        if not pending and (not live or s.clock() >= s.drain):
+            self.remember_waiting({})
+            return False
+        s.verify_account("admit" if pending else "study")
         conflicts = self.local_conflicts(pending)
         waiting = {j["alpha"]: dict(stage=j["stage"], coexistence=conflicts[j["alpha"]])
                    for j in pending if j["alpha"] in conflicts}
         pending = [j for j in pending if j["alpha"] not in conflicts]
-        relevant = pending + [j for j in s.live() if j["role"] == "candidate"]
+        relevant = pending + live
         if not relevant or (not pending and s.clock() >= s.drain):
             self.remember_waiting(waiting)
             return False
         action = "admit" if pending else "study"
-        s.verify_account(action)
         stage_to_route = {"prepare": "check", "check": "check", "prod": "prod"}
         by_alpha = {j["alpha"]: j for j in pending}
         checks = {Read(stage_to_route[j["stage"]], j["alpha"]):
