@@ -201,12 +201,13 @@ def listed_ratio(x):
     return float(x.mean()*np.sqrt(252)/sigma) if sigma>0 else 0.
 
 
-def listed_select(base,labels,train):
+def listed_select(base,labels,train,pairs=None):
     X=base["X"]
     y=base["dates"][2:].year
     selected={}
     records={}
-    for family,columns in listed_pairs().items():
+    grid=listed_pairs() if pairs is None else pairs
+    for family,columns in grid.items():
         tests={}
         for first,second in columns:
             if first not in X or second not in X:
@@ -273,10 +274,13 @@ def listed_validate(base,labels,valid,records,selected):
 
 
 def study_listed(reader):
-    base=listed_inputs(reader)
+    return listed_report(reader,listed_inputs(reader))
+
+
+def listed_report(reader,base,pairs=None):
     train,valid=listed_periods(base)
     y=listed_target(base)
-    records,winners=listed_select(base,y,train)
+    records,winners=listed_select(base,y,train,pairs)
     profiles,stats,months=listed_validate(base,y,valid,records,winners)
     return dict(region=reader.region,universe=reader.universe,small=base["smallName"],
                 group=base["group"],groupCoverage=base["groupCoverage"],fieldReads=reader.evidence,
@@ -286,3 +290,74 @@ def study_listed(reader):
                 firstValid=str(base["dates"][:-2][valid][0].date()),
                 lastValid=str(base["dates"][2:][valid][-1].date()),
                 stats=stats,byMonth=months)
+
+
+def trading_fields(region):
+    return [listed_markets()[region][0],"returns","close","volume","vwap","cap","industry","sector"]
+
+
+def trading_pairs():
+    return dict(
+        trading=listed_pairs()["trading"],
+        risk=[("stability","pressure"),("stability","reversal"),
+              ("stability","quiet"),("stability","momentum")],
+        scale=[("smallcap","pressure"),("smallcap","quiet"),
+               ("smallcap","stability"),("smallcap","momentum")])
+
+
+def trading_calendar(reader):
+    """Remove only rows on which nobody in the current universe can trade."""
+    names=trading_fields(reader.region)
+    if set(reader.frames)!=set(names):
+        raise ValueError("Use the eight registered histories")
+    r=reader.frames["returns"]
+    dates=pd.to_datetime(r.index).tz_localize(None)
+    if (not dates.is_monotonic_increasing or dates.has_duplicates or dates[0]<pd.Timestamp("2014-01-01")
+            or dates[-1]>=pd.Timestamp("2023-01-01")):
+        raise ValueError("Development calendar only")
+    def table(k):
+        return reader.frames[k].reindex(index=r.index,columns=r.columns)
+    c=table("close")
+    v=table("volume")
+    active=table(reader.universe).eq(1)&np.isfinite(r)&np.isfinite(c)&np.isfinite(v)&c.gt(0)&v.gt(0)
+    count=active.fillna(False).sum(axis=1).to_numpy(dtype=int)
+    keep=count>0
+    if not keep.any():
+        raise ValueError("No trade dates")
+    filtered=ListedPanel(reader.brain,reader.region)
+    filtered.evidence=reader.evidence
+    filtered.frames={k:table(k).loc[keep] for k in names}
+    excluded={str(y):int(((dates.year==y)&~keep).sum()) for y in sorted(set(dates.year))}
+    data=dict(rows=len(r),retained=int(keep.sum()),removed=int((~keep).sum()),
+              byYear=excluded,minimum=int(count[keep].min()),median=float(np.median(count[keep])))
+    return filtered,data
+
+
+def trading_inputs(reader):
+    kept,calendar=trading_calendar(reader)
+    base=listed_inputs(kept)
+    mask=base["active"]
+    early=base["dates"]<pd.Timestamp("2019-01-01")
+    den=max(1,mask[early].sum())
+    def add(k,z):
+        valid=mask&np.isfinite(z)
+        share=float(valid[early].sum()/den)
+        base["coverage"][k]=share
+        if share>=.20:
+            base["X"][k]=centered_rank(z,valid)
+    r=base["r"]
+    squared=r*r
+    add("stability",-(squared+19*previous(squared,1,19)))
+    size=kept.frames["cap"].to_numpy(dtype=np.float32,na_value=np.nan)
+    add("smallcap",-size)
+    calendar["afterWarmup"]=len(mask)-64
+    calendar["investable"]=int(mask.any(axis=1).sum())
+    calendar["smaller"]=int(base["small"].any(axis=1).sum())
+    return base,calendar
+
+
+def study_trading_days(reader):
+    base,calendar=trading_inputs(reader)
+    result=listed_report(reader,base,trading_pairs())
+    result["calendar"]=calendar
+    return result

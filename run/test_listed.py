@@ -5,7 +5,8 @@ import unittest
 import numpy as np
 import pandas as pd
 from ml_listed import (ListedPanel, listed_fit, listed_inputs, listed_target, listed_weights,
-                       listed_periods, listed_select, listed_pairs, requested_columns, study_listed)
+                       listed_periods, listed_select, listed_pairs, requested_columns, study_listed,
+                       trading_calendar, trading_fields, trading_inputs, trading_pairs, study_trading_days)
 
 
 class LocalMarket:
@@ -121,6 +122,72 @@ class ListedTests(unittest.TestCase):
         self.assertEqual(len(result["byMonth"]["data"]),48)
         self.assertEqual(len(result["stats"]),42)
         json.dumps(result,allow_nan=False)
+
+
+class TradingCalendarTests(unittest.TestCase):
+    @staticmethod
+    def panel():
+        r=ListedPanel(LocalMarket(),"TWN")
+        for name in trading_fields("TWN"):
+            r.read(name)
+        return r
+
+    def test_same_calendar_for_all_columns(self):
+        r=self.panel()
+        origin=r.frames["returns"]
+        r.frames["TOP500"].iloc[50,:]=False
+        r.frames["volume"].iloc[172,:]=0
+        r.frames["returns"].iloc[182,:]=np.nan
+        r.frames["close"].iloc[240,:]=np.nan
+        r.frames["volume"].iloc[310,1:]=0
+        r.frames["TOP500"].iloc[310,0]=True
+        r.frames["volume"].iloc[400,4]=0
+        history,rows=trading_calendar(r)
+        expected=origin.index.delete([50,172,182,240])
+        self.assertEqual(rows["removed"],4)
+        self.assertEqual(sum(rows["byYear"].values()),4)
+        self.assertEqual(rows["minimum"],1)
+        self.assertTrue(all(x.index.equals(expected) for x in history.frames.values()))
+        self.assertEqual(len(origin),rows["rows"])
+        self.assertIn(origin.index[310],expected)
+        b,_=trading_inputs(r)
+        self.assertEqual(b["smallName"],"turnover_proxy")
+        self.assertFalse(b["active"][b["dates"].get_loc(origin.index[400]),4])
+        self.assertEqual(len(b["X"]),6)
+
+    def test_delay_counts_tradable_days(self):
+        r=self.panel()
+        loc=950
+        r.frames["volume"].iloc[loc+1,:]=0.
+        r.frames["TOP500"].iloc[loc+4,:]=False
+        b,rows=trading_inputs(r)
+        self.assertEqual(rows["removed"],2)
+        self.assertEqual(r.frames["volume"].index[loc+8],b["dates"][loc+6])
+        self.assertEqual(r.frames["volume"].index[loc+3],b["dates"][loc+2])
+        source=r.frames["returns"]
+        y,mask=listed_target(b)
+        active=b["active"][loc+6]
+        self.assertTrue(np.array_equal(mask[loc],active&b["active"][loc]))
+        gain=source.iloc[[loc+3,loc+5,loc+6,loc+7,loc+8]].sum(axis=0)
+        ranks=gain.where(active).rank(pct=True)
+        expected=(ranks-ranks.groupby(b["codes"][loc+6]).transform("mean")).fillna(0)
+        np.testing.assert_allclose(y[loc],expected,atol=1.e-6)
+
+    def test_eight_inputs_and_original_controls(self):
+        r=self.panel()
+        q=study_trading_days(r)
+        json.dumps(q,allow_nan=False)
+        self.assertEqual(q["calendar"]["removed"],0)
+        self.assertEqual(set(q["training"]),set(trading_pairs()))
+        self.assertEqual(trading_pairs()["trading"],listed_pairs()["trading"])
+        self.assertTrue(all(len(g)==4 for g in q["training"].values()))
+        self.assertEqual(len(q["byMonth"]["data"]),48)
+        self.assertEqual(q["small"],"turnover_proxy")
+        r.frames["returns"].loc[pd.Timestamp("2023-01-01")]=0.
+        with self.assertRaises(ValueError):
+            trading_calendar(r)
+        with self.assertRaises(ValueError):
+            trading_calendar(make_reader())
 
 
 if __name__=="__main__":

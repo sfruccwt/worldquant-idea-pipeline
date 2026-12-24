@@ -61,6 +61,7 @@
 !/run/ml_news.py
 !/run/test_news.py
 !/docs/公司信息与未来十日强弱股.md
+!/docs/按可交易日学习价格压力与成交状态.md
 !/run/ml_listed.py
 !/run/test_listed.py
 !/docs/在较小股票池学习公司与交易信息.md
