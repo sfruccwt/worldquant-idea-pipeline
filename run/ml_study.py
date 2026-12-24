@@ -11,7 +11,9 @@ from discovery_runtime import authorize, wq_runtime
 from discovery_book import ev, history, key, now, read, save
 from discovery_search import detail_key
 from discovery_session import Session, client, connected, epoch, retry
+from ml_branch import arms as branch_arms, contrasts as branch_contrasts
 from ml_between import arms as between_arms, contrasts as between_contrasts
+from ml_markets import read_scope
 from ml_models import arms as python_arms
 from ml_panel import arms as panel_arms
 from ml_shape import arms as shape_arms, contrasts, direction_arms, direction_contrasts
@@ -53,7 +55,8 @@ def compare(curves):
                      ("conditional", "additive"), ("fixedConditional", "fixedAdditive"),
                      ("interaction", "linear"), ("interaction", "reversal"),
                      ("interaction", "dislocation"), ("linear", "reversal"), ("linear", "dislocation"),
-                     *between_contrasts(section.columns), *contrasts(section.columns), *direction_contrasts(section.columns)]:
+                     *branch_contrasts(section.columns), *between_contrasts(section.columns),
+                     *contrasts(section.columns), *direction_contrasts(section.columns)]:
             if a in section and b in section:
                 delta = section[a] - section[b]
                 weeks = delta.resample("W-FRI").sum(min_count=1).dropna()
@@ -71,7 +74,7 @@ class Study(Session):
         self.observe_cycle = observe_cycle
         self.followup = []
         self.next_observation = 0
-        if method not in ("python", "panel", "shape", "direction", "between"):
+        if method not in ("python", "panel", "shape", "direction", "between", "branch"):
             raise ValueError("Unknown study")
         prior = read(folder / "design.json")
         if prior and prior.get("method", "python") != method:
@@ -114,11 +117,14 @@ class Study(Session):
     def prepare(self):
         owner = self.startup_get("/users/self")["body"]["id"]
         self.record = history(self.folder, self.startup_get, owner)
+        if self.method == "branch":
+            read_scope(self.folder, self.binding, self.allowed, client.api)
         known = {key(d) for d in self.record["rows"]}
         done = {detail_key(j["request"]) for j in self.jobs if j["state"] != "withdrawn"}
         prior = {}
-        if self.method in ("direction","between"):
-            batch = direction_arms() if self.method == "direction" else between_arms()
+        paired = {"direction":direction_arms, "between":between_arms, "branch":branch_arms}
+        if self.method in paired:
+            batch = paired[self.method]()
             if self.method == "between" and self.observe_cycle:
                 self.prepare_followup(owner)
             existing = {key(d):d for d in self.record["rows"]

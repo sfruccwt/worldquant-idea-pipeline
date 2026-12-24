@@ -14,6 +14,20 @@ from ml_trial import PanelTrial, pace_check
 
 
 class ProductionTests(unittest.TestCase):
+    def test_direct_read_spacing_after_slow_response(self):
+        at="2026-01-01T00:00:00+00:00"
+        from discovery_session import epoch
+        stamp=epoch(at)
+        check=dict(path="/alphas/X/check",status=200,at=at,body={"is":{"checks":[{"name":"PROD_CORRELATION","result":"PENDING"}]}})
+        item=dict(alpha="X",stage="prod",checks=[check])
+        for elapsed,gap in ((0,480),(480,120),(600,120),(720,180)):
+            item["checks"].append(dict(path="/alphas/X/correlations/prod",at=at,status=200,body=None))
+            pace_check(item,"prod",stamp+elapsed)
+            self.assertEqual(item["due"],stamp+elapsed+gap)
+        item["checks"][-1]["headers"]={"retry-after":"307"}
+        pace_check(item,"prod",stamp+900)
+        self.assertEqual(item["due"],stamp+1207)
+
     def test_library_and_controls(self):
         for family, first, second in families():
             for a in first:

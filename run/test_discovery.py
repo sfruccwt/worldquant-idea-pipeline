@@ -15,6 +15,63 @@ import pandas as pd
 
 
 class Tests(unittest.TestCase):
+    def test_capacity_uses_each_round_reservation(self):
+        from discovery_audit import check_capacity
+        def trial(cycle, slots):
+            return dict(cycle=cycle,folder="r"+str(cycle),slots=slots,version="sample",executor="temp")
+        line=dict(active=trial(2,3),history=[trial(1,4)])
+        with patch("discovery_audit.wq_runtime.load",return_value=dict(B=line)):
+            for run in [line["active"], *line["history"]]:
+                identity = {k:run[k] for k in ["cycle","version","executor"]}
+                folder = Path(run["folder"])
+                check_capacity(folder,identity,dict(peak=run["slots"]))
+                with self.assertRaises(AssertionError):
+                    check_capacity(folder,identity,dict(peak=run["slots"]+1))
+
+    def test_session_follows_the_active_quota_policy(self):
+        from discovery_runtime import wq_runtime
+        import json
+        import time
+        with tempfile.TemporaryDirectory() as tmp, patch.object(wq_runtime,"HOME",Path(tmp)), \
+             patch.object(wq_runtime,"OUT",Path(tmp)), patch.object(wq_runtime,"load",return_value={"B":{}}):
+            folder = Path(tmp)
+            (folder/"slot-allocation.json").write_text('{"slots":3}')
+            session = Session.__new__(Session)
+            session.folder = folder
+            session.trial = dict(slots=3)
+            q = dict(mode="credits",status="watching",remainingPercent=0,creditFloor=500,
+                     remainingCredits=501,validUntil=time.time()+60,weeklyReset=100,expectedWeeklyReset=100)
+            def check(limit,**changes):
+                session.paused=False
+                (folder/"quota.json").write_text(json.dumps(dict(q,**changes)))
+                self.assertEqual(session.guard(),limit)
+            check(3,mode="refill",remainingCredits=0)
+            check(0,mode="refill",validUntil=time.time()-1)
+            check(3)
+            check(0,remainingCredits=500)
+            check(0,weeklyReset=101)
+            check(0,status="paused")
+            check(0,validUntil=time.time()-2)
+            check(0,mode="weekly",remainingPercent=5)
+            check(3,mode="weekly",remainingPercent=6)
+            (folder/"STOP").touch()
+            check(0)
+
+    def test_first_direct_read_has_a_place_in_the_queue(self):
+        at = "2026-01-01T00:00:00+00:00"
+        start = epoch(at)
+        info = dict(stage="prod",ml=True,detail=dict(train=dict(sharpe=2,fitness=1.2)),completedAt=at)
+        old = dict(info,checks=[dict(status=200,at=at,path="/alphas/old/check"),
+                                dict(status=200,at=at,path="/alphas/old/correlations/prod")],due=start+60)
+        second = dict(info,checks=[dict(status=200,at=at,path="/alphas/new/check")],due=start+30)
+        self.assertIsNone(next_review([old,second],start+29))
+        self.assertIs(next_review([old,second],start+74),second)
+        old["checks"][-1].update(status=429,headers={"retry-after":"121"})
+        self.assertIsNone(next_review([old,second],start+120))
+        self.assertIs(next_review([old,second],start+121),second)
+        old.update(due=start+10)
+        self.assertIs(next_review([old,second],start+121),old)
+
     def test_generation(self):
         rng = np.random.default_rng(20261224)
         idx = pd.bdate_range("2014-01-01", "2022-12-30")

@@ -4,8 +4,17 @@ from pathlib import Path
 import sys
 
 from discovery_book import read, bank
+from discovery_runtime import wq_runtime
 import numpy as np
 import pandas as pd
+
+
+def check_capacity(folder, guard, checkpoint):
+    """Use the reservation recorded at publication, including rounds preceding a quota change."""
+    line = wq_runtime.load()["B"]
+    trial = next(t for t in [line.get("active"),*line["history"]] if t and t["folder"]==folder.name)
+    assert wq_runtime.binding(trial) == guard
+    assert 0 <= checkpoint["peak"] <= trial["slots"]
 
 
 def audit(folder):
@@ -15,7 +24,8 @@ def audit(folder):
     checkpoint = read(folder/"checkpoint.json")
     cleanup = read(folder/"browser-cleanup.json")
     assert cleanup["closed"] and not cleanup["remaining"] and not checkpoint["inflight"]
-    assert checkpoint["peak"] <= 4 and all(j["binding"] == guard for j in jobs)
+    check_capacity(folder, guard, checkpoint)
+    assert all(j["binding"] == guard for j in jobs)
     good = {j["alpha"]:j for j in jobs if j.get("admission",{}).get("status") == "admitted"}
     assert set(good) == set(notes)
     print(len(jobs), "jobs",Counter(j.get("stage",j["state"]) for j in jobs))

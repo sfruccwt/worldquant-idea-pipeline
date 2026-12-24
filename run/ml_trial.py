@@ -33,7 +33,8 @@ def pace_check(job, step, stamp):
         job.update(stage="check", due=max(target, stamp+max(30,retry(last))))
     elif stage == "prod" and direct:
         first = epoch(direct[0]["at"])
-        job["due"] = max(first+480, stamp+max(60,retry(last)))
+        interval = 120 if len(direct) < 4 else 180
+        job["due"] = max(first+480, stamp+max(interval,retry(last)))
     elif step != stage:
         job["due"] = max(job.get("due", 0), stamp+max(30,retry(last)))
 

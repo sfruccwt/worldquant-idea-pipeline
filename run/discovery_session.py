@@ -95,7 +95,7 @@ def next_review(jobs, stamp):
         nearest = 0 if j.get("ml") else j["nearest"][0]["r"]
         m = j["detail"]["train"]
         quality = min(m["sharpe"], 3.5) + .25*min(m["fitness"], 3) - 4*max(0, nearest-.48)
-        if attempts:
+        if attempts or (route == "prod" and route_attempts(j, "check")):
             return (0, j.get("due", 0), -quality, j["completedAt"])
         return (1 if route == "prod" else 2, 0, -quality, j["completedAt"])
 
@@ -148,13 +148,14 @@ class Session:
 
     def guard(self):
         line = wq_runtime.load()["B"]
-        q = read(wq_runtime.HOME / "quota.json")
-        if (line.get("hold") or (self.folder / "STOP").exists() or not q or
-                q.get("status") not in ("watching", "retrying") or q.get("remainingPercent", 0) <= 5 or
-                q["validUntil"] <= time.time()):
+        if line.get("hold") or (self.folder / "STOP").exists():
+            self.paused = True
+        try:
+            wq_runtime.quota("B")
+        except ValueError:
             self.paused = True
         allocation = read(self.folder / "slot-allocation.json")
-        return 0 if self.paused else min(4, allocation["slots"], self.trial["slots"])
+        return 0 if self.paused else min(allocation["slots"], self.trial["slots"])
 
     def live(self):
         return [j for j in self.jobs if j["state"] in LIVE]
