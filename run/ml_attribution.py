@@ -29,7 +29,26 @@ def learned_note(note, frame, meta):
     name = note["sources"][0]["alpha"]
     target = "成交均价涨幅的行业内排名"
     selected_period = ""
-    if meta.get("algorithm") == "holding_limits":
+    if meta.get("algorithm") == "coupled_pool":
+        target = "个股收益"
+        grouping = ("成交金额排名超过三分之二即采用活跃池权重，其他使用全池权重"
+                    if meta["mode"]=="gate" else "以成交金额百分位的平方作为活跃池分数的占比，其余取全池分数")
+        model=meta["fit"]
+        coeff="，".join(f"{s} {model['full'][s]:+.6g} / {model['liquid'][s]:+.6g}" for s in model["support"])
+        logic = (f"用 2014 至 2016 年的真实股票数据学习{meta['features']}与行业调整后个股收益的关系。"
+                 "以持有期内居中排名拟合，双列交互乘三。联合估计两池系数，约束收益波动、换仓和两套估计的距离。"
+                 f"系数依次为全池和活跃池，{coeff}。2017 至 2018 年用于选择三个输入。"
+                 f"今天用收盘价乘此前二十日平均成交股数比较交易活跃程度，{grouping}，")
+        fixed_rule = "三项正向等权"
+        note["comparisonType"] = "coupled_pool_"+meta["mode"]
+        note["stockStudySplit"] = dict(training=spread_stats(delta.loc[:"2016-12-31"]),
+                                       confirmation=spread_stats(delta.loc["2017-01-01":"2018-12-31"]),
+                                       validation=spread_stats(delta.loc["2019-01-01":]))
+        confirm=note["stockStudySplit"]["confirmation"]["total"]/10000
+        later=note["stockStudySplit"]["validation"]["total"]/10000
+        selected_period = (f"2014 至 2016 年只作样本内说明。2017 至 2018 年差 {confirm:+.2f} 万美元，"
+                           f"2019 至 2022 年差 {later:+.2f} 万美元。")
+    elif meta.get("algorithm") == "holding_limits":
         target = "个股收益"
         restrictions = ("另约束逐日共同盈亏的方差和相邻两日的持仓变动"
                         if meta["mode"]=="guarded" else "只施加对角岭约束")

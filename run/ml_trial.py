@@ -11,13 +11,16 @@ from ml_forecast import without_events
 from ml_cohort import reduced_score
 from ml_increment import without_news
 from ml_direction import without_flow
-from ml_limits import training_sample, proposals, reduced_score as limited_score
+from ml_limits import training_sample, reduced_score as limited_score
+from ml_pools import proposals, constant_response
 from ml_prior import contribution, restore_known
 from discovery_runtime import wq_runtime
 from ml_comparison import paired_report
 
 
 def second_reference(spec):
+    if spec["algorithm"]=="coupled_pool":
+        return constant_response(spec)
     if spec["algorithm"]=="holding_limits":
         return limited_score(spec)
     if spec["algorithm"]=="cohort_ridge":
@@ -117,7 +120,7 @@ class PanelTrial(Session):
         if not (self.folder / "search.json").exists():
             save(self.folder / "search.json", plan)
         elif read(self.folder / "search.json") != plan:
-            raise ValueError("Holding constraints or source data changed")
+            raise ValueError("Population regressions or source records changed")
         for j in self.jobs:
             if j.get("alpha") and j.get("detail"):
                 self.parents[j["alpha"]] = j["detail"]
@@ -145,7 +148,7 @@ class PanelTrial(Session):
 
     def schedule_control(self, job):
         # A paired measurement alone cannot become a product.
-        if (not job.get("measureOnly") or job["ml"].get("fitSingle")) and job["ml"].get("algorithm") in ("holding_limits","option_flow","event_residual","cash_events"):
+        if (not job.get("measureOnly") or job["ml"].get("fitSingle")) and job["ml"].get("algorithm") in ("coupled_pool","holding_limits","option_flow","event_residual","cash_events"):
             self.schedule_omission(job)
         if not job.get("priorControl"):
             self.queue_reference(dict(job["request"], regular=job["controlCode"]), job["id"])
@@ -237,7 +240,7 @@ class PanelTrial(Session):
                 job.update(stage="unverified_learning", due=0)
                 return
             other = self.initial_id
-            if job.get("ml",{}).get("algorithm") in ("holding_limits","option_flow","event_residual","cash_events"):
+            if job.get("ml",{}).get("algorithm") in ("coupled_pool","holding_limits","option_flow","event_residual","cash_events"):
                 extra = second_reference(job["ml"])
                 token = detail_key(extra)
                 other = self.baselines.get(token) or job["ml"]["priorExtra"]
@@ -259,6 +262,8 @@ class PanelTrial(Session):
                     omission["description"] = "去掉期权成交方向后按相同窗口与权重重估第一列"
                 if job.get("ml",{}).get("algorithm")=="holding_limits":
                     omission["description"] = "删除第四项，按两类约束重新估计前三项"
+                if job.get("ml",{}).get("algorithm")=="coupled_pool":
+                    omission["description"] = "将活跃池系数占比固定为三分之一，两套模型均保持原拟合"
                 job["omission"] = omission
             job["sources"] = [src]
         step = job["stage"]
