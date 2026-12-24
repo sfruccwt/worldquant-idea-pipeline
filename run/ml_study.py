@@ -14,6 +14,7 @@ from discovery_session import Session, client, connected, epoch, retry
 from ml_branch import arms as branch_arms, contrasts as branch_contrasts
 from ml_between import arms as between_arms, contrasts as between_contrasts
 from ml_latency import delay_arms, delay_contrasts, delay_scope, permitted, volume_catalog
+from ml_short_state import sale_arms, sale_contrasts
 from ml_markets import read_scope, accounting_fields
 from ml_replication import arms as replicate_arms, by_market, contrasts as replicate_contrasts, inventory, markets
 from ml_models import arms as python_arms
@@ -60,7 +61,7 @@ def compare(curves):
                      ("conditional", "additive"), ("fixedConditional", "fixedAdditive"),
                      ("interaction", "linear"), ("interaction", "reversal"),
                      ("interaction", "dislocation"), ("linear", "reversal"), ("linear", "dislocation"),
-                     *delay_contrasts(section.columns), *timing_contrasts(section.columns), *observed_contrasts(section.columns), *issuer_contrasts(section.columns),
+                     *sale_contrasts(section.columns), *delay_contrasts(section.columns), *timing_contrasts(section.columns), *observed_contrasts(section.columns), *issuer_contrasts(section.columns),
                      *separate_contrasts(section.columns),
                      *replicate_contrasts(section.columns), *branch_contrasts(section.columns), *between_contrasts(section.columns),
                      *contrasts(section.columns), *direction_contrasts(section.columns)]:
@@ -81,7 +82,7 @@ class Study(Session):
         self.observe_cycle = observe_cycle
         self.followup = []
         self.next_observation = 0
-        if method not in ("python", "panel", "shape", "direction", "between", "branch", "replication", "separate", "issuer", "observed", "timing", "latency"):
+        if method not in ("python", "panel", "shape", "direction", "between", "branch", "replication", "separate", "issuer", "observed", "timing", "latency", "shortstate"):
             raise ValueError("Unknown study")
         prior = read(folder / "design.json")
         if prior and prior.get("method", "python") != method:
@@ -148,7 +149,7 @@ class Study(Session):
         prior = {}
         paired = {"direction":direction_arms, "between":between_arms, "branch":branch_arms,
                   "separate":separate_arms, "issuer":issuer_arms,
-                  "observed":observed_arms, "timing":timing_arms}
+                  "observed":observed_arms, "timing":timing_arms, "shortstate":sale_arms}
         if self.method == "replication":
             paired[self.method] = lambda: replicate_arms(regions)
         if self.method == "latency":

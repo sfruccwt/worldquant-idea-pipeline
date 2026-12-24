@@ -107,6 +107,9 @@
 !/run/test_cohort.py
 !/docs/不同年份与股票池上的联合收益预测.md
 !/docs/学习逐股收益时约束每日风险和调仓.md
+!/run/ml_short_state.py
+!/run/test_short_state.py
+!/docs/用卖空成交学习两组特征的相对预测力.md
 !/run/ml_pools.py
 !/run/test_pools.py
 !/docs/按交易活跃程度联合学习两套选股权重.md
