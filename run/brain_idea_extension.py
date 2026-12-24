@@ -1,7 +1,7 @@
-"""Paired marginal tests of adding a signal or changing decay for a fixed formula."""
+"""Registered comparisons of adding a signal, adjusting its weight or changing trading decay."""
 import argparse
 from collections import Counter
-from itertools import combinations
+from itertools import combinations, permutations
 from math import isfinite
 from pathlib import Path
 from statistics import median
@@ -11,7 +11,7 @@ from brain_consultant import decision
 from brain_formula_preflight import input_names, inspect_request
 from brain_idea_opening import read, write
 from brain_idea_report_probe import authorize, monitor_accepted, open_study, ownership, seconds, snapshot
-from brain_idea_search import Search, combine, trading
+from brain_idea_search import Search, combine, leg, trading
 from brain_v5_catalog import scenarios
 from brain_v5_research import precheck
 from brain_v5_runtime import current_trial
@@ -19,6 +19,7 @@ from brain_v5_selection import register
 
 ADDITION = ("base", "third")
 DECAY = ("standard", "longer")
+WEIGHT = ("base", "half", "third")
 IS = ("maxR", "ordinary", "investable", "sharpe", "turnover", "constrainedTurnover")
 TEST = ("testOrdinary", "testInvestable", "testSharpe", "testTurnover", "testConstrainedTurnover")
 
@@ -91,46 +92,89 @@ def decay_pair(search, group, index):
     return out
 
 
+def weighted_expression(codes, additional):
+    """Keep the three input expressions in the same order and halve only the added signal."""
+    parts = [leg(code, i) for i, code in enumerate(codes)]
+    if len(parts) != 3 or additional not in range(3):
+        raise ValueError("Identify the additional signal in a triple")
+    terms = [term for _, term in parts]
+    terms[additional] = "0.5*" + terms[additional]
+    return "".join(prefix for prefix, _ in parts) + "add(" + ",".join(terms) + ",filter=true)"
+
+
+def weighted_group(search, group, index):
+    base, full = prepare_pair(search, group, index)
+    added, = set(full["benchmarks"]) - set(base["benchmarks"])
+    position = list(full["benchmarks"]).index(added)
+    terms = [search.sources[i]["code"] for i in group[3][1]]
+    half = dict(full, id=full["id"][:-1]+"H", arm="half",
+                formula=weighted_expression(terms, position),
+                formulaReview="新增来源的横截面标准分乘以 0.5，两条原来源系数均为 1。")
+    rows = []
+    for member, weight in zip(WEIGHT, (0, .5, 1)):
+        entry = {"base":base, "half":half, "third":full}[member]
+        forecast = dict(entry["forecast"], additional=added, multiplier=weight)
+        if member == "half":
+            forecast.pop("sharpeProxy")
+            forecast.pop("maximumCorrelationProxy")
+        rows.append(dict(entry, forecast=forecast, family=f"weight-{search.cycle}-{index}",
+                         settings=dict(entry["settings"], decay=8),
+                         designReview="在同一基础组合上比较第三项系数为 0、0.5 和 1 的交易结果。"))
+    return rows
+
+
+def ordered_weight(rows, offset, index):
+    """Rotate all six orders, including placing each arm on either side of a dispatch boundary."""
+    order = list(permutations(range(3)))[(offset + index) % 6]
+    return [rows[k] for k in order]
+
+
 def draw(search, count):
     plan = search.plan
     pool = extensions(search.pool, plan["axis"], plan["threshold"])
     old = set(search.seen)
-    decay = plan.get("experiment") == "decay"
-    prior_formulas = {k[0] for k in old if k} if decay else set()
+    experiment = plan.get("experiment", "addition")
+    form = {"addition":prepare_pair, "decay":decay_pair, "weight":weighted_group}[experiment]
+    weight = experiment == "weight"
+    width = 3 if weight else 2
+    unique = experiment in {"weight", "decay"}
+    prior_formulas = {k[0] for k in old if k} if unique else set()
     used, chosen, skipped = set(), [], Counter()
-    flip = int(plan["seed"][-1], 16) % 2
+    offset = int(plan["seed"][-1], 16) % (6 if weight else 2)
     for group in pool:
         ids = group[3][1]
         if used.intersection(ids):
             skipped["repeatedSource"] += 1
             continue
-        form = decay_pair if decay else prepare_pair
-        pair = form(search, group, len(chosen)//2 + 1)
+        index = len(chosen)//width
+        pair = form(search, group, index + 1)
         requests = [dict(type="REGULAR", regular=row["formula"],
                          settings=search.api.BASE_SETTINGS | row["settings"]) for row in pair]
         keys = {search.api.request_key(r) for r in requests}
-        if decay and any(k[0] in prior_formulas for k in keys):
+        if unique and any(k[0] in prior_formulas for k in keys):
             skipped["priorFormula"] += 1
             continue
-        if len(keys) != 2 or old.intersection(keys):
+        if len(keys) != width or old.intersection(keys):
             skipped["priorRequest"] += 1
             continue
         if any(inspect_request(r)["errors"] for r in requests):
             skipped["invalid"] += 1
             continue
-        if (len(chosen)//2 + flip) % 2:
+        if weight:
+            pair = ordered_weight(pair, offset, index)
+        elif (index + offset) % 2:
             pair.reverse()
         chosen.extend(pair)
         used.update(ids)
         old.update(keys)
-        if decay:
+        if unique:
             prior_formulas.update(k[0] for k in keys)
-        if len(chosen) == count*2:
+        if len(chosen) == count*width:
             break
     register(chosen)
     precheck(chosen, [], search.api.BASE_SETTINGS)
-    return chosen, dict(possible=len(pool), excluded=dict(skipped), groups=len(chosen)//2,
-                        distinctSources=len(used), firstExtended=bool(flip))
+    return chosen, dict(possible=len(pool), excluded=dict(skipped), groups=len(chosen)//width,
+                        distinctSources=len(used), **(dict(orderOffset=offset) if weight else dict(firstExtended=bool(offset))))
 
 
 def number(value):
@@ -150,7 +194,7 @@ def observation(job, snapshot, opening):
                ordinary=number(data.get("returns")), investable=number(constrained.get("returns")),
                constrainedTurnover=number(constrained.get("turnover")),
                simulation=decision(data.get("checks") or [], simulation=True))
-    if job["arm"] in DECAY:
+    if job["arm"] in DECAY or "multiplier" in job["forecast"]:
         test = job["detail"].get("test") or {}
         if (test.get("startDate") == "2022-12-31" and number(data.get("bookSize"))
                 and test.get("bookSize") == data["bookSize"]):
@@ -224,6 +268,48 @@ def contrast(results, metric, arms=ADDITION):
     return dict(counts=dict(states), bounds=[low/len(results), high/len(results)] if results else None)
 
 
+def weight_effects(entries, opening):
+    blocks = {}
+    for entry in entries:
+        group = blocks.setdefault(entry["block"], {})
+        if entry["arm"] in group:
+            raise ValueError("Duplicate assignment")
+        group[entry["arm"]] = entry
+    groups = []
+    for idx, group in sorted(blocks.items()):
+        if set(group) != set(WEIGHT):
+            raise ValueError("Retain all three assignments, including unsent requests")
+        base, half, full = [group[k] for k in WEIGHT]
+        additional = set(full["benchmarks"]) - set(base["benchmarks"])
+        if (len(additional) != 1 or len(base["benchmarks"]) != 2 or len(full["benchmarks"]) != 3
+                or list(half["benchmarks"]) != list(full["benchmarks"])
+                or not base["settings"] == half["settings"] == full["settings"]
+                or base["settings"]["decay"] != 8):
+            raise ValueError("Hold both base signals and trading settings fixed")
+        added, = additional
+        position = list(full["benchmarks"]).index(added)
+        expected_end = "add(" + ",".join(f"zscore(src{i}xout)" for i in range(3)) + ",filter=true)"
+        term = f"zscore(src{position}xout)"
+        expected_half = full["formula"].removesuffix(expected_end) + expected_end.replace(term, "0.5*" + term)
+        if not full["formula"].endswith(expected_end) or half["formula"] != expected_half:
+            raise ValueError("Only halve the added term")
+        for key, value in zip(WEIGHT, (0, .5, 1)):
+            meta = group[key]["forecast"]
+            if meta.get("additional") != added or meta.get("multiplier") != value:
+                raise ValueError("Incorrect weight or additional source")
+        groups.append({"block":idx, **{k:group[k]["outcome"] for k in WEIGHT}})
+    effects = {}
+    for start, stop in (("base","half"), ("base","third"), ("third","half")):
+        sample = []
+        for g in groups:
+            left, right = g[start], g[stop]
+            change = {k:right[k]-left[k] for k in IS + TEST
+                      if left.get(k) is not None and right.get(k) is not None}
+            sample.append({"block":g["block"], start:left, stop:right, "change":change})
+        effects[stop+"-"+start] = summarize(sample,(start,stop),opening,IS+TEST)
+    return dict(summary=dict(groups=len(groups), comparisonUniverse=len(opening), effects=effects), groups=groups)
+
+
 def report(folder, assignments, jobs):
     config = read(folder / "extension-plan.json", {})
     arms = DECAY if config.get("experiment") == "decay" else ADDITION
@@ -239,16 +325,24 @@ def report(folder, assignments, jobs):
             raise ValueError("Changed assignment")
         snap = read(folder / f"study-pairs-{row.get('alpha')}.json", {})
         entries.append(dict(assigned,outcome=observation(row,snap,opening)))
-    results = paired(entries, arms)
+    if config.get("experiment") == "weight":
+        data = weight_effects(entries, opening)
+    else:
+        results = paired(entries, arms)
+        summary = summarize(results, arms, opening, IS + (TEST if arms == DECAY else ()))
+        data = dict(summary=summary, pairs=results)
+    write(folder / "extension-results.json", data)
+    return data["summary"]
+
+
+def summarize(results, arms, opening, measures):
     metrics = {}
-    for key in IS + (TEST if arms == DECAY else ()):
+    for key in measures:
         series = [r["change"][key] for r in results if key in r["change"]]
         metrics[key] = dict(measured=len(series), median=median(series) if series else None,
                             higher=sum(x>0 for x in series), lower=sum(x<0 for x in series))
-    summary = dict(groups=len(results), metrics=metrics, comparisonUniverse=len(opening),
-                   **{k:contrast(results,k,arms) for k in ("numeric","coexistence","initial")})
-    write(folder / "extension-results.json", dict(summary=summary,pairs=results))
-    return summary
+    return dict(groups=len(results), metrics=metrics, comparisonUniverse=len(opening),
+                **{k:contrast(results,k,arms) for k in ("numeric","coexistence","initial")})
 
 
 def measure(folder, mod, job, owner):
@@ -370,6 +464,8 @@ def main(args):
     comparison = ("固定三信号及交易设置，只将衰减从 8 改为 12，比较普通和可投资换手、收益、初筛及 Test 时段表现。"
                   if experiment == "decay" else
                   "每组在相同交易设置下增加一个信号，比较与开局名单的最高相关、可投资收益、夏普和换手。")
+    if experiment == "weight":
+        comparison = "两条基础信号保持单位权重，仅第三条来源的系数取 0、0.5 或 1，比较可投资收益、换手和与开局名单的最高相关。"
     plan = dict(binding={k:t[k] for k in ("cycle", "version", "executor")}, slots=2,
                 question=args.question, prediction=args.prediction, rejectIf=args.reject,
                 comparison=comparison, experiment=experiment,
@@ -384,7 +480,7 @@ if __name__ == "__main__":
     cli.add_argument("question")
     cli.add_argument("prediction")
     cli.add_argument("reject")
-    cli.add_argument("--experiment", choices=("addition", "decay"), default="addition")
+    cli.add_argument("--experiment", choices=("addition", "decay", "weight"), default="addition")
     cli.add_argument("--pairs", type=int, default=12)
     cli.add_argument("--axis", choices=("overlap", "quality"), default="overlap")
     cli.add_argument("--threshold", type=float, default=.035)

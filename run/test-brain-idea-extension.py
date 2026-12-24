@@ -200,7 +200,7 @@ class Simulations:
 
     def fill_slots(self,jobs,scoped,idea,slots,deadline,measured):
         assert not any(r["state"] in self.ACTIVE for r in jobs)
-        assert len(scoped) == slots == 2 and set(x["id"] for x in jobs) >= scoped
+        assert 1 <= len(scoped) <= slots == 2 and set(x["id"] for x in jobs) >= scoped
         self.waves.append(scoped)
         for j in jobs:
             if j["id"] in scoped:
@@ -359,6 +359,137 @@ class Decay(unittest.TestCase):
         batch,stats=study.draw(self.s,2)
         self.assertEqual(len(batch),2)
         self.assertEqual(stats["excluded"]["priorFormula"],1)
+
+
+class Weight(unittest.TestCase):
+    def setUp(self):
+        self.s = search()
+        self.s.plan["experiment"] = "weight"
+        self.batch, self.flow = study.draw(self.s, 2)
+        self.arms = {r["arm"]:r for r in self.batch[:3]}
+
+    def entries(self):
+        return [dict(row,outcome=dict(sharpe=2.,testOrdinary=.01,initial=True)) for row in self.batch]
+
+    def test_registered_order_and_only_new_term_changes(self):
+        self.assertEqual(self.flow["groups"], 2)
+        self.assertEqual(len(self.batch), 6)
+        self.assertEqual(self.flow["distinctSources"], 6)
+        self.assertEqual([r["arm"] for r in self.batch[:3]], list(study.WEIGHT))
+        base, half, full = [self.arms[k] for k in study.WEIGHT]
+        self.assertEqual(list(half["benchmarks"]), list(full["benchmarks"]))
+        self.assertEqual(set(full["benchmarks"]) - set(base["benchmarks"]), {"c"})
+        self.assertEqual(half["formula"], full["formula"].replace("zscore(src2xout)", "0.5*zscore(src2xout)"))
+        self.assertNotIn("sharpeProxy", half["forecast"])
+        self.assertEqual([x["forecast"]["multiplier"] for x in self.batch[:3]], [0,.5,1])
+        self.assertTrue(all(x["settings"] == base["settings"] for x in self.batch[:3]))
+        self.assertEqual(base["settings"]["decay"], 8)
+
+    def test_added_signal_can_be_first_or_middle(self):
+        for pos in (0, 1):
+            s = search()
+            s.plan["experiment"]="weight"
+            basis = tuple(k for k in range(3) if k!=pos)
+            s.pool = [(3., basis, 2., .7), (3., (0,1,2), 2.2, .6)]
+            rows, _ = study.draw(s,1)
+            self.assertEqual(len(rows),3)
+            self.assertIn(f"0.5*zscore(src{pos}xout)", rows[1]["formula"])
+            self.assertEqual(rows[1]["forecast"]["additional"], s.sources[pos]["alpha"])
+
+    def test_balance_every_six_orders(self):
+        for offset in range(6):
+            orders = [tuple(study.ordered_weight(study.WEIGHT, offset, i)) for i in range(6)]
+            self.assertEqual(len(set(orders)),6)
+            for k in range(3):
+                for arm in study.WEIGHT:
+                    self.assertEqual(sum(row[k]==arm for row in orders),2)
+
+    def test_preexisting_formula_drops_the_group(self):
+        for member in self.arms.values():
+            s = search()
+            s.plan["experiment"] = "weight"
+            s.seen = {(member["formula"], (("decay", 19),))}
+            rows, flow = study.draw(s,2)
+            self.assertTrue(all(member["formula"]!=r["formula"] for r in rows))
+            self.assertGreater(flow["excluded"]["priorFormula"],0)
+
+    def test_modified_arm_or_source_is_rejected(self):
+        for mutation in ("coefficient","term","source","settings","weight"):
+            from copy import deepcopy
+            entries = deepcopy(self.entries())
+            half = entries[1]
+            if mutation=="coefficient":
+                half["formula"]=half["formula"].replace("0.5*","0.9*")
+            elif mutation=="term":
+                half["formula"]=half["formula"].replace("0.5*","").replace("zscore(src0xout)","0.5*zscore(src0xout)")
+            elif mutation=="source":
+                half["benchmarks"]={"a":"a","b":"b","d":"d"}
+            elif mutation=="weight":
+                half["forecast"]["multiplier"]=1
+            else:
+                half["settings"]["decay"]=9
+            with self.assertRaises(ValueError):
+                study.weight_effects(entries,{"fixed"})
+
+    def test_unknown_group_is_retained_in_every_comparison(self):
+        entries = self.entries()
+        for row in entries:
+            if row["block"] == 2:
+                row["outcome"] = {"state":"unsent"}
+            else:
+                w = row["forecast"]["multiplier"]
+                row["outcome"].update(investable=.04+w*.02, initial=bool(w))
+        result = study.weight_effects(entries, {"fixed"})
+        by = result["summary"]["effects"]
+        self.assertEqual(len(result["groups"]),2)
+        for arm, expected in (("half-base", .01), ("third-base", .02), ("half-third", -.01)):
+            self.assertEqual(by[arm]["metrics"]["testOrdinary"]["measured"],1)
+            self.assertAlmostEqual(by[arm]["metrics"]["investable"]["median"],expected)
+        self.assertEqual(by["half-base"]["initial"]["bounds"],[0.,1.])
+        self.assertEqual(by["half-third"]["initial"]["bounds"],[-.5,.5])
+
+    def test_missing_arm_is_not_an_assigned_but_unobserved_group(self):
+        rows = self.entries()
+        for invalid in (rows[1:], rows+[rows[0]]):
+            with self.assertRaises(ValueError):
+                study.weight_effects(invalid,{"fixed"})
+
+    def test_two_simulations_at_once_for_three_arms(self):
+        run = Integration()
+        run.setUp()
+        self.addCleanup(run.doCleanups)
+        run.s.plan["experiment"] = "weight"
+        write(run.folder/"extension-plan.json",run.s.plan)
+        stats = run.sample(["running"]*6)
+        self.assertEqual(len(run.port.waves),3)
+        self.assertEqual(len(run.port.reads),6)
+        self.assertEqual(stats["groups"],2)
+        self.assertEqual(stats["effects"]["half-base"]["initial"]["counts"],{"both":2})
+        self.assertTrue(all(j["admission"]["status"]=="study" for j in run.port.jobs))
+        self.assertFalse(read(run.folder/"checkpoint.json")["inflight"])
+
+    def test_odd_number_of_groups_uses_only_the_remaining_request(self):
+        run = Integration()
+        run.setUp()
+        self.addCleanup(run.doCleanups)
+        run.s.plan.update(experiment="weight",pairs=1)
+        write(run.folder/"extension-plan.json",run.s.plan)
+        stats=run.sample(["running"]*3)
+        self.assertEqual([len(w) for w in run.port.waves],[2,1])
+        self.assertEqual(stats["groups"],1)
+
+    def test_throttle_preserves_all_members_with_no_retry(self):
+        run=Integration()
+        run.setUp()
+        self.addCleanup(run.doCleanups)
+        run.s.plan["experiment"]="weight"
+        write(run.folder/"extension-plan.json",run.s.plan)
+        stats=run.sample(["running","throttled"])
+        self.assertEqual(len(run.port.reads),1)
+        self.assertEqual(len(run.port.waves),1)
+        self.assertEqual(stats["groups"],2)
+        self.assertEqual(stats["effects"]["half-third"]["initial"]["bounds"],[-1.,1.])
+        self.assertFalse(read(run.folder/"checkpoint.json")["inflight"])
 
 
 if __name__=="__main__":
