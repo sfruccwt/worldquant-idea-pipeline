@@ -4,7 +4,7 @@ from importlib.util import module_from_spec, spec_from_file_location
 import brain_check_queue as queue
 import brain_consultant as rules
 from brain_data import ROOT
-from brain_prod_check import GAP
+from brain_prod_check import BUDGET, GAP
 
 _spec = spec_from_file_location("consultant_receipts", ROOT / "run/brain_consultant_evidence.py")
 evidence = module_from_spec(_spec)
@@ -64,53 +64,74 @@ def record(alpha, proof, pairs):
 
 
 def routes(row, now):
-    """Collect due reports first. Start production only after the report was accepted."""
+    """Poll the report itself before requesting a missing production value."""
     alpha = row["alpha"]
     history = row.get("checkHistory", [])
     report = evidence.path(alpha, "check")
     prod = evidence.path(alpha, PC)
-    replies = [h["response"] for h in history]
-    proof = assess(alpha, replies)
+    proof = assess(alpha, [h["response"] for h in history])
     if proof["state"] != "pending":
         yield -3, 0, None
         return
-    full = [h for h in history if h["response"].get("path") == report]
-    singles = [h for h in history if h["response"].get("path") == prod]
-    has_table = any(evidence.rows_of(alpha, h["response"]) for h in full)
-    has_prod = any(evidence.value_of(alpha, PC, h["response"]) is not None for h in singles)
-    if not full:
-        yield 1, queue.seconds(row["economicReview"]["reviewedAt"]), report
+    target = proof["next"]
+    events = [h for h in history if h["response"].get("path") == target]
+    if not events:
+        if target == prod:
+            yield -1, queue.seconds(history[-1]["at"]) + GAP, prod
+        else:
+            yield 1, queue.seconds(row["economicReview"]["reviewedAt"]), report
         return
-    started = next((h for h in full if h.get("status") == 200), None)
-    if proof["next"] == report:
-        last = full[-1]
-        delay = 310 if queue.blank(last) else 120
-        due = queue.seconds(last["at"]) + max(delay, last.get("retryAfter") or 0)
-        if now >= due:
-            yield -2 if started else 0, due, report
-    if not started:
-        return
-    if (has_table and proof["next"] != prod) or (has_prod and not has_table):
-        return
-    if not singles:
-        yield -1 if has_table else 0, queue.seconds(started["at"]) + GAP, prod
-        return
-    last = singles[-1]
-    blanks = sum(queue.blank(h) for h in singles)
-    delay = GAP if blanks <= 1 else 105 if blanks == 2 else 300
+    last = events[-1]
+    blanks = [h for h in events if queue.blank(h)]
+    started = any(h.get("status") == 200 for h in events)
     if last.get("status") == 429:
-        delay = max(120, delay)
+        delay = 60
+    elif target == report and queue.blank(last):
+        if len(blanks) == 1:
+            delay = 120
+        elif len(blanks) == 2:
+            age = queue.seconds(last["at"]) - queue.seconds(blanks[0]["at"])
+            delay = max(120, 310 - age)
+        else:
+            delay = 300
+    elif target == prod:
+        delay = 60 if len(blanks) <= 1 else 150 if len(blanks) == 2 else 300
+    else:
+        delay = 120
     due = queue.seconds(last["at"]) + max(delay, last.get("retryAfter") or 0)
     if now >= due:
-        yield -2 if has_table else 2, due, prod
+        order = -2 if started else 0
+        # A late first success after throttling can expire before the next recovery probe.
+        if not started and target == report and row.get("advisorStarted") is not None:
+            if now + 300 >= row["advisorStarted"] + BUDGET:
+                order = 2
+        yield order, due, target
+
+
+def check_health(jobs, now):
+    """Only successful starts occupy the rolling window. Throttles control the next probe."""
+    health = queue.health(jobs, now)
+    events = queue.history_events(jobs)
+    limited = 0
+    for _, _, event, _ in reversed(events):
+        if event.get("status") != 429:
+            break
+        limited += 1
+    if limited:
+        wait = (60, 90, 150, 300)[min(limited, 4) - 1]
+        due = events[-1][0] + max(wait, events[-1][2].get("retryAfter") or 0)
+        health["nextProbeAt"] = max(health["nextProbeAt"], due)
+    health["recentStarts"] = sum(fresh and event.get("status") == 200 and t > now - 300
+                                 for t, _, event, fresh in events)
+    health["consecutiveThrottles"] = limited
+    return health
 
 
 def choose(jobs, now):
-    health = queue.health(jobs, now)
+    health = check_health(jobs, now)
     if now < health["nextProbeAt"]:
         return
     active = [row for row in jobs if queue.can_probe(row)]
-    # A blank report remains in progress even after it leaves the rolling start window.
     waiting = set()
     for row in active:
         report = evidence.path(row["alpha"], "check")
@@ -118,12 +139,13 @@ def choose(jobs, now):
                        if h.get("status") == 200 and h["response"].get("path") == report), None)
         if latest and queue.blank(latest):
             waiting.add(row["id"])
+    limit = len(waiting) >= 3 or health["recentStarts"] >= health["newLimit"]
+    limit = limit or (health["consecutiveThrottles"] > 0 and bool(waiting))
     options = []
     for row in active:
         if now < row.get("checkDue", 0):
             continue
-        if (row["id"] not in waiting and queue.fresh(row, now)
-                and (len(waiting) >= 3 or health["recentStarts"] >= health["newLimit"])):
+        if limit and row["id"] not in waiting and queue.fresh(row, now):
             continue
         for order, due, url in routes(row, now):
             if due <= now:

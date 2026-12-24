@@ -69,19 +69,46 @@ class Checks(unittest.TestCase):
         self.assertEqual(checks.assess("example", [report(pc="FAIL"), report(t=650), direct(t=700)])["state"],
                          "rejected")
 
-    def test_independent_production_while_report_pending(self):
-        r = dict(alpha="example", checkHistory=[blank()], economicReview=dict(reviewedAt=at(0)))
+    def test_report_timing_and_direct_measurement_only_when_needed(self):
+        row = dict(alpha="example", checkHistory=[blank()], economicReview=dict(reviewedAt=at(0)))
+
         def paths(t):
-            now = datetime.fromisoformat(at(t)).timestamp()
-            return [u for _, due, u in checks.routes(r, now) if due <= now]
-        self.assertEqual(paths(29), [])
-        self.assertEqual(paths(30), [checks.evidence.path("example", PC)])
-        r["checkHistory"].append(dict(blank(t=35, prod=True), retryAfter=80))
-        self.assertEqual(paths(114), [])
-        self.assertEqual(paths(116), [checks.evidence.path("example", PC)])
-        r["checkHistory"].append(dict(at=at(116), status=200, response=direct(116)))
+            now = checks.queue.seconds(at(t))
+            return [url for _, due, url in checks.routes(row, now) if due <= now]
+
+        full, pc = checks.evidence.path("example", "check"), checks.evidence.path("example", PC)
+        self.assertEqual(paths(119), [])
+        self.assertEqual(paths(120), [full])
+        row["checkHistory"].append(blank(150))
         self.assertEqual(paths(309), [])
-        self.assertEqual(paths(310), [checks.evidence.path("example", "check")])
+        self.assertEqual(paths(310), [full])
+        row["checkHistory"].append(dict(at=at(312), status=200, response=report(312)))
+        self.assertEqual(paths(341), [])
+        self.assertEqual(paths(342), [pc])
+        row["checkHistory"].append(dict(blank(t=343, prod=True), retryAfter=97))
+        self.assertEqual(paths(439), [])
+        self.assertEqual(paths(440), [pc])
+
+    def test_throttles_back_off_without_consuming_successful_starts(self):
+        row = dict(id="one", alpha="example", checkHistory=[], economicReview=dict(reviewedAt=at(0)),
+                   admission=dict(status="pending", coexistenceChecked=True),
+                   detail={"is": dict(sharpe=2., fitness=1.4)})
+        now = checks.queue.seconds(at(0))
+        elapsed = 0
+        for attempt, gap in enumerate([60, 90, 150, 300, 380], 1):
+            event = dict(blank(elapsed), status=429, retryAfter=380 if attempt == 5 else 0)
+            event["response"].update(status=429, body={"detail": "THROTTLED"})
+            row["checkHistory"].append(event)
+            health = checks.check_health([row], now + elapsed)
+            self.assertEqual(health["recentStarts"], 0)
+            self.assertEqual(health["consecutiveThrottles"], attempt)
+            elapsed += gap
+            self.assertIsNone(checks.choose([row], now + elapsed - 1))
+            self.assertIs(checks.choose([row], now + elapsed), row)
+        row["checkHistory"].append(blank(elapsed))
+        health = checks.check_health([row], now + elapsed)
+        self.assertEqual(health["recentStarts"], 1)
+        self.assertEqual(health["consecutiveThrottles"], 0)
 
     def test_throttled_request_is_not_an_active_check(self):
         rejected = dict(blank(), status=429, retryAfter=150)
@@ -93,8 +120,21 @@ class Checks(unittest.TestCase):
         self.assertEqual(due(149), [])
         self.assertEqual(due(150), [checks.evidence.path("example", "check")])
         row["checkHistory"].append(blank(160))
-        self.assertEqual(due(189), [])
-        self.assertEqual(due(190), [checks.evidence.path("example", PC)])
+        self.assertEqual(due(279), [])
+        self.assertEqual(due(280), [checks.evidence.path("example", "check")])
+
+    def test_first_success_needs_time_for_recovery(self):
+        now = checks.queue.seconds(at(0))
+        retry = dict(blank(0), status=429)
+        retry["response"].update(status=429, body={"detail":"THROTTLED"})
+        first = dict(id="old", alpha="example", economicReview=dict(reviewedAt=at(0)),
+                     checkHistory=[retry], advisorStarted=now,
+                     admission=dict(status="pending", coexistenceChecked=True),
+                     detail={"is": dict(sharpe=2.5, fitness=1.75)})
+        other = dict(first, id="new", alpha="other", checkHistory=[], advisorStarted=None)
+        self.assertIs(checks.choose([first, other], now + 330), first)
+        self.assertIs(checks.choose([first, other], now + 1230), other)
+        self.assertIs(checks.choose([first], now + 1230), first)
 
     def test_due_report_precedes_blank_single_and_new_ids(self):
         def item(alpha, sr, reviewed):
@@ -104,7 +144,7 @@ class Checks(unittest.TestCase):
                         detail={"is": dict(sharpe=sr, fitness=1.5)})
         first, second = item("one", 1.9, 0), item("two", 2.6, 60)
         primary = item("example", 2.2, 0)
-        primary["checkHistory"] = [blank(0), blank(60, prod=True)]
+        primary["checkHistory"] = [blank(0), blank(120)]
         now = checks.queue.seconds(at(320))
         jobs = [first, second, primary]
         self.assertIs(checks.choose(jobs, now), primary)
@@ -294,6 +334,17 @@ class Selection(unittest.TestCase):
         check = inspect_request(dict(type="REGULAR", regular=code, settings={"language":"FASTEXPR"}))
         self.assertEqual(check["errors"], [])
 
+    def test_exact_size_and_operator_budget(self):
+        from itertools import combinations
+        from brain_idea_search import affordable_groups, LIMIT
+        ops = [22, 10, 35, 20, 61, 8, 30, 10, 32, 30]
+        for n in (2, 3, 4):
+            expected = {ids for ids in combinations(range(len(ops)), n)
+                        if sum(ops[i] for i in ids) + n + 1 <= LIMIT}
+            self.assertCountEqual(affordable_groups(ops, n), expected)
+        self.assertEqual(list(affordable_groups([10, 22, 28], 3)), [(0, 1, 2)])
+        self.assertEqual(list(affordable_groups([10, 22, 29], 3)), [])
+
     def test_selection_preserves_control_dates_and_applies_limit(self):
         from brain_idea_search import controls, representatives, proposals, exposure_matrix
         idx = pd.bdate_range("2014-01-01", "2023-12-29")
@@ -318,7 +369,7 @@ class Selection(unittest.TestCase):
         refs = exposure_matrix(paths, dates, {"2":"submitted","1":"reserve"})
         self.assertEqual(len(refs), 2)
         self.assertLess(refs[0][1].sum(), refs[1][1].sum())
-        pool, cov = proposals(sources, dates, refs, rng, [2,3])
+        pool, cov = proposals(sources, dates, refs, [2,3])
         self.assertTrue(pool)
         self.assertTrue(all(item[-1] < .8 for item in pool))
         self.assertEqual(cov.shape, (6,6))
@@ -347,6 +398,11 @@ class Selection(unittest.TestCase):
         second = selector.wave([previous],1)[0]
         self.assertEqual(set(second["benchmarks"]), {"4","5"})
         self.assertEqual(second["forecast"]["failures"], {first["id"]:"correlation_review"})
+        selector.scanned.clear()
+        selector.seen.clear()
+        selector.pool.append((1.5, (1, 3, 5), 1.85, .4))
+        sizes = [len(r["benchmarks"]) for r in selector.wave([], 3)]
+        self.assertEqual(sizes, [2, 3, 2])
 
 
 if __name__ == "__main__":

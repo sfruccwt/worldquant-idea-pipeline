@@ -498,6 +498,9 @@ def previous_checks(folder, recovering=()):
 
 
 def check_health(jobs):
+    if HERE.name.startswith('alpha-idea-v5-r2-'):
+        from brain_idea_checks import check_health as trial_health
+        return trial_health(jobs, time.time())
     return checks.health([*PREVIOUS_REVIEWS, *jobs], time.time())
 
 

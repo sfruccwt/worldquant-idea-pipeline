@@ -97,7 +97,27 @@ def exposure_matrix(paths, dates, references):
     return cross
 
 
-def proposals(sources, dates, references, rng, dimensions):
+def affordable_groups(ops, size):
+    """Enumerate distinct sources that fit one zscore per leg and a final add."""
+    order = sorted(range(len(ops)), key=ops.__getitem__)
+
+    def visit(start, budget, selected):
+        remaining = size - len(selected)
+        for pos in range(start, len(order) - remaining + 1):
+            index = order[pos]
+            cost = int(ops[index])
+            if cost * remaining > budget:
+                break
+            group = (*selected, index)
+            if remaining == 1:
+                yield tuple(sorted(group))
+            else:
+                yield from visit(pos + 1, budget - cost, group)
+
+    yield from visit(0, LIMIT - size - 1, ())
+
+
+def proposals(sources, dates, references, dimensions):
     """Forecast mix volatility, mean and overlap without constructing a simulated position."""
     x = calendar_matrix([r["series"] for r in sources], dates)
     z = normalized(x)
@@ -113,12 +133,7 @@ def proposals(sources, dates, references, rng, dimensions):
     for size in dimensions:
         if len(sources) < size:
             continue
-        if size == 2:
-            ids = np.array(list(combinations(range(len(sources)), 2)))
-        else:
-            ids = np.sort(rng.integers(len(sources), size=(50000, size)), axis=1)
-            ids = np.unique(ids[(np.diff(ids, axis=1) > 0).all(axis=1)], axis=0)
-        ids = ids[(ops[ids].sum(axis=1) + size + 1 <= LIMIT)]
+        ids = np.asarray(list(affordable_groups(ops, size)), dtype=int)
         if not len(ids):
             continue
         pairs = list(combinations(range(size), 2))
@@ -182,13 +197,14 @@ class Search:
         dates = max((r["series"].index for r in rows), key=len)
         self.sources = representatives(rows, dates)
         comparisons = exposure_matrix(paths, dates, refs)
-        self.pool, self.cov = proposals(self.sources, dates, comparisons, self.rng, plan["dimensions"])
+        self.pool, self.cov = proposals(self.sources, dates, comparisons, plan["dimensions"])
         self.index = {r["alpha"]: i for i, r in enumerate(self.sources)}
         self.seen = {research.actual_key(row) for row in history.values()}
         self.seen.update(research.actual_key(row) for row in sub)
         self.seen.update(research.actual_key(row["detail"]) for row in reserve)
         write(folder / "development.json", dict(cutoff=cutoff, seed=trial["ticket"][:8],
               controls=len(rows), distinct=len(self.sources), forecasts=len(self.pool),
+              forecastsBySize=dict(Counter(len(ids) for _, ids, _, _ in self.pool)),
               references=len(refs), available=sum(k in paths for k in refs),
               catalog=[source_summary(r) for r in self.sources]))
         self.scanned = set()
@@ -224,10 +240,14 @@ class Search:
             ranked.append((score - penalty + self.rng.normal(scale=.11), ids, expected, worst))
         ranked.sort(reverse=True)
         output = []
-        for tolerance in (.64, .72, .84):
+        # Include an eligible first observation of each requested size before repeating one.
+        represented = {len(t) for t in tried}
+        for opening, tolerance in ((True, .64), (False, .64), (False, .72), (False, .84)):
             for _, ids, expected, worst in ranked[:3000]:
                 if len(output) >= count:
                     return output
+                if opening and len(ids) in represented:
+                    continue
                 if ids in self.scanned or estimate_correlation(ids, tried, self.cov) >= tolerance:
                     continue
                 if cleared and estimate_correlation(ids, cleared, self.cov) >= .7:
@@ -242,6 +262,7 @@ class Search:
                     continue
                 occupied.add(key)
                 tried.append(ids)
+                represented.add(len(ids))
                 labels = {r["alpha"]: r["alpha"] for r in legs}
                 version = f"A{self.cycle:03d}T{len(jobs)+len(output)+1:04d}"
                 measure = dict(minSharpe=self.plan["minSharpe"], minConstrainedReturn=self.plan["minConstrainedReturn"])
