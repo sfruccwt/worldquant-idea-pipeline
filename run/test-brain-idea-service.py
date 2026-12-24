@@ -207,6 +207,33 @@ class LiveClock(unittest.TestCase):
         self.assertEqual(logs,svc.read(self.folder/"service-events.json"))
         return outcome,logs
 
+    def test_report_clock_keeps_assignments_and_receipts_through_close(self):
+        plan=dict(study="clock",seed="test",target=6,drain=ts(3600))
+        ready=[member(a) for a in "abcdef"]
+        self.port.load=lambda *args: []
+        counts={}
+        def receive(path):
+            self.tick(1)
+            name=path.split("/")[-2]
+            self.assertEqual(path,"/alphas/"+name+"/check")
+            counts[name]=counts.get(name,0)+1
+            return reply(name,"empty" if counts[name]==1 else "PASS",self.time)
+        self.port.timed_check=receive
+        with patch.object(svc,"daily_resume_after",return_value=0),patch.object(svc,"daily_busy",return_value=False), \
+             patch.object(svc,"ownership",return_value=("owner",{},set(),{})),patch.object(svc,"screen",return_value=ready), \
+             patch.object(svc,"authorize"),patch.object(svc,"monitor_accepted") as old,patch.object(svc,"snapshot") as saved, \
+             patch.object(svc.time,"time",side_effect=lambda:self.time),patch.object(svc.time,"sleep",side_effect=self.tick):
+            svc.run(self.folder,self.port,plan)
+        values=svc.read(self.folder/"service-results.json")
+        initial=svc.read(self.folder/"service-batch.json")["batch"]
+        self.assertEqual(initial,svc.assign_routes(ready,plan["seed"],tuple(svc.CLOCK_FIRST)))
+        self.assertEqual((values["target"],values["outcome"]),(6,"complete"))
+        self.assertEqual(len(svc.read(self.folder/"service-events.json")),12)
+        self.assertTrue(all(x["qualified"] and x["attempts"]==2 for x in values["rows"]))
+        self.assertTrue(all(x["revisitSeconds"]>=svc.CLOCK_FIRST[x["arm"]] for x in values["rows"]))
+        self.assertTrue(old.called)
+        saved.assert_called_once_with(self.port,[],"completed")
+
     def test_early_result_and_direct(self):
         result,log=self.perform(["empty","PENDING",.52])
         self.assertEqual(result,"complete")
@@ -384,6 +411,79 @@ class Follow(unittest.TestCase):
         self.assertEqual(plan["report"],(0,420,720))
         self.assertEqual((plan["followWait"],plan["followGap"],plan["followWindow"]),(90,425,900))
         self.assertNotIn("direct",plan)
+
+
+class RevisitClock(unittest.TestCase):
+    def setUp(self):
+        self.rows = [member(a) for a in "abcdef"]
+        self.batch = svc.assign_routes(self.rows, "experiment", tuple(svc.CLOCK_FIRST))
+        self.a = dict(member("a"),arm="earlier",pair=1)
+
+    def test_plan_and_order_are_known_before_reading(self):
+        args=NS(folder=Path.cwd(),question="q",prediction="p",reject="r",study="clock")
+        trial=dict(cycle=6,version="fixed",executor="independent",slots=2,ticket="test",drain=ts(3600))
+        with patch.object(svc,"authorize",return_value=trial),patch.object(svc,"open_study") as start:
+            svc.main(args)
+        plan=start.call_args.args[2]
+        self.assertEqual((plan["target"],plan["last"],plan["horizon"]),(6,480,600))
+        self.assertEqual(plan["report"],{"earlier":210,"current":310})
+        self.assertNotIn("direct",plan)
+        self.assertEqual([r["alpha"]for r in self.batch],list("abcdef"))
+        for j in (1,2,3):
+            self.assertEqual({r["arm"] for r in self.batch if r["pair"]==j},{"earlier","current"})
+
+    def test_same_last_read_and_horizon(self):
+        for arm,when in [("earlier",210),("current",310)]:
+            row = dict(self.a,arm=arm)
+            one = [event("a","empty",100)]
+            self.assertEqual(svc.schedule([row],one,101)["due"],when+100)
+            two=one+[event("a","empty",100+when,1)]
+            self.assertEqual(svc.schedule([row],two,101+when)["due"],580)
+            self.assertIsNone(svc.schedule([row],two,700))
+            self.assertIsNone(svc.schedule([row],two+[event("a","empty",580,2)],581))
+
+    def test_all_orders_follow_shared_gaps_and_use_one_route(self):
+        for seed in range(32):
+            batch=svc.assign_routes(self.rows,seed,tuple(svc.CLOCK_FIRST))
+            log=walkthrough(batch,lambda a,p,i:"empty")
+            self.assertEqual(len(log),18)
+            self.assertTrue(all(e["route"]=="check" for e in log))
+            times=[svc.seconds(e["at"]) for e in log]
+            first=[svc.seconds(e["at"]) for e in log if not e["index"]]
+            self.assertTrue(all(y-x>=75 for x,y in zip(times,times[1:])))
+            self.assertTrue(all(y-x>=240 for x,y in zip(first,first[1:])))
+            self.assertTrue(all(svc.clock_audit(r,log)["cappedSeconds"]==600 for r in batch))
+
+    def test_first_table_stops_queries_even_when_not_qualified(self):
+        for mark in ("PASS","FAIL","ERROR","PENDING","missing"):
+            log=[event("a","empty",0),event("a",mark,222,1)]
+            self.assertIsNone(svc.schedule([self.a],log,222))
+            out=svc.clock_audit(self.a,log)
+            self.assertEqual((out["reportSeconds"],out["cappedSeconds"]),(222,222))
+            self.assertEqual(out["explicit"],mark in ("PASS","FAIL"))
+            self.assertEqual(out["qualified"],mark=="PASS")
+        out=svc.clock_audit(self.a,[event("a","PASS",0)])
+        self.assertEqual(out["cappedSeconds"],0)
+        self.assertIsNone(out["revisitSeconds"])
+
+    def test_late_missing_and_incomplete_cannot_impute_loss(self):
+        one=[event("a","empty",100)]
+        two=one+[event("a","empty",310,1)]
+        for history in ([],one,two,two+[event("a","PASS",700.01,2)]):
+            out=svc.clock_audit(self.a,history)
+            self.assertFalse(out["observed"])
+            self.assertIsNone(out["cappedSeconds"])
+            self.assertIsNone(out["qualified"])
+        self.assertTrue(svc.clock_audit(self.a,two+[event("a","PASS",700,2)])["qualified"])
+
+    def test_cooldown_before_first_success_and_after_revisit(self):
+        log=[event("a","throttled",100,retry=317)]
+        self.assertEqual(svc.schedule([self.a],log,101)["due"],417)
+        log.append(event("a","empty",421))
+        self.assertEqual(svc.schedule([self.a],log,422)["due"],631)
+        log.append(event("a","throttled",631,1))
+        self.assertIsNone(svc.schedule([self.a],log,1000))
+        self.assertFalse(svc.clock_audit(self.a,log)["observed"])
 
 
 if __name__=="__main__":
